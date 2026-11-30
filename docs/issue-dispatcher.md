@@ -647,8 +647,9 @@ global execution guard refuses admission, dispatcher status and both batch
 status views show `EXECUTION_GLOBAL_BARRIER`, the last observed record count
 (if available), and a bounded sample of categories and execution IDs in JSON.
 This observation persists across dispatcher restart and clears on confirmed
-progress. The original approval is retained and the dispatcher retries; the
-existing batch deadline still applies. Older runtimes may report the refusal
+progress. The original approval is retained and the dispatcher retries. The diagnostic
+does not change the recorded batch deadline or the existing launch gates.
+Rechecking batch authority on every actual launch retry is tracked in #144. Older runtimes may report the refusal
 without a record count.
 
 Run `pico exec barriers` from any directory using the **same runtime state
