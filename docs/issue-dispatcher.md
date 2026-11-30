@@ -438,6 +438,13 @@ A natural-language orchestration prompt ("resolve #101, #102 and #103, #102 afte
 #101, at most 2 repairs, 6 hours, never deploy") maps onto these flags; the prompt
 itself is not authorization.
 
+You do not have to write the queue issues or these commands yourself: from a PICO
+session in the target repository, `/batch prepare` proposes a batch from the
+target's own issues, `/batch approve` binds the exact tickets and this plan in one
+confirmation, and `/batch run` creates the tickets and authorizes the batch through
+the same `build_plan` and `authorize` shown here. See
+[batch-planner.md](batch-planner.md). The commands above keep working unchanged.
+
 **Planning fails closed** (`BATCH_*` codes) on: an issue that does not parse as a
 queue task, has no assessable acceptance criteria, is already approved or in
 another open batch; more than one target; a dependency on an issue outside the

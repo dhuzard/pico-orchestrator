@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerBatchCommands } from "./batch-commands.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const INIT = join(ROOT, "tools", "init_project.py");
@@ -11,8 +12,11 @@ const ORCHESTRATE_CORE_PROMPT = join(ROOT, "prompts", "orchestrate-core.md");
 
 export const WORKFLOW_COMMANDS = [
   "initialize", "lookup", "orchestrate", "audit", "audit-backend", "audit-frontend",
-  "quick-audit", "plan-implementation", "update-agents", "orchestrate-auto",
+  "quick-audit", "plan-implementation", "update-agents", "orchestrate-auto", "batch",
 ] as const;
+
+/** Commands with their own handler; every other one is a wrapper around the /orchestrate prompt. */
+const OWN_HANDLER: readonly string[] = ["initialize", "lookup", "batch"];
 
 const wrappers: Record<string, string> = {
   orchestrate: "",
@@ -95,7 +99,9 @@ export default function workflowCommands(pi: ExtensionAPI) {
     },
   });
 
-  for (const command of WORKFLOW_COMMANDS.filter(c => c !== "initialize" && c !== "lookup")) {
+  registerBatchCommands(pi);
+
+  for (const command of WORKFLOW_COMMANDS.filter(c => !OWN_HANDLER.includes(c))) {
     pi.registerCommand(command, {
       description: command === "orchestrate"
         ? "Run the shared deterministic orchestration protocol"
