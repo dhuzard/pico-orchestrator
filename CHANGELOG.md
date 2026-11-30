@@ -8,6 +8,17 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Added
 
+- Backlog-to-batch planner (#132): `/batch prepare|plan|approve|run|status|pause|resume|cancel` in PICO
+  and `pico batch ...` in a terminal. A read-only snapshot of the target's GitHub issues is turned by
+  the session lead into a proposal; `tools/batch_planner.py` validates it deterministically against
+  `schemas/batch-plan.schema.json` (issues only from the snapshot, limits only tightened, criteria
+  quoted from the source issue, dependency DAG, no duplicate or in-flight work, independent review for
+  split or refined issues) and derives the exact dispatcher queue tickets. One typed confirmation binds
+  the plan and the existing batch planner's dry-run result; `run` creates the tickets idempotently,
+  requires the real batch to equal that binding and hands over to the #130 batch engine. Source and
+  queue issue numbers are separate everywhere and source issues are never closed by the batch. New
+  additive tables `batch_plans` and `batch_plan_tickets`. Deterministic offline tests only; the live
+  pilot in `docs/batch-planner.md` has not been run.
 - Multi-issue delivery batches (#130): `issue_dispatcher.py batch plan|approve|status|pause|resume|cancel`.
   One terminal confirmation of a digest-bound plan (issues and digests, dependency DAG, limits,
   expected checks, policy blob) authorizes a bounded batch for one target. Entries launch one at a

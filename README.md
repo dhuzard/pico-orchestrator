@@ -26,7 +26,9 @@ orchestration tool. It does not merge, publish or deploy on its own, and it
 does not judge whether model output is correct. The opt-in issue dispatcher can
 audit and merge its own delivery PRs, and deliver a batch of issues after one
 explicit authorization, only where the target's committed policy grants it
-([docs/issue-dispatcher.md](docs/issue-dispatcher.md)).
+([docs/issue-dispatcher.md](docs/issue-dispatcher.md)). `/batch` prepares such a batch from the
+repository's own GitHub issues for you to review and authorize
+([docs/batch-planner.md](docs/batch-planner.md)).
 
 ```text
  you: /orchestrate <bounded objective>
@@ -669,7 +671,7 @@ pico prompt
 
 When running Pi through the helper, the loaded workflow commands are machine-checked against this registry:
 
-<!-- workflow-command-registry --> /initialize /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto
+<!-- workflow-command-registry --> /initialize /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto /batch
 
 ### Choose a command
 
@@ -685,8 +687,9 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | `/plan-implementation <objective>` | Inspect the code and produce an implementation plan. It does not implement unless you explicitly ask. | `/plan-implementation Add bulk metadata editing with undo.` |
 | `/update-agents [scope]` | Improve `AGENTS.md` using verified repository facts. | `/update-agents Document the test and publishing commands.` |
 | `/orchestrate-auto <objective>` | Work through the orchestration protocol within configured authority, stopping at approval boundaries. | `/orchestrate-auto Fix the failing metadata tests and open a PR.` |
+| `/batch prepare\|plan\|approve\|run\|status\|pause\|resume\|cancel` | Turn GitHub issues into a reviewed, authorized delivery batch for the opt-in dispatcher. | `/batch prepare #42 #43 max 6 hours, 2 repairs, medium risk, automatic merge` |
 
-All commands in the table except `/initialize` and `/lookup` use the shared
+All commands in the table except `/initialize`, `/lookup` and `/batch` use the shared
 orchestration protocol. `/audit`, `/audit-backend`, `/audit-frontend`,
 `/quick-audit`, and `/update-agents` have default objectives when called without
 arguments. `/lookup`, `/orchestrate`, `/plan-implementation`, and
@@ -706,6 +709,29 @@ manage mission state; they do not merge PRs or deploy changes:
 | `/deliver-pause MISSION-ID` | Pause a running mission. |
 | `/deliver-resume MISSION-ID` | Resume a planned or paused mission. |
 | `/deliver-cancel MISSION-ID` | Cancel a mission after interactive confirmation. |
+
+### Deliver several GitHub issues as one authorized batch
+
+With the opt-in [issue dispatcher](docs/issue-dispatcher.md) configured for the
+repository, `/batch` takes you from open issues to a running delivery batch
+without writing queue issues or dispatcher commands:
+
+```text
+/batch prepare #42 #43 #44 max 6 hours, 2 repairs per issue, medium risk, automatic PR and merge
+/batch plan        # selected and excluded issues, order, criteria, risk, limits, blockers
+/batch approve     # type `approve batch <digest prefix>`: the one confirmation
+/batch run         # creates the approved queue tickets and submits the batch
+/batch status      # source issue -> queue ticket -> execution -> PR -> audit -> merge
+```
+
+Preparation is read-only and proposed by the session lead; deterministic code
+validates the proposal (no invented acceptance criteria, no added issues, no
+widened limits, valid dependencies, no duplicate work) and you authorize the
+exact plan. Execution is the existing dispatcher batch with all its gates. A
+prompt is never authorization. `/batch prepare` without issue numbers proposes
+a batch from the open backlog. The same operations exist as `pico batch ...`
+in a terminal. Details, refusal codes and the not-yet-performed live pilot:
+[docs/batch-planner.md](docs/batch-planner.md).
 
 ### Tips for effective requests
 

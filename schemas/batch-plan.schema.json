@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pico.local/schemas/batch-plan.schema.json",
+  "title": "Prepared delivery batch (backlog-to-batch planner, #132)",
+  "description": "A prepared batch over source issues of ONE target repository. `$defs.proposal` is what the planning model writes; tools/batch_planner.py validates it against a read-only snapshot and derives everything else in this document (fingerprints, queue tickets, order, digest). Source issue numbers (target repository) and queue issue numbers (dispatcher queue repository) are different identifiers and never share a field.",
+  "type": "object",
+  "required": ["version", "kind", "plan_id", "digest", "lifecycle", "source", "selected", "excluded", "assessments",
+               "tasks", "order", "limits", "budgets", "failure_policy", "delivery", "required_permissions",
+               "review", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "kind": {"const": "pico-batch-plan"},
+    "plan_id": {"type": "string", "pattern": "^plan-[0-9a-f]{16}$"},
+    "digest": {"$ref": "#/$defs/sha256", "description": "SHA-256 of this document without `digest` and `lifecycle`."},
+    "lifecycle": {
+      "type": "object",
+      "required": ["state"],
+      "additionalProperties": false,
+      "properties": {
+        "state": {"enum": ["prepared", "approved", "materializing", "submitted", "stale", "cancelled"]},
+        "updated_at": {"type": "string"},
+        "reason": {"type": ["string", "null"]}
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["repository", "snapshot_id", "mode", "request", "fingerprints"],
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"$ref": "#/$defs/repository"},
+        "snapshot_id": {"type": "string", "pattern": "^snap-[0-9a-f]{16}$"},
+        "mode": {"enum": ["selected", "discovery"]},
+        "request": {"type": "string", "maxLength": 4000, "description": "The operator's own request text. Never authority."},
+        "fingerprints": {
+          "type": "object",
+          "description": "Source issue number -> SHA-256 of its title, body, state, labels and comments when the snapshot was read.",
+          "propertyNames": {"pattern": "^[1-9][0-9]*$"},
+          "additionalProperties": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "selected": {"type": "array", "items": {"$ref": "#/$defs/issue_decision"}},
+    "excluded": {"type": "array", "items": {"$ref": "#/$defs/issue_decision"}},
+    "assessments": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[1-9][0-9]*$"},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["ambiguity", "risk"],
+        "additionalProperties": false,
+        "properties": {"ambiguity": {"$ref": "#/$defs/ambiguity"}, "risk": {"$ref": "#/$defs/risk"}}
+      }
+    },
+    "tasks": {
+      "type": "array", "minItems": 1, "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["id", "source_issues", "title", "objective", "acceptance_criteria", "scope", "validation",
+                     "depends_on", "dependency_evidence", "estimate", "transformation", "queue_ticket"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"$ref": "#/$defs/task_id"},
+          "source_issues": {"$ref": "#/$defs/source_issues"},
+          "title": {"type": "string"}, "objective": {"type": "string"},
+          "acceptance_criteria": {"$ref": "#/$defs/criteria"},
+          "scope": {"$ref": "#/$defs/scope"},
+          "validation": {"$ref": "#/$defs/validation"},
+          "depends_on": {"type": "array", "items": {"$ref": "#/$defs/task_id"}},
+          "dependency_evidence": {"type": "array", "items": {"$ref": "#/$defs/dependency_evidence"}},
+          "estimate": {
+            "type": "object",
+            "required": ["effort", "hours", "basis", "measured"],
+            "additionalProperties": false,
+            "properties": {
+              "effort": {"enum": ["small", "medium", "large", "unknown"]},
+              "hours": {"type": ["number", "null"]},
+              "basis": {"type": "string"},
+              "measured": {"const": false, "description": "A planning estimate is never a measurement."}
+            }
+          },
+          "transformation": {"$ref": "#/$defs/transformation"},
+          "queue_ticket": {
+            "type": "object",
+            "description": "The exact dispatcher queue issue this task becomes. The approval binds title, body and digest.",
+            "required": ["title", "body", "digest", "marker"],
+            "additionalProperties": false,
+            "properties": {
+              "title": {"type": "string", "maxLength": 200},
+              "body": {"type": "string", "maxLength": 14000},
+              "digest": {"$ref": "#/$defs/sha256", "description": "The dispatcher's own task digest of [title, body]."},
+              "marker": {"type": "string", "pattern": "^pico-batch:plan-[0-9a-f]{16}:[A-Za-z][A-Za-z0-9_-]{0,31}$"}
+            }
+          }
+        }
+      }
+    },
+    "order": {"type": "array", "items": {"$ref": "#/$defs/task_id"}},
+    "limits": {"$ref": "#/$defs/limits"},
+    "budgets": {
+      "type": "object",
+      "required": ["time_hours", "repairs_per_issue", "per_run", "tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "time_hours": {"type": "number"},
+        "repairs_per_issue": {"type": "integer"},
+        "per_run": {
+          "type": "object",
+          "description": "The dispatcher's per-execution caps; null when no dispatcher configuration was readable.",
+          "required": ["max_duration_seconds", "max_lead_calls"],
+          "additionalProperties": false,
+          "properties": {"max_duration_seconds": {"type": ["integer", "null"]}, "max_lead_calls": {"type": ["integer", "null"]}}
+        },
+        "tokens": {
+          "type": "object",
+          "required": ["limit", "note"],
+          "additionalProperties": false,
+          "properties": {"limit": {"type": "null"}, "note": {"type": "string"}}
+        }
+      }
+    },
+    "failure_policy": {"enum": ["stop", "continue_independent"]},
+    "delivery": {
+      "type": "object",
+      "required": ["pull_requests", "merge", "source_issue_reference"],
+      "additionalProperties": false,
+      "properties": {
+        "pull_requests": {"const": "one per task"},
+        "merge": {"const": true, "description": "The #130 engine merges every eligible PR; there is no PR-only batch."},
+        "source_issue_reference": {"const": "refs", "description": "PRs reference source issues with `Refs #N`; a source issue is never closed by the batch."}
+      }
+    },
+    "required_permissions": {"type": "array", "items": {"enum": ["push_branch", "create_pr", "mark_pr_ready", "merge"]}},
+    "review": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/review"}]},
+    "summary": {"type": "string"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "repository": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "task_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
+    "text": {"type": "string", "minLength": 1, "maxLength": 3000},
+    "short": {"type": "string", "minLength": 1, "maxLength": 400},
+    "source_issue": {"type": "integer", "minimum": 1},
+    "source_issues": {"type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true, "items": {"$ref": "#/$defs/source_issue"}},
+    "classification": {"enum": ["READY", "NEEDS_CLARIFICATION", "REQUIRES_HUMAN_REVIEW", "ALREADY_ADDRESSED", "BLOCKED"]},
+    "evidence": {"type": "array", "maxItems": 12, "items": {"$ref": "#/$defs/short"}},
+    "issue_decision": {
+      "type": "object",
+      "required": ["source_issue", "title", "url", "classification", "reason", "evidence", "coverage", "tasks"],
+      "additionalProperties": false,
+      "properties": {
+        "source_issue": {"$ref": "#/$defs/source_issue"},
+        "title": {"type": "string"}, "url": {"type": "string"},
+        "classification": {"$ref": "#/$defs/classification"},
+        "reason": {"$ref": "#/$defs/text"},
+        "evidence": {"$ref": "#/$defs/evidence"},
+        "coverage": {"enum": ["complete", "partial", "uncertain", "none"]},
+        "tasks": {"type": "array", "items": {"$ref": "#/$defs/task_id"}}
+      }
+    },
+    "dimension": {
+      "type": "object",
+      "required": ["level", "unresolved_choices", "repository_evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "level": {"type": "integer", "minimum": 0, "maximum": 10},
+        "unresolved_choices": {"$ref": "#/$defs/evidence"},
+        "repository_evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "ambiguity": {
+      "type": "object",
+      "description": "The existing rubric (docs/ambiguity.md): `score` is the maximum of the five dimensions.",
+      "required": ["score", "assessment"],
+      "additionalProperties": false,
+      "properties": {
+        "score": {"type": "integer", "minimum": 0, "maximum": 10},
+        "assessment": {
+          "type": "object",
+          "required": ["outcome", "contract", "design", "evidence", "authority"],
+          "additionalProperties": false,
+          "properties": {
+            "outcome": {"$ref": "#/$defs/dimension"}, "contract": {"$ref": "#/$defs/dimension"},
+            "design": {"$ref": "#/$defs/dimension"}, "evidence": {"$ref": "#/$defs/dimension"},
+            "authority": {"$ref": "#/$defs/dimension"}
+          }
+        }
+      }
+    },
+    "risk": {
+      "type": "object",
+      "required": ["failure_cost", "security_sensitive", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "failure_cost": {"enum": ["low", "medium", "high", "critical"]},
+        "security_sensitive": {"type": "boolean"},
+        "evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "criteria": {
+      "type": "array", "minItems": 1, "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["text", "origin", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "text": {"type": "string", "minLength": 1, "maxLength": 300},
+          "origin": {"enum": ["source", "repository"], "description": "source: `evidence` is a verbatim quote from `source_issue` (title, body or a comment). repository: `evidence` is an existing repository-relative file that establishes the check."},
+          "source_issue": {"$ref": "#/$defs/source_issue"},
+          "evidence": {"$ref": "#/$defs/short"}
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["components", "paths"],
+      "additionalProperties": false,
+      "properties": {
+        "components": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"$ref": "#/$defs/short"}},
+        "paths": {"type": "array", "minItems": 1, "maxItems": 40, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 200}}
+      }
+    },
+    "validation": {
+      "type": "object",
+      "required": ["commands", "expected_checks"],
+      "additionalProperties": false,
+      "properties": {
+        "commands": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "expected_checks": {"type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 200}}
+      }
+    },
+    "dependency_evidence": {
+      "type": "object",
+      "required": ["on", "kind", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "on": {"$ref": "#/$defs/task_id"},
+        "kind": {"enum": ["explicit", "inferred"], "description": "explicit: `evidence` is a verbatim quote from one of the task's source issues. inferred: the planner's reasoning, shown as such."},
+        "evidence": {"$ref": "#/$defs/short"}
+      }
+    },
+    "transformation": {
+      "type": "object",
+      "required": ["kind", "explanation"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["none", "refine", "split", "consolidate"]},
+        "explanation": {"type": "string", "maxLength": 1500}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "required": ["max_hours", "max_repairs_per_issue", "risk_ceiling"],
+      "additionalProperties": false,
+      "properties": {
+        "max_hours": {"type": "number", "exclusiveMinimum": 0, "maximum": 24},
+        "max_repairs_per_issue": {"type": "integer", "minimum": 0, "maximum": 2},
+        "risk_ceiling": {"enum": ["low", "medium"]}
+      }
+    },
+    "review": {
+      "type": "object",
+      "description": "An independent read-only planning review, required when an issue is refined, split or consolidated or its coverage is not complete.",
+      "required": ["reviewer", "independent", "verdict", "covered_source_issues", "findings"],
+      "additionalProperties": false,
+      "properties": {
+        "reviewer": {"$ref": "#/$defs/short"},
+        "independent": {"type": "boolean"},
+        "verdict": {"enum": ["pass", "fail"]},
+        "covered_source_issues": {"type": "array", "items": {"$ref": "#/$defs/source_issue"}},
+        "findings": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/short"}}
+      }
+    },
+    "proposal": {
+      "type": "object",
+      "description": "Written by the planning model. Data only: nothing here grants authority.",
+      "required": ["version", "kind", "snapshot_id", "summary", "issues", "tasks"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "kind": {"const": "pico-batch-proposal"},
+        "snapshot_id": {"type": "string", "pattern": "^snap-[0-9a-f]{16}$"},
+        "summary": {"$ref": "#/$defs/text"},
+        "issues": {
+          "type": "array", "minItems": 1, "maxItems": 30,
+          "items": {
+            "type": "object",
+            "required": ["source_issue", "classification", "reason", "evidence", "coverage", "ambiguity", "risk"],
+            "additionalProperties": false,
+            "properties": {
+              "source_issue": {"$ref": "#/$defs/source_issue"},
+              "classification": {"$ref": "#/$defs/classification"},
+              "reason": {"$ref": "#/$defs/text"},
+              "evidence": {"$ref": "#/$defs/evidence"},
+              "coverage": {"enum": ["complete", "partial", "uncertain", "none"]},
+              "ambiguity": {"$ref": "#/$defs/ambiguity"},
+              "risk": {"$ref": "#/$defs/risk"}
+            }
+          }
+        },
+        "tasks": {
+          "type": "array", "maxItems": 10,
+          "items": {
+            "type": "object",
+            "required": ["id", "source_issues", "title", "objective", "acceptance_criteria", "scope", "validation",
+                         "depends_on", "estimate", "transformation"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {"$ref": "#/$defs/task_id"},
+              "source_issues": {"$ref": "#/$defs/source_issues"},
+              "title": {"type": "string", "minLength": 1, "maxLength": 120},
+              "objective": {"type": "string", "minLength": 1, "maxLength": 2400},
+              "acceptance_criteria": {"$ref": "#/$defs/criteria"},
+              "scope": {"$ref": "#/$defs/scope"},
+              "validation": {"$ref": "#/$defs/validation"},
+              "depends_on": {"type": "array", "maxItems": 9, "uniqueItems": true, "items": {"$ref": "#/$defs/task_id"}},
+              "dependency_evidence": {"type": "array", "maxItems": 9, "items": {"$ref": "#/$defs/dependency_evidence"}},
+              "estimate": {
+                "type": "object",
+                "required": ["effort", "basis"],
+                "additionalProperties": false,
+                "properties": {
+                  "effort": {"enum": ["small", "medium", "large", "unknown"]},
+                  "hours": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 24},
+                  "basis": {"$ref": "#/$defs/short"}
+                }
+              },
+              "transformation": {"$ref": "#/$defs/transformation"}
+            }
+          }
+        },
+        "limits": {"$ref": "#/$defs/limits"},
+        "failure_policy": {"enum": ["stop", "continue_independent"]},
+        "review": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/review"}]}
+      }
+    }
+  }
+}

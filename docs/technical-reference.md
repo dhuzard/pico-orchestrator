@@ -29,6 +29,7 @@ concern:
 | `schemas/project-routing.schema.json` | The shape of allowed project-local constraints (`.pi/routing.yaml`). |
 | `tools/routing_engine.py` | The single implementation of the evaluator: safe YAML loading, schema validation, match-expression evaluation, precedence/fallback selection, risk-floor overrides, the no-downgrade override algorithm, execution-plan schema/semantic validation, primary-intent derivation, plan materialization, post-route capacity assignment, and backend-binding resolution. Imported by the static validator and the runtime adapter -- never reimplemented. |
 | `prompts/orchestrate.md` | The operational protocol an orchestrating agent follows. It mirrors (never redefines) the schema's required field list and the policy's routes/fallback/review categories, executes a returned `execution_plan` generically via `backend_bindings`, and instructs the agent to call the `route_task` tool rather than select routes or interpret backend/model names itself. |
+| `schemas/batch-plan.schema.json` | The prepared delivery batch contract (version 1) and, in `$defs.proposal`, what a planning model may write. `tools/batch_planner.py` is its only validator; it adds no route logic. |
 | `tests/routing-cases.yaml` | Fixtures for the deterministic evaluator, consumed by both the static validator and the runtime tests. |
 | `templates/project-routing.yaml` | A safe, constraints-only example for a new project's `.pi/routing.yaml`. |
 
@@ -2609,6 +2610,49 @@ refused (`OBJECTIVE_INVALID`).
 (the JSON carries `error_code`). Coverage: `tests/test_headless_run.py` drives
 a fake `pi` on PATH that creates and finishes, settles, crashes or hangs a
 real parent run through `tools/parent_orchestration.py`.
+
+### Backlog-to-batch planner
+
+`tools/batch_planner.py` and the `/batch` command (`extensions/batch-commands.ts`,
+registered by `extensions/workflow-commands.ts`; `pico batch ...` in
+`scripts/use-latest.sh`) prepare a dispatcher delivery batch from the target's
+own GitHub issues. The full description is [batch-planner.md](batch-planner.md);
+the contract in short:
+
+- **Planning is a model's proposal, nothing more.** `/batch prepare` writes a
+  read-only snapshot (issues, comments, fingerprints, open pull requests, open
+  plans; resolved with `resolve_target`) and gives the session lead
+  `prompts/batch-prepare.md`. The lead writes one proposal file and runs
+  `validate`. It is not an `/orchestrate` run and launches no workers.
+- **Validation is deterministic.** `prepare()` checks the proposal against
+  `schemas/batch-plan.schema.json` and the snapshot: issues only from the
+  snapshot, limits only tightened below the operator's, ambiguity by the
+  existing rubric, acceptance criteria quoted verbatim from the source issue or
+  backed by an existing file, bounded non-overlapping scopes, a dependency DAG,
+  no duplicate or in-flight work, an independent review for transformed issues.
+  It derives each task's exact queue ticket and the plan digest.
+- **One approval.** `approve` dry-runs the existing
+  `delivery_batch.build_plan` on those exact tickets and has the operator type
+  `approve batch <prefix>` for a digest over the plan and that execution
+  binding. Approved plans live in the dispatcher database (`batch_plans`,
+  `batch_plan_tickets`; additive).
+- **Hand-over.** `run` creates the tickets once through a fixed-argument queue
+  adapter, builds the real batch plan from the live queue issues, requires it
+  to equal the binding, and calls the existing `delivery_batch.authorize`.
+  Scheduling, routing, worktrees, publication, audit and merge are unchanged
+  dispatcher behaviour.
+- **Identifiers.** Source issue numbers (target) and queue issue numbers
+  (queue repository) are separate fields everywhere. Tickets instruct
+  `Refs #<source>`; the batch never closes a source issue.
+- **Status.** `status --json` (`pico-batch-status`, version 1) gives the chain
+  source issue → task → approval → queue ticket → execution → run → pull
+  request → audit → merge, with measured audit tokens only.
+
+Coverage: `tests/test_batch_planner.py` (fake GitHub, queue, `pico exec` and
+auditor around the unchanged dispatcher tick, batch engine and autopilot; the
+real launcher with a fake `pi`) and `tests/batch-commands.test.ts` (command
+registration, confirmation dialog, the model tool-call guard). The proposals in
+those tests are hand-written; no live model-planned batch has been delivered.
 
 ### Repository-scoped child launcher
 

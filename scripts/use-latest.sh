@@ -60,6 +60,7 @@ Usage:
   use-latest.sh workspace schedule <workspace-manifest> [--max-parallel N] [--allow-mutation] [--resume-interrupted] [--json] [--no-access-check]
   use-latest.sh workspace launch|status|cancel <workspace-manifest> [--task <id>] [--allow-mutation] [--resume] [--no-wait] [--ignore-budget] [--no-access-check]
   use-latest.sh workspace preflight <workspace-manifest> [--allow-mutation] [--json] [--no-access-check]
+  use-latest.sh batch prepare [request...] | plan | approve | run [--materialize-only] | status | pause | resume | cancel   (in the target checkout)
   use-latest.sh exec start|status|cancel --repo owner/repository --execution-id <id> [--target repo] [--objective ...] [--allow-mutation] [--resume] [--no-wait] [--max-duration SECONDS] [--max-lead-calls N] [--lead-calls-warn-at N]
   use-latest.sh preflight|doctor [target-repo] [--json]
   use-latest.sh sync [target-repo] [--copy-extension] [--github-templates] [--overwrite]
@@ -90,6 +91,8 @@ Examples:
   pico watch . --workspace workspace.yaml   # browser view of one workspace across repositories
   pico watch . --workspace workspace.yaml --controls   # plus confirmed actions: validate, request PR, CI, promote
   pico exec start --repo o/r --execution-id nightly-1 --objective "..."   # headless bounded run
+  pico batch prepare "#42 #43 max 6 hours, 2 repairs, medium risk, automatic merge"   # plan a delivery batch from issues
+  pico batch approve && pico batch run   # one typed confirmation, then queue tickets and the dispatcher batch
   pico sync .
   pico pin .
   pico models show                 # light, economy, standard, high, max
@@ -529,6 +532,16 @@ uninstall_pico() {
   if [[ "$purge_config" == true ]]; then rm -rf "$CONFIG_DIR"; echo "Removed config: $CONFIG_DIR"; fi
 }
 
+# Open Pi in the current directory with the first-party extensions; arguments go to Pi.
+launch_pi() {
+  # Pin the exact Claude executable before Pi loads extensions; routed
+  # preflight fails closed (BACKEND_IDENTITY_UNINITIALIZED) without it.
+  local backend_identity
+  backend_identity="$(python3 "$RUNTIME/tools/claude_backend.py" "$PWD")"
+  export PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY="$backend_identity"
+  exec pi -e "$RUNTIME/extensions/model-router.ts" -e "$RUNTIME/extensions/workflow-commands.ts" -e "$RUNTIME/extensions/mission-controller.ts" -e "$RUNTIME/extensions/orchestration-lifecycle.ts" "$@"
+}
+
 cmd="${1:-}"
 if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
   usage
@@ -669,11 +682,7 @@ EOF
     ensure_repo
     activate_model_config
     cd "$target"
-    # Pin the exact Claude executable before Pi loads extensions; routed
-    # preflight fails closed (BACKEND_IDENTITY_UNINITIALIZED) without it.
-    backend_identity="$(python3 "$RUNTIME/tools/claude_backend.py" "$PWD")"
-    export PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY="$backend_identity"
-    exec pi -e "$RUNTIME/extensions/model-router.ts" -e "$RUNTIME/extensions/workflow-commands.ts" -e "$RUNTIME/extensions/mission-controller.ts" -e "$RUNTIME/extensions/orchestration-lifecycle.ts" ${pi_args[@]+"${pi_args[@]}"}
+    launch_pi ${pi_args[@]+"${pi_args[@]}"}
     ;;
   watch)
     target="."
@@ -743,6 +752,28 @@ EOF
     ensure_repo
     activate_model_config
     exec python3 "$RUNTIME/tools/headless_run.py" "$op" --target "$target" ${exec_args[@]+"${exec_args[@]}"}
+    ;;
+  batch)
+    # Backlog-to-batch planner (#132), run in the target checkout. `prepare`
+    # opens PICO with `/batch prepare <request>` (planning needs the session
+    # lead); every other operation is the deterministic tools/batch_planner.py.
+    # Nothing here schedules or merges: `run` hands over to the dispatcher batch.
+    case "${1:-}" in
+      prepare|snapshot|validate|plan|approve|run|status|pause|resume|cancel) ;;
+      *)
+        echo "batch requires prepare, plan, approve, run, status, pause, resume or cancel" >&2
+        exit 2
+        ;;
+    esac
+    op="$1"; shift
+    apply_project_pin "."
+    ensure_repo
+    if [[ "$op" == "prepare" ]]; then
+      activate_model_config
+      # One argv element: the request is never evaluated by a shell.
+      launch_pi "/batch prepare $*"
+    fi
+    exec python3 "$RUNTIME/tools/batch_planner.py" --target . ${PI_TARGET_REPOSITORY:+--repo "$PI_TARGET_REPOSITORY"} "$op" "$@"
     ;;
   prompt)
     ensure_repo
