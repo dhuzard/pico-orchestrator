@@ -24,7 +24,8 @@ used: no `--fallback-model`, no other backend, no paid API key when the target
 asks for the subscription login. A missing binary, an unsupported version, a
 missing login or the wrong kind of login is `Unavailable` (nothing was started).
 A timeout, a quota or authentication error, tool use, a model other than the
-one requested, or output that is not the report is `Failed`. Neither can pass
+one requested (Claude Code only: Codex does not report the serving model), or
+output that is not the report is `Failed`. Neither can pass
 an audit.
 
 Flag provenance. Claude Code flags were read from `claude --help` of 2.1.332
@@ -57,12 +58,19 @@ AUTH_MODES = ("subscription", "api-key", "any")
 PROFILE_TIER = "high"            # the default audit model is the family's `high` capacity profile
 CODEX_PROVIDER_PREFIX = "openai-codex/"
 PROBE_TIMEOUT = 20
+KILL_GRACE = 5
 MAX_OUTPUT = 8 * 1024 * 1024
 # What a model process needs to start and reach its provider. Everything else is withheld.
 ENV_NAMES = ("PATH", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "TMP", "TEMP",
              "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
              "ALL_PROXY", "https_proxy", "http_proxy", "no_proxy", "all_proxy")
-CLAUDE_ENV = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+# Where Claude Code keeps or receives its own login. Under `subscription` no other CLAUDE_* or ANTHROPIC_* variable
+# is forwarded: a base URL, provider switch, custom header or model alias override could redirect or re-bill the audit.
+CLAUDE_ENV = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR",
+              "CLAUDE_CODE_OAUTH_TOKEN")
+LOCALE = ("LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY")
+CLAUDE_LOGINS = ("claude.ai", "oauth_token")   # `authMethod` values that are the subscription login; anything else is not
+CLAUDE_MODEL = re.compile(r"^claude-[a-z0-9][a-z0-9.-]{2,90}$")  # a full model id: an alias can resolve to another model
 # Provider keys that would bill an API account. Forwarded only when the target selects api-key or any.
 API_KEY_ENV = {CLAUDE: ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), CODEX: ("OPENAI_API_KEY", "CODEX_API_KEY")}
 CLAUDE_FLAGS = ("--json-schema", "--tools", "--system-prompt", "--no-session-persistence", "--strict-mcp-config",
@@ -97,34 +105,41 @@ def execute(argv: list[str], *, stdin: str = "", env: dict | None = None, cwd: s
     """Run one fixed-argument process in its own process group; kill the whole group on timeout. Never a shell."""
     try:
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, env=env, cwd=cwd, start_new_session=True)
+                                   env=env, cwd=cwd, start_new_session=True)
     except OSError as exc:
         raise FileNotFoundError(argv[0]) from exc
     try:
-        out, err = process.communicate(stdin, timeout=timeout)
+        out, err = process.communicate(stdin.encode("utf-8"), timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             pass
-        process.communicate()
+        try:  # a descendant that left the group can still hold the pipes: never wait for it
+            process.communicate(timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            for pipe in (process.stdout, process.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         raise TimeoutError(argv[0]) from None
-    return process.returncode, out[:MAX_OUTPUT], err[:MAX_OUTPUT]
+    return (process.returncode, out[:MAX_OUTPUT].decode("utf-8", errors="replace"),
+            err[:MAX_OUTPUT].decode("utf-8", errors="replace"))
 
 
 def child_env(backend: str, auth: str, home: str | None = None, source: dict | None = None) -> dict:
     """The allowlisted environment of one auditor process. Names only by rule; no GitHub, SSH or Git variable."""
     source = dict(os.environ if source is None else source)
     keys = API_KEY_ENV[backend]
-    env = {name: source[name] for name in ENV_NAMES if name in source}
+    env = {name: source[name] for name in (*ENV_NAMES, *LOCALE) if name in source}
     for name, value in source.items():
-        if name.startswith("LC_"):
-            env[name] = value
-        elif backend == CLAUDE and (name in CLAUDE_ENV or name.startswith(("CLAUDE_", "ANTHROPIC_"))) and name not in keys:
+        if backend == CLAUDE and name in CLAUDE_ENV:
             env[name] = value  # the stored login lives under HOME / CLAUDE_CONFIG_DIR / CLAUDE_CODE_OAUTH_TOKEN
-        elif name in keys and auth != "subscription":
-            env[name] = value
+        elif auth != "subscription" and (name in keys or (backend == CLAUDE and name.startswith(("CLAUDE_", "ANTHROPIC_")))):
+            env[name] = value  # the target chose api-key or any: the operator's provider configuration applies
     if backend == CODEX:
+        env.pop("HOME", None)
         # Codex finds its login under CODEX_HOME; HOME is a throwaway directory so `~` holds nothing of the operator's.
         env["CODEX_HOME"] = source.get("CODEX_HOME") or str(Path(source.get("HOME") or Path.home()) / ".codex")
         env["HOME"] = home or env["CODEX_HOME"]
@@ -174,6 +189,8 @@ def _probe(run, argv: list[str], env: dict) -> tuple[int, str, str]:
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{Path(argv[0]).name} cannot be started") from None
     except TimeoutError:
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{Path(argv[0]).name} did not answer a status query") from None
+    except Exception as exc:  # noqa: BLE001 - any other probe failure is the same refusal
+        raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{Path(argv[0]).name} status query failed ({type(exc).__name__})") from None
 
 
 def _require_auth(wanted: str, found: str, backend: str) -> None:
@@ -189,6 +206,9 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
     backend, auth = options["backend"], options.get("auth") or "subscription"
     model = options.get("model") or default_model(backend)
     name = "claude" if backend == CLAUDE else "codex"
+    if backend == CLAUDE and not CLAUDE_MODEL.fullmatch(model):
+        raise Unavailable("AUDIT_MODEL_UNRESOLVED", f"{model!r} is an alias, not a Claude model id; name the exact model "
+                          "(for example claude-opus-5-5) so the audited model cannot change underneath an approval")
     found = which(name)
     if not found:
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{name} is not installed for the dispatcher's user")
@@ -207,7 +227,9 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{name} --version failed")
     version = ".".join(match.groups())
     code, help_text, help_err = _probe(run, [executable, "--help"] if backend == CLAUDE else [executable, "exec", "--help"], env)
-    missing = [flag for flag in (CLAUDE_FLAGS if backend == CLAUDE else CODEX_FLAGS) if flag not in help_text + help_err]
+    listed = help_text + help_err
+    missing = [flag for flag in (CLAUDE_FLAGS if backend == CLAUDE else CODEX_FLAGS)
+               if not re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", listed)]
     if code != 0 or missing:
         raise Unavailable("AUDIT_BACKEND_UNSUPPORTED", f"{name} {version} lacks {', '.join(missing) or 'a usable help output'}; "
                           "upgrade it")
@@ -224,7 +246,7 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
         method = str(status.get("authMethod") or "")
         if status.get("loggedIn") is not True:
             mode = "none"
-        elif status.get("apiProvider") == "firstParty" and "key" not in method.lower():
+        elif status.get("apiProvider") == "firstParty" and method in CLAUDE_LOGINS:
             mode = "subscription"
         else:
             mode = "api-key"
@@ -294,12 +316,14 @@ def parse_claude(code: int, out: str, err: str, model: str) -> tuple[object, dic
                      f"claude reported {str(result.get('subtype'))[:40]} (exit {code})", usage)
     if result.get("permission_denials"):
         raise Failed("AUDIT_TOOL_USE", "the auditor tried to use a tool; the audit is discarded", usage)
-    served = [name for name in (result.get("modelUsage") or {}) if isinstance(name, str)]
-    if not any(model in name for name in served):
-        raise Failed("AUDIT_MODEL_MISMATCH", f"claude did not report a run on {model}; no other model is accepted", usage)
+    reported = result.get("modelUsage")
+    served = sorted(name for name in reported if isinstance(name, str)) if isinstance(reported, dict) else []
+    dated = re.compile(re.escape(model) + r"(-\d{8})?")
+    if not served or not all(dated.fullmatch(name) for name in served):  # every model of the run, exactly the requested id
+        raise Failed("AUDIT_MODEL_MISMATCH", f"claude did not report a run on {model} alone; no other model is accepted", usage)
     if not isinstance(result.get("structured_output"), dict):
         raise Failed("AUDIT_OUTPUT_INVALID", "claude returned no structured output", usage)
-    return result["structured_output"], usage, {"served_models": sorted(served)[:5]}
+    return result["structured_output"], usage, {"served_models": served[:5]}
 
 
 def parse_codex(code: int, out: str, err: str, answer: str | None) -> tuple[object, dict, dict]:
@@ -372,3 +396,7 @@ def run_audit(session: dict, system: str, prompt: str, schema: dict, *, timeout:
             raise Failed("AUDIT_TIMEOUT", f"the auditor did not finish in {int(timeout)} s and was killed") from None
         except FileNotFoundError:
             raise Failed("AUDIT_BACKEND_FAILED", "the auditor executable disappeared") from None
+        except Failed:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an attempt was started: it must count as one, never loop
+            raise Failed("AUDIT_BACKEND_FAILED", f"the auditor run failed ({type(exc).__name__})") from None

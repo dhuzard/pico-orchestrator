@@ -248,6 +248,10 @@ def validate_config(raw, targets: dict, expected: dict, has_target_credentials: 
         if ("model" in options or merged["model"] is not None) and (
                 not isinstance(merged["model"], str) or not MODEL.fullmatch(merged["model"])):
             raise ValueError("delivery_autopilot model must be a model id")
+        if merged["backend"] == audit_backends.CLAUDE and merged["model"] is not None \
+                and not audit_backends.CLAUDE_MODEL.fullmatch(merged["model"]):
+            raise ValueError("delivery_autopilot model for claude-code must be a full model id such as claude-opus-5-5, "
+                             "not an alias")
         size = merged["max_diff_bytes"]
         if type(size) is not int or not 1 <= size <= 2_000_000:
             raise ValueError("delivery_autopilot max_diff_bytes must be an integer from 1 to 2000000")
@@ -659,6 +663,8 @@ def call_cli(session: dict, prompt: str, *, timeout: int = CLI_TIMEOUT_SECONDS) 
         error = AutopilotError(f"{session['backend']}: {exc}"[:300])
         error.usage = exc.usage
         raise error from None
+    except Exception as exc:  # noqa: BLE001 - a started audit always counts as an attempt
+        raise AutopilotError(f"{session['backend']}: AUDIT_BACKEND_FAILED: {type(exc).__name__}") from None
     try:
         jsonschema.validate(report, REPORT_SCHEMA)
     except jsonschema.ValidationError:

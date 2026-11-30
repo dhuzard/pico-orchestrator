@@ -629,6 +629,11 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     if used >= allowed:
         return _block(cfg, db, entry, f"REPAIRS_EXHAUSTED after {used} of {allowed}: {code}: {detail}",
                       url=item.get("pr_url"))
+    import delivery_autopilot
+    drift = delivery_autopilot.audit_drift(delivery_autopilot.settings(cfg, plan["repository"]) or {"max_diff_bytes": None},
+                                           {"audit": plan.get("audit")})
+    if drift:  # a repair is a launch: never under audit settings other than the approved ones
+        return pause_for_drift(cfg, db, entry["batch_id"], drift)
     pr = _read(gh_json, ["api", f"repos/{plan['repository']}/pulls/{entry['pr_number']}"])
     ref = (pr.get("head") or {}).get("ref") if isinstance(pr, dict) else None
     if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", ref) or pr.get("state") != "open":

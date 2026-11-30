@@ -123,12 +123,18 @@ class PreflightTest(unittest.TestCase):
         def hangs(argv, **kwargs):
             raise TimeoutError(argv[0])
         with patch.object(backends.os.path, "abspath", side_effect=lambda p: p), patch("claude_backend.resolve", return_value=Path("/c")):
-            refused(self, "AUDIT_BACKEND_UNAVAILABLE", backends.prepare, {"backend": backends.CLAUDE, "model": "m"},
+            refused(self, "AUDIT_BACKEND_UNAVAILABLE", backends.prepare, {"backend": backends.CLAUDE, "model": "claude-opus-5-5"},
                     run=hangs, which=lambda name: "/c", source_env=BASE_ENV)
 
     def test_a_paid_api_login_is_never_used_unless_the_target_says_so(self):
         for status in (claude_status(method="api_key"), claude_status(provider="bedrock"), claude_status(method="apiKeyHelper")):
             refused(self, "AUDIT_AUTH_MODE_REFUSED", prepare, Cli("claude", status=status), backends.CLAUDE)
+        for unknown in ("console", "third_party", "", None):  # only the known subscription logins count as one
+            refused(self, "AUDIT_AUTH_MODE_REFUSED", prepare, Cli("claude", status=claude_status(method=unknown)), backends.CLAUDE)
+        for alias in ("opus", "sonnet", "haiku", "5"):
+            refused(self, "AUDIT_MODEL_UNRESOLVED", prepare, Cli("claude", status=claude_status()), backends.CLAUDE, model=alias)
+        self.assertEqual(prepare(Cli("claude", status=claude_status(method="oauth_token")), backends.CLAUDE)["auth_mode"],
+                         "subscription (oauth_token)")
         self.assertEqual(prepare(Cli("claude", status=claude_status(method="api_key")), backends.CLAUDE, auth="api-key")["auth_mode"],
                          "api-key (api_key)")
         refused(self, "AUDIT_AUTH_MODE_REFUSED", prepare, Cli("claude", status=claude_status()), backends.CLAUDE, auth="api-key")
@@ -165,6 +171,15 @@ class IsolationTest(unittest.TestCase):
         codex = backends.child_env(backends.CODEX, "subscription", home="/tmp/x", source=BASE_ENV)
         self.assertEqual((codex["HOME"], codex["CODEX_HOME"]), ("/tmp/x", "/home/op/.codex"))  # `~` is empty for the model
         self.assertNotIn("CLAUDE_CONFIG_DIR", codex)
+        redirect = {"ANTHROPIC_BASE_URL": "https://gateway", "ANTHROPIC_CUSTOM_HEADERS": "x-api-key: k", "CLAUDE_CODE_USE_BEDROCK": "1",
+                    "ANTHROPIC_FOUNDRY_API_KEY": "k", "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-1", "LC_GH_TOKEN": "t",
+                    "CLAUDE_CODE_OAUTH_TOKEN": "login"}
+        strict = backends.child_env(backends.CLAUDE, "subscription", source={**BASE_ENV, **redirect})
+        self.assertEqual({k for k in strict if k.startswith(("ANTHROPIC_", "CLAUDE_", "LC_"))},
+                         {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL"})  # the login, nothing that redirects it
+        self.assertEqual(backends.child_env(backends.CLAUDE, "any", source={**BASE_ENV, **redirect})["ANTHROPIC_BASE_URL"], "https://gateway")
+        no_home = backends.child_env(backends.CODEX, "subscription", home="/tmp/x", source={"PATH": "/usr/bin"})
+        self.assertEqual(no_home["HOME"], "/tmp/x")
         paid = backends.child_env(backends.CLAUDE, "api-key", source=BASE_ENV)
         self.assertEqual(paid["ANTHROPIC_API_KEY"], "sk-ant-paid")  # only by the target's explicit choice
         self.assertNotIn("OPENAI_API_KEY", paid)
@@ -230,11 +245,24 @@ class IsolationTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20)
         with self.assertRaises(FileNotFoundError):
             backends.execute(["/nonexistent/auditor"])
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):  # a descendant that left the process group keeps the pipe open
+            backends.execute([sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
+                              "'import time; time.sleep(40)'], start_new_session=True); time.sleep(40)"], timeout=1)
+        self.assertLess(time.monotonic() - started, 1 + backends.KILL_GRACE + 10)
+        self.assertEqual(backends.execute([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok \\xff')"])[1], "ok \ufffd")
         session = {"backend": backends.CLAUDE, "model": "m", "executable": "/c", "auth": "subscription"}
 
         def hangs(argv, **kwargs):
             raise TimeoutError(argv[0])
         refused(self, "AUDIT_TIMEOUT", backends.run_audit, session, "S", "P", {}, timeout=7, run=hangs, source_env=BASE_ENV)
+
+        def explodes(argv, **kwargs):
+            raise RecursionError("anything unexpected")
+        refused(self, "AUDIT_BACKEND_FAILED", backends.run_audit, session, "S", "P", {}, timeout=7, run=explodes, source_env=BASE_ENV)
+        with patch.object(backends.os.path, "abspath", side_effect=lambda p: p), patch("claude_backend.resolve", return_value=Path("/c")):
+            refused(self, "AUDIT_BACKEND_UNAVAILABLE", backends.prepare, {"backend": backends.CLAUDE, "model": "claude-opus-5-5"},
+                    run=explodes, which=lambda name: "/c", source_env=BASE_ENV)
 
 
 class OutputTest(unittest.TestCase):
@@ -259,9 +287,14 @@ class OutputTest(unittest.TestCase):
     def test_claude_must_have_run_on_the_requested_model(self):
         refused(self, "AUDIT_MODEL_MISMATCH", self.claude, claude_result(model="claude-haiku-5-5"))
         refused(self, "AUDIT_MODEL_MISMATCH", self.claude, claude_result(modelUsage={}))
-        candidate, _, facts = self.claude(claude_result(modelUsage={"claude-opus-5-5": {}, "claude-haiku-5-5": {}}))
-        self.assertEqual((candidate, facts["served_models"]), (report(), ["claude-haiku-5-5", "claude-opus-5-5"]))
-        self.assertEqual(self.claude(claude_result(model="claude-sonnet-5-5"), model="sonnet")[0], report())  # an alias resolves
+        refused(self, "AUDIT_MODEL_MISMATCH", self.claude, claude_result(modelUsage={"claude-opus-5-5": {}, "claude-haiku-5-5": {}}))
+        refused(self, "AUDIT_MODEL_MISMATCH", self.claude, claude_result(modelUsage=["claude-opus-5-5"]))
+        for requested, served in (("opus", "claude-opus-4-1"), ("claude-opus-5", "claude-opus-5-5"),
+                                  ("claude-opus-5-5", "claude-opus-5-50"), ("5", "claude-haiku-5-5")):
+            with self.subTest(requested=requested, served=served):  # never a substring or prefix match
+                refused(self, "AUDIT_MODEL_MISMATCH", self.claude, claude_result(model=served), model=requested)
+        candidate, _, facts = self.claude(claude_result(model="claude-opus-5-5-20261101"))  # the dated form of the same id
+        self.assertEqual((candidate, facts["served_models"]), (report(), ["claude-opus-5-5-20261101"]))
         legacy = (0, json.dumps([{"type": "system"}, json.loads(claude_result()[1])]), "")
         self.assertEqual(self.claude(legacy)[0], report())
 
@@ -323,6 +356,8 @@ class ConfigTest(unittest.TestCase):
                                  ({"auth": "api-key"}, "auth applies to"),
                                  ({"backend": "codex-cli", "model": "openai-codex/gpt-6.1-sol"}, "model must be a model id"),
                                  ({"backend": "claude-code", "fallback_model": "sonnet"}, "accept only"),
+                                 ({"backend": "claude-code", "model": "opus"}, "full model id"),
+                                 ({"backend": "claude-code", "model": "sonnet"}, "full model id"),
                                  ({"backend": "claude-code", "model": None}, "model must be a model id")):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
                 self.validate(options, provider_env="/p.env")
@@ -426,6 +461,15 @@ class CliAuditTest(AutopilotBase):
         self.assertIsNone(self.step(self.api))  # no fourth attempt, nothing merged, no other backend tried
         self.assertEqual((len(self.audits), self.github.merges(), self.api.requests), (3, [], []))
 
+    def test_unexpected_auditor_exception_counts_as_an_attempt_and_backs_off(self):
+        self.outcomes = [ValueError("undecodable output")]
+        self.assertEqual(self.step(self.api), "retry")
+        rec = self.rec()
+        self.assertEqual((rec["attempts"], len(self.audits)), (1, 1))
+        self.assertIn("AUDIT_BACKEND_FAILED: ValueError", rec["reason"])
+        self.assertIsNone(self.step(self.api))  # backed off: the next poll does not start another audit
+        self.assertEqual(len(self.audits), 1)
+
     def test_usage_the_backend_did_not_report_is_not_invented(self):
         self.cfg["delivery_autopilot"][REPO].update(backend="codex-cli")
         self.session.update(backend="codex-cli", model="gpt-6.1-sol", auth_mode="subscription (chatgpt)")
@@ -443,7 +487,7 @@ class CliAuditTest(AutopilotBase):
 
 
 class ApiBackendTest(AutopilotBase):
-    def test_the_anthropic_api_backend_is_unchanged_and_records_its_provenance(self):
+    def test_the_anthropic_api_backend_still_audits_and_merges_and_now_records_its_provenance(self):
         model = FakeModel(report())
         self.assertEqual(self.step(model), "passed+merged")
         rec = self.rec()

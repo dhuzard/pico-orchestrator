@@ -357,15 +357,22 @@ gate) is the same on all of them.
 With only CLI backends configured, `provider_env_file` is not needed and no
 Anthropic API key has to exist. `model` is the backend's own model id; when it is
 omitted for a CLI backend it follows PICO's `high` model profile, read at audit
-time. `auth` (CLI backends only) is `subscription` (default), `api-key` or `any`.
+time. For `claude-code` it must be a full id such as `claude-opus-5-5`: an alias
+(`opus`, `sonnet`) is refused, because what it resolves to can change. `auth` (CLI backends only) is `subscription` (default), `api-key` or `any`.
 
 **Nothing is substituted.** The configured backend and model are the only ones
 used: there is no fallback model, no second backend, and with `auth:
 subscription` the provider API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-`OPENAI_API_KEY`, `CODEX_API_KEY`) are removed from the auditor's environment and a
-CLI that reports an API-key or third-party login is refused
-(`AUDIT_AUTH_MODE_REFUSED`). A paid key is used only when you set `auth` to
-`api-key` or `any`.
+`OPENAI_API_KEY`, `CODEX_API_KEY`) are not passed to the auditor. For Claude Code
+no other `ANTHROPIC_*` or `CLAUDE_*` variable is passed either, except
+`CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_OAUTH_TOKEN` (where its login lives): a base
+URL, provider switch, custom header or model-alias override in the dispatcher's
+environment cannot redirect or re-bill the audit. A login counts as a subscription
+only when `claude auth status` reports the first-party provider with method
+`claude.ai` or `oauth_token`, or `codex login status` reports ChatGPT; anything
+else, including a method PICO does not know, is refused
+(`AUDIT_AUTH_MODE_REFUSED`). A paid key, or your own provider variables, are used
+only when you set `auth` to `api-key` or `any`.
 
 **Isolation.** Every CLI audit is a new process in a new, empty, private
 directory that is deleted afterwards, with an allowlisted environment: PATH,
@@ -377,8 +384,8 @@ stdin and already contains everything the auditor may see.
   (no MCP server), `--setting-sources ""` and hooks disabled (no user or project
   settings), `--disable-slash-commands`, `--no-session-persistence`, the audit's
   own `--system-prompt` and `--json-schema`. It cannot read or write a file or run
-  a command. The model that answered must be the one requested
-  (`AUDIT_MODEL_MISMATCH` otherwise).
+  a command. Every model the run reports must be exactly the requested id (or its
+  dated form); a substring, a prefix or a second model is `AUDIT_MODEL_MISMATCH`.
 - Codex runs with `--sandbox read-only`, `--ephemeral`, `--ignore-user-config`,
   `--ignore-rules`, `--output-schema`, and `HOME` set to the empty directory (its
   login is found through `CODEX_HOME`). Codex keeps a shell tool in this mode and
@@ -397,19 +404,22 @@ and the login. A failure there postpones the audit with one journal line and use
 no attempt, exactly like a missing API key: `AUDIT_BACKEND_UNAVAILABLE`,
 `AUDIT_BACKEND_UNSUPPORTED`, `AUDIT_AUTH_UNAVAILABLE`, `AUDIT_AUTH_MODE_REFUSED`,
 `AUDIT_MODEL_UNRESOLVED`. Nothing is merged while it lasts. A started audit that
-ends in `AUDIT_TIMEOUT` (15 minutes, the whole process group is killed),
+ends in `AUDIT_TIMEOUT` (15 minutes; the process group is killed and the dispatcher
+stops waiting five seconds later even if a detached descendant survives),
 `AUDIT_QUOTA_EXHAUSTED`, `AUDIT_AUTH_FAILED`, `AUDIT_TOOL_USE`,
 `AUDIT_MODEL_MISMATCH`, `AUDIT_OUTPUT_INVALID` or `AUDIT_BACKEND_FAILED` is one of
-the three attempts; after the third the delivery is `audit_failed`. The CLI's own
-error text is classified, never stored or posted.
+the three attempts; after the third the delivery is `audit_failed`. So is any
+unexpected error of a started audit. The CLI's error text is classified into those
+codes; only the code and the CLI's short result type are stored and posted.
 
 **Batches.** A batch approval binds these settings (see
 [Multi-issue delivery batches](#multi-issue-delivery-batches-opt-in-130)). They are
 re-read from the live configuration before an entry is dispatched, before its
 audit and before its mark-ready and merge; the audit on record must also have run
-on the approved backend and model, and the CLI's preflight must resolve the
-approved model. Any difference pauses the batch with `AUDIT_BACKEND_CHANGED` before
-a launch, a model call or a GitHub write, and uses no audit attempt. Resuming
+on the approved backend and model (for Codex, the requested model: it does not
+report the one that served), and the CLI's preflight must resolve the approved
+model. Any difference pauses the batch with `AUDIT_BACKEND_CHANGED` before a launch
+(a repair included), a model call or a GitHub write, and uses no audit attempt. Resuming
 re-confirms the *same* plan, so it only continues once the approved settings are
 back; to run with different audit settings, cancel and authorize a new batch. A
 batch authorized before these settings were bound keeps exactly what existed then:
@@ -421,6 +431,9 @@ delivery is audited with the target's current configuration, as before.
 `auth_mode` (for example `subscription (claude.ai)`), `duration_ms`, the input and
 output tokens the backend reported, and `usage_observed`. When a backend reports no
 usage the PR comment says "tokens not reported by the backend" instead of zero.
+This applies to `anthropic-api` too: its audit itself is unchanged, but its rows
+and PR comments now carry the backend, login kind and duration, and a run that
+never got a usage report reads "not reported" where it used to read `0/0`.
 A subscription login has no per-call price; no cost is computed.
 
 **Status.** `codex-cli` is **experimental and unvalidated**: do not rely on it

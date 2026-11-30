@@ -11,10 +11,12 @@ All notable changes to PICO are recorded here. The format follows
 - Configurable audit backends for the delivery autopilot: per target, `backend` is `anthropic-api`
   (default, unchanged), `claude-code` or `codex-cli`, with `model` and `auth` (`subscription` by
   default). The CLI backends run the same audit prompt, report schema, pass rule, attempt limit and
-  merge gates in a fresh, tool-less, isolated process with the operator's existing login, so
+  merge gates in a fresh, isolated process (tool-less for Claude Code; read-only with tool use
+  detected and refused for Codex) with the operator's existing login, so
   `provider_env_file` is required only for `anthropic-api`. Nothing falls back: an unavailable
   backend or the wrong kind of login postpones the audit, and a timeout, quota or authentication
-  error, tool use, another model or malformed output is a failed attempt. Audit rows record backend,
+  error, tool use, another model (Claude Code; Codex does not report its model) or malformed output is
+  a failed attempt. Audit rows record backend,
   version, model, login kind, duration and whether token usage was reported. New
   `tools/audit_backends.py`; additive columns on `delivery_audits`. Claude Code was exercised once
   for real; the Codex backend only against fakes and is experimental until its smoke test is run.

@@ -792,6 +792,43 @@ class AuditBindingTest(BatchBase):
         self.assertIn("backend claude-code -> codex-cli", self.reason(batch_id))
         self.assertEqual((self.world.merges(), len(self.audits)), ([], 1))
 
+    def test_passing_audit_on_record_from_another_backend_or_model_is_never_merged(self):
+        for column, value, bound in (("backend", "codex-cli", True), ("model", "claude-haiku-5-5", True),
+                                     ("backend", "codex-cli", False)):
+            with self.subTest(column=column, bound=bound):
+                self.setUp()
+                batch_id = self.authorize(issues=(1,), depends={})
+                if not bound:
+                    self.strip_binding(batch_id)  # a batch from before the binding: anthropic-api audits only
+                self.world.fail_after_ready = 1
+                self.tick(3)
+                self.assertEqual(self.world.merges(), [])
+                self.db.execute(f"UPDATE delivery_audits SET {column}=?, next_attempt_at=0", (value,))
+                self.db.commit()
+                self.tick(3)
+                self.assertEqual(self.state(batch_id), "paused")
+                self.assertIn("the passing audit ran on", self.reason(batch_id))
+                self.assertEqual(self.world.merges(), [])
+
+    def test_audit_row_written_before_backends_existed_still_merges(self):
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.world.fail_after_ready = 1
+        self.tick(3)
+        self.db.execute("UPDATE delivery_audits SET backend=NULL, auth_mode=NULL, next_attempt_at=0")  # an old row
+        self.db.commit()
+        self.run_until_final(batch_id)
+        self.assertEqual((self.state(batch_id), len(self.world.merges())), ("finished", 1))
+
+    def test_repair_is_not_launched_under_drifted_audit_settings(self):
+        self.world.checks[1] = ["failure", "success"]
+        batch_id = self.authorize(issues=(1,), depends={}, max_repairs=1)
+        self.tick()
+        self.options().update(model="claude-sonnet-5-5", max_diff_bytes=9)
+        self.tick(5)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("AUDIT_BACKEND_CHANGED", self.reason(batch_id))
+        self.assertEqual((len(self.world.started), self.entries(batch_id)[1]["repairs_used"]), (1, 0))
+
     def test_restoring_the_approved_settings_and_resuming_delivers(self):
         batch_id = self.authorize(issues=(1,), depends={})
         self.options()["max_diff_bytes"] = 5

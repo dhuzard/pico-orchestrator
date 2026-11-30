@@ -561,7 +561,9 @@ class AuthorizationTest(PlannerBase):
                        lambda: self.cfg.update(duration=9999),                                  # per-run cap
                        lambda: self.cfg["delivery_expected_checks"].update({REPO.casefold(): ["test", "lint"]}),
                        lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(model="claude-sonnet-5-5"),  # audit model
-                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(max_diff_bytes=2_000_000)):
+                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(max_diff_bytes=2_000_000),
+                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(backend="codex-cli", model="gpt-6.1-sol",
+                                                                                      auth="any")):
             with self.subTest():
                 self.setUp()
                 plan = self.prepared()
