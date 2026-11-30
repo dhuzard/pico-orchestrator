@@ -439,7 +439,8 @@ PICO_AUDIT_SMOKE=codex-cli   python -m pytest -q tests/test_audit_backends.py -k
 ```
 
 It makes one real audit of a five-line synthetic diff with the installed, logged-in
-CLI and prints the backend, version, login kind, served model, tokens and seconds.
+CLI and prints the backend, version, whether the login is a subscription, the served
+model, tokens and seconds.
 
 ### The `anthropic-api` key
 

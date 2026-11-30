@@ -489,12 +489,14 @@ class RealBackendSmokeTest(unittest.TestCase):
                 "+    if not name:\n+        raise ValueError('name is required')\n     return f'Hello {name}'\n")
         prompt = ap.build_prompt(task, {"title": "Reject empty names", "body": "Refs #1"}, diff,
                                  "Commit " + "a" * 40 + ": every expected check passed (test).")
+        # Only the kind of login is reported, as a fixed word; nothing derived from a credential is printed.
+        login = "subscription" if session["auth_mode"].startswith("subscription") else "other"
         started = time.monotonic()
         candidate, usage, facts = backends.run_audit(session, ap.SYSTEM_PROMPT, prompt, ap.REPORT_SCHEMA, timeout=ap.CLI_TIMEOUT_SECONDS)
         jsonschema.validate(candidate, ap.REPORT_SCHEMA)
         self.assertEqual([c["criterion"] for c in candidate["acceptance_criteria_met"]], task["criteria_items"])
         print(json.dumps({"backend": backend, "model": session["model"], "version": session["version"],
-                          "auth_mode": session["auth_mode"], "served_models": facts["served_models"], "usage": usage,
+                          "login": login, "served_models": facts["served_models"], "usage": usage,
                           "seconds": round(time.monotonic() - started, 1), "verdict": candidate["verdict"],
                           "passes_rule": ap.decide(candidate, task["criteria_items"])[0]}), file=sys.stderr)
 
