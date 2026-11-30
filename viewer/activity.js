@@ -12,7 +12,7 @@
   const KINDS = {
     approval_needed: ["🙋", "Approval needed"], approval: ["✅", "Approved"], run_finished: ["🏁", "Run finished"], delivery_opened: ["📬", "Delivery opened"],
     audit_passed: ["🔎", "Audit passed"], audit_failed: ["⛔", "Audit failed"], merged: ["🌱", "Merged"],
-    deploy: ["🚀", "Deployed"], error: ["⚠️", "Error"],
+    deploy: ["🚀", "Deployed"], batch: ["🧺", "Batch"], error: ["⚠️", "Error"],
   };
   function safeLink(url) {
     if (typeof url !== "string" || url.length > 500 || !url.startsWith("https://")) return null;

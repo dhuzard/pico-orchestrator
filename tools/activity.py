@@ -32,9 +32,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KINDS = ("approval_needed", "approval", "run_finished", "delivery_opened", "audit_passed", "audit_failed", "merged", "deploy", "error")
+KINDS = ("approval_needed", "approval", "run_finished", "delivery_opened", "audit_passed", "audit_failed", "merged", "deploy", "batch", "error")
 ICONS = {"approval_needed": "🙋", "approval": "✅", "run_finished": "🏁", "delivery_opened": "📬", "audit_passed": "🔎",
-         "audit_failed": "⛔", "merged": "🌱", "deploy": "🚀", "error": "⚠️"}
+         "audit_failed": "⛔", "merged": "🌱", "deploy": "🚀", "batch": "🧺", "error": "⚠️"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 TELEGRAM_TOKEN = re.compile(r"^[0-9]{1,20}:[A-Za-z0-9_-]{20,200}$")

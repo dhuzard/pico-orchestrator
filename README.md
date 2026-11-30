@@ -23,7 +23,10 @@ and independent reviewers check their work when the policy requires it. PICO
 records what happened as run
 provenance, and Pico Garden shows it in your browser. PICO is a development
 orchestration tool. It does not merge, publish or deploy on its own, and it
-does not judge whether model output is correct.
+does not judge whether model output is correct. The opt-in issue dispatcher can
+audit and merge its own delivery PRs, and deliver a batch of issues after one
+explicit authorization, only where the target's committed policy grants it
+([docs/issue-dispatcher.md](docs/issue-dispatcher.md)).
 
 ```text
  you: /orchestrate <bounded objective>
@@ -1051,7 +1054,8 @@ Known limitations:
   gateway instead enforces configured task/attempt/day/lifetime request budgets;
 - provider-gateway dollar accounting uses reviewed conservative pricing ceilings,
   independently of model-reported cost estimates and vendor invoices;
-- merge and deploy actions are not autonomous.
+- deploy is never autonomous; merge is autonomous only for the opt-in dispatcher
+  autopilot and authorized delivery batches, under the target's committed policy.
 
 ## Technical reference
 

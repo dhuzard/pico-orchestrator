@@ -8,6 +8,17 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Added
 
+- Multi-issue delivery batches (#130): `issue_dispatcher.py batch plan|approve|status|pause|resume|cancel`.
+  One terminal confirmation of a digest-bound plan (issues and digests, dependency DAG, limits,
+  expected checks, policy blob) authorizes a bounded batch for one target. Entries launch one at a
+  time through the existing dispatcher, only after every prerequisite PR is verified merged and the
+  default branch contains it. For batch entries only, the autopilot audits the draft, then re-reads
+  `.pi/autonomy.yaml` on the default branch (`mark_pr_ready`, `merge.enabled`,
+  `merge.max_failure_cost`), checks the batch risk ceiling and prerequisites, marks that exact draft
+  ready and merges with the existing gates. Bounded repairs of the same issue and PR, failure policy,
+  time limit, pause/cancel, stable reasons and a final report. New tables `delivery_batches` and
+  `delivery_batch_entries` (additive), activity kind `batch`. Deterministic offline tests only; no
+  live unattended batch has been run.
 - Garden links in notices: optional `notify.garden_url` in `dispatcher.json` (https,
   no credentials, query or fragment, so never the session token). Telegram notices
   for `approval_needed`, `audit_failed`, `error`, `delivery_opened` and a
