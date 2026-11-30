@@ -62,6 +62,7 @@ Usage:
   use-latest.sh workspace preflight <workspace-manifest> [--allow-mutation] [--json] [--no-access-check]
   use-latest.sh batch prepare [request...] | plan | approve | run [--materialize-only] | status | pause | resume | cancel   (in the target checkout)
   use-latest.sh exec start|status|cancel --repo owner/repository --execution-id <id> [--target repo] [--objective ...] [--allow-mutation] [--resume] [--no-wait] [--max-duration SECONDS] [--max-lead-calls N] [--lead-calls-warn-at N]
+  use-latest.sh exec barriers  # read-only inventory of the selected state directory
   use-latest.sh preflight|doctor [target-repo] [--json]
   use-latest.sh sync [target-repo] [--copy-extension] [--github-templates] [--overwrite]
   use-latest.sh models show|validate|set|reset [...]
@@ -730,10 +731,14 @@ EOF
     # Headless bounded run: one Pi print-mode process with the orchestrator
     # extensions; the lifecycle guards and autonomy policy still apply.
     if [[ $# -lt 1 || "$1" == --* ]]; then
-      echo "exec requires start, status or cancel" >&2
+      echo "exec requires start, status, cancel or barriers" >&2
       exit 2
     fi
     op="$1"; shift
+    if [[ "$op" == "barriers" ]]; then
+      ensure_repo
+      exec python3 "$RUNTIME/tools/headless_run.py" barriers "$@"
+    fi
     target="."
     exec_args=()
     while [[ $# -gt 0 ]]; do

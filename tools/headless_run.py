@@ -88,9 +88,10 @@ RESUME_PROMPT = ("Continue the active orchestration run recorded in this session
 
 
 class HeadlessError(Exception):
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, admission: dict | None = None):
         self.code = code
         self.detail = detail
+        self.admission = admission
         super().__init__(f"{code}: {detail}")
 
 
@@ -234,18 +235,27 @@ def global_execution_barriers(root: Path | None = None) -> list[dict]:
                 record = load_record(path)
                 status = (record or {}).get('status')
                 legacy_interrupted = status == 'interrupted' and not (record or {}).get('supervision_version')
-                if status not in {'created', 'launching', 'launch_uncertain', 'launched', 'exited',
-                                  'interrupted', 'cancelled'}:
+                if not isinstance(status, str) or status not in {
+                        'created', 'launching', 'launch_uncertain', 'launched', 'exited', 'interrupted', 'cancelled'}:
                     barriers.append({'path': str(path), 'status': 'unreadable', 'execution_id': None})
                     continue
                 if status in {'launching', 'launch_uncertain', 'launched'} or legacy_interrupted:
-                    barriers.append({'path': str(path), 'status': status,
-                                     'execution_id': (record or {}).get('execution_id')})
+                    execution_id = (record or {}).get('execution_id')
+                    if not isinstance(execution_id, str) or not EXECUTION_ID_RE.fullmatch(execution_id):
+                        execution_id = None
+                    barriers.append({'path': str(path), 'status': status, 'execution_id': execution_id})
             except (HeadlessError, OSError):
                 barriers.append({'path': str(path), 'status': 'unreadable', 'execution_id': None})
     barriers.extend({'path': str(getattr(exc, 'filename', base)), 'status': 'unreadable', 'execution_id': None}
                     for exc in errors)
     return sorted(barriers, key=lambda entry: entry['path'])
+
+
+def global_barrier_summary(barriers: list[dict]) -> dict:
+    """Bound the admission payload; local record paths are only in the explicit inventory."""
+    return {"blocking_count": len(barriers),
+            "blockers": [{"status": item["status"], "execution_id": item["execution_id"]}
+                         for item in barriers[:20]]}
 
 
 def save_record(path: Path, record: dict) -> None:
@@ -686,8 +696,12 @@ def start(*, target: Path, explicit_repo: str, execution_id: str, objective: str
     admission_id = None
     def admit():
         nonlocal admission_id
-        if serialize_global and any(Path(item['path']) != path for item in global_execution_barriers()):
-            raise HeadlessError('EXECUTION_GLOBAL_BARRIER', 'Another execution is active or uncertain; inspect it before launching')
+        blockers = ([item for item in global_execution_barriers() if Path(item['path']) != path]
+                    if serialize_global else [])
+        if blockers:
+            raise HeadlessError('EXECUTION_GLOBAL_BARRIER',
+                                'Other execution records are active or uncertain; inspect with pico exec barriers',
+                                admission=global_barrier_summary(blockers))
         if before_spawn is not None:
             before_spawn()
         if provider_config and not ledger_path:
@@ -1106,6 +1120,7 @@ def _stop_locked(record: dict, grace: float, code: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Headless single-repository orchestration run (start, status, resume, cancel).")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("barriers", help="read-only inventory of records holding the global execution slot")
     for name in ("start", "status", "cancel"):
         p = sub.add_parser(name)
         p.add_argument("--target", type=Path, default=Path("."), help="target checkout (default: current directory)")
@@ -1136,6 +1151,12 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--pi", default=os.environ.get("PI_EXECUTABLE", "pi"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        if args.command == "barriers":
+            root = state_root()
+            barriers = global_execution_barriers(root)
+            print(json.dumps({"state_dir": str(root), "blocking_count": len(barriers),
+                              "barriers": barriers}, indent=2, sort_keys=True))
+            return 0
         if args.command == "start":
             record = start(target=args.target, explicit_repo=args.repo, execution_id=args.execution_id,
                            objective=args.objective, allow_mutation=args.allow_mutation, resume=args.resume,
@@ -1149,7 +1170,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             record = cancel(target=args.target, explicit_repo=args.repo, execution_id=args.execution_id)
     except HeadlessError as exc:
-        print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.detail}, sort_keys=True))
+        result = {"ok": False, "error_code": exc.code, "error": exc.detail}
+        if exc.admission is not None:
+            result["admission"] = exc.admission
+        print(json.dumps(result, sort_keys=True))
         return 1
     run = record.get("run") or {}
     ok = record["status"] in {"launched", "exited", "cancelled", "interrupted"} and (

@@ -1069,6 +1069,8 @@ def status(cfg: dict | None, db, repository: str | None = None, *, root: Path | 
                 "routing": "recorded in the run's provenance" if projection.get("run_id") else None,
                 "repairs_used": entry.get("repairs_used"), "pull_request": pr, "head_sha": entry.get("head_sha"),
                 "audit": dict(audit) if audit is not None else None, "merged_sha": entry.get("merged_sha")})
+            if entry.get("admission"):
+                trace[-1]["admission"] = entry["admission"]
         plans.append({"plan_id": row["plan_id"], "repository": repo, "plan_digest": row["digest"],
                       "approval_digest": row["approval_digest"], "approved_by": row["approved_by"],
                       "state": row["state"], "reason": row["reason"], "batch_id": row["batch_id"],

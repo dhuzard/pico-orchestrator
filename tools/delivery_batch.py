@@ -120,7 +120,61 @@ def initialize(db: sqlite3.Connection) -> None:
         repairs_used INTEGER NOT NULL DEFAULT 0, context TEXT, pr_number INTEGER, head_sha TEXT,
         base_sha TEXT, merged_sha TEXT, reason TEXT, updated_at REAL NOT NULL,
         PRIMARY KEY (batch_id, issue))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS dispatcher_admission_waits (
+        issue INTEGER PRIMARY KEY, execution_id TEXT NOT NULL, diagnostic TEXT NOT NULL)""")
     db.commit()
+
+
+def record_admission_wait(db, row, state: str, record: dict | None) -> None:
+    """Persist only the last confirmed admission refusal, in the caller's state transaction."""
+    if state != "approved" or not isinstance(record, dict) or record.get("error_code") != "EXECUTION_GLOBAL_BARRIER":
+        db.execute("DELETE FROM dispatcher_admission_waits WHERE issue=? AND execution_id=?",
+                   (row["number"], row["execution_id"]))
+        return
+    raw = record.get("admission")
+    raw = raw if isinstance(raw, dict) else {}
+    candidates = raw.get("blockers")
+    sample = []
+    for item in candidates[:20] if isinstance(candidates, list) else []:
+        if not isinstance(item, dict):
+            continue
+        category = item.get("status")
+        if not isinstance(category, str) or category not in (
+                "launching", "launch_uncertain", "launched", "interrupted", "unreadable"):
+            continue
+        execution = item.get("execution_id")
+        if not isinstance(execution, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", execution):
+            execution = None
+        sample.append({"status": category, "execution_id": execution})
+    count = raw.get("blocking_count")
+    if type(count) is not int or count < max(1, len(sample)):
+        count = None  # older headless runtime, or invalid diagnostic; refusal remains authoritative
+    detail = {"code": "EXECUTION_GLOBAL_BARRIER", "blocking_count": count,
+              "blockers": sample, "observed_at": time.time()}
+    db.execute("""INSERT INTO dispatcher_admission_waits VALUES (?,?,?)
+                  ON CONFLICT(issue) DO UPDATE SET execution_id=excluded.execution_id,
+                  diagnostic=excluded.diagnostic""",
+               (row["number"], row["execution_id"], json.dumps(detail, sort_keys=True)))
+
+
+def admission_wait(db, issue: int, execution_id: str) -> dict | None:
+    """Last refusal for this still-waiting approval, not a live process/liveness check."""
+    try:
+        row = db.execute(
+            "SELECT w.diagnostic FROM dispatcher_admission_waits w JOIN approvals a ON a.number=w.issue "
+            "AND a.execution_id=w.execution_id WHERE w.issue=? AND w.execution_id=? "
+            "AND a.state IN ('approved','launching')", (issue, execution_id)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None  # older, read-only database
+    return json.loads(row[0]) if row else None
+
+
+def admission_reason(wait: dict) -> str:
+    count = wait["blocking_count"]
+    suffix = f" ({count} blocking records)" if count is not None else ""
+    return f"EXECUTION_GLOBAL_BARRIER: last admission refused{suffix}; inspect with pico exec barriers"
 
 
 def _batch(db, batch_id: str):
@@ -755,11 +809,16 @@ def report(db, batch_id: str, *, clock=time.time) -> dict:
                                     "AND pr_number=?", (repo.casefold(), entry["pr_number"])).fetchall():
                 tokens["input"] += audit["input_tokens"]
                 tokens["output"] += audit["output_tokens"]
-        entries.append({"issue": entry["issue"], "state": entry["state"], "reason": entry["reason"],
+        wait = (admission_wait(db, entry["issue"], entry["execution_id"])
+                if entry["state"] == "dispatched" and batch["state"] in BATCH_OPEN else None)
+        entries.append({"issue": entry["issue"], "state": entry["state"],
+                        "reason": admission_reason(wait) if wait else entry["reason"],
                         "depends_on": json.loads(entry["depends_on"]), "execution_id": entry["execution_id"],
                         "repairs_used": entry["repairs_used"],
                         "pr_url": f"https://github.com/{repo}/pull/{entry['pr_number']}" if entry["pr_number"] else None,
                         "head_sha": entry["head_sha"], "merged_sha": entry["merged_sha"]})
+        if wait:
+            entries[-1]["admission"] = wait
     end = batch["finished_at"] or clock()
     return {"batch_id": batch_id, "repository": repo, "state": batch["state"], "reason": batch["reason"],
             "digest": batch["digest"], "authorized_by": batch["authorized_by"],

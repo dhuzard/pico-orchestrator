@@ -67,5 +67,45 @@ class HeadlessAdmissionTest(HeadlessFixture):
             with self.assertRaises(hr.HeadlessError) as error:
                 self.start(execution_id='exec-2', serialize_global=True)
             self.assertEqual(error.exception.code, 'EXECUTION_GLOBAL_BARRIER')
+            self.assertEqual(error.exception.admission, {
+                "blocking_count": 1, "blockers": [{"status": "launched", "execution_id": "exec-1"}]})
         finally:
             hr.cancel(target=self.target, explicit_repo='acme/target', execution_id='exec-1')
+
+    def test_inventory_handles_legacy_and_malformed_records_without_writes(self):
+        directory = self.state / "executions" / "old-checkout"
+        directory.mkdir(parents=True)
+        records = {
+            "legacy.json": json.dumps({"record_version": hr.RECORD_VERSION, "status": "interrupted",
+                                        "execution_id": "legacy"}),
+            "bad.json": "{",
+            "malformed.json": json.dumps({"record_version": hr.RECORD_VERSION, "status": [],
+                                           "execution_id": "invalid"}),
+            "finished.json": json.dumps({"record_version": hr.RECORD_VERSION, "status": "exited",
+                                          "execution_id": "finished"}),
+        }
+        for name, content in records.items():
+            (directory / name).write_text(content)
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(hr.main(["barriers"]), 0)
+        data = json.loads(printed.call_args.args[0])
+        self.assertEqual(data["state_dir"], str(self.state))
+        self.assertEqual(data["blocking_count"], 3)
+        self.assertEqual({os.path.basename(item["path"]): item["status"] for item in data["barriers"]},
+                         {"bad.json": "unreadable", "legacy.json": "interrupted", "malformed.json": "unreadable"})
+        self.assertEqual({p.name: p.read_text() for p in directory.iterdir()}, records)
+
+    def test_global_barrier_error_has_bounded_structured_diagnostic(self):
+        entries = [{"path": f"/local/private/record{i}.json", "execution_id": None, "status": "unreadable"}
+                   for i in range(25)]
+        summary = hr.global_barrier_summary(entries)
+        self.assertEqual(summary["blocking_count"], 25)
+        self.assertEqual(len(summary["blockers"]), 20)
+        self.assertNotIn("/local/private/", json.dumps(summary))
+        exc = hr.HeadlessError("EXECUTION_GLOBAL_BARRIER", "slot held", admission=summary)
+        with mock.patch.object(hr, "start", side_effect=exc), mock.patch("builtins.print") as printed:
+            self.assertEqual(hr.main(["start", "--repo", "acme/target", "--execution-id", "exec-2",
+                                      "--objective", "test"]), 1)
+        result = json.loads(printed.call_args.args[0])
+        self.assertEqual(result["admission"], summary)
+        self.assertEqual(result["error_code"], "EXECUTION_GLOBAL_BARRIER")

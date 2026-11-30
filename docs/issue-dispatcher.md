@@ -641,6 +641,26 @@ repairs used, elapsed time and the auditor's input/output tokens. Lead and worke
 token usage is not collected by the dispatcher and is reported as unavailable;
 see each execution's provenance.
 
+An entry can be `dispatched` while its approval is still `approved`: it has
+been handed to the dispatcher, but no child execution has started. When the
+global execution guard refuses admission, dispatcher status and both batch
+status views show `EXECUTION_GLOBAL_BARRIER`, the last observed record count
+(if available), and a bounded sample of categories and execution IDs in JSON.
+This observation persists across dispatcher restart and clears on confirmed
+progress. The original approval is retained and the dispatcher retries; the
+existing batch deadline still applies. Older runtimes may report the refusal
+without a record count.
+
+Run `pico exec barriers` from any directory using the **same runtime state
+directory as the dispatcher** to inspect the current registry and exact local
+record paths. This is a read-only point-in-time inventory of conservative
+admission barriers, not proof that the recorded processes are alive. Unreadable
+records and legacy interrupted records remain barriers. Reconcile active or
+uncertain work with the existing execution status/cancel operations where
+appropriate; do not delete records, disable the guard or change state roots
+to bypass genuine active work. Local record paths are not included in the
+persisted batch diagnostic or activity messages.
+
 **Not covered yet.** Ambiguity is scored by the routed lead inside each run
 (`docs/ambiguity.md`), not by the planner; a run that blocks on ambiguity or
 authority blocks its entry. Whether a repair run actually updates the existing

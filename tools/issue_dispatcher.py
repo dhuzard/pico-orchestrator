@@ -393,6 +393,8 @@ def record_approval(cfg: dict, number: int, mutate: bool, confirm, repair_of: in
            state='approved',reported=NULL""",
            (number, task.digest, task.repo, task.checkout, task.execution_id,
             "local-mutation" if mutate else "read-only", "approved"))
+        delivery_batch.record_admission_wait(db, {"number": number, "execution_id": task.execution_id},
+                                             "approved", None)
         db.commit()
     return task
 
@@ -766,6 +768,7 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                 if existing is not None and existing.get('error_code') != 'EXECUTION_UNKNOWN':
                     state = 'launch_uncertain' if existing.get('error_code') else classify(existing)
                     run_finished(cfg, row, state, existing)
+                    delivery_batch.record_admission_wait(db, row, state, existing)
                     db.execute('UPDATE approvals SET state=? WHERE number=?', (state, row['number']))
                     db.commit()
                     continue
@@ -791,6 +794,7 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
             print(f"Issue #{row['number']}: {exc}", file=sys.stderr)
             continue  # transient errors are not terminal evidence
         run_finished(cfg, row, state, record)
+        delivery_batch.record_admission_wait(db, row, state, record)
         db.execute("UPDATE approvals SET state=? WHERE number=?", (state, row["number"]))
         db.commit()
         current = db.execute("SELECT * FROM approvals WHERE number=?", (row["number"],)).fetchone()
@@ -906,7 +910,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "status":
             with database(cfg) as db:
                 deliveries = {x["queue_issue"]: x for x in delivery_store.list_deliveries(cfg["state"])}
-                print(json.dumps([{**dict(x), "delivery": deliveries.get(x["number"])} for x in db.execute("SELECT * FROM approvals ORDER BY number")], indent=2))
+                rows = []
+                for x in db.execute("SELECT * FROM approvals ORDER BY number"):
+                    item = {**dict(x), "delivery": deliveries.get(x["number"])}
+                    wait = delivery_batch.admission_wait(db, x["number"], x["execution_id"])
+                    if wait:
+                        item["admission"] = wait
+                        item["reason"] = delivery_batch.admission_reason(wait)
+                    rows.append(item)
+                print(json.dumps(rows, indent=2))
         else:
             run_service(cfg, once=args.action == "once")
     except (DispatcherError, delivery_batch.BatchError, ValueError, OSError, sqlite3.Error) as exc:

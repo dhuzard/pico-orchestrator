@@ -346,6 +346,42 @@ class BatchBase(unittest.TestCase):
 
 
 class DeliveryOrderTest(BatchBase):
+    def test_global_admission_wait_is_durable_and_clears_after_launch(self):
+        batch_id = self.authorize(issues=(1, 2), depends={2: [1]})
+        # Older runtimes may return only the refusal code. It is still a retryable wait.
+        refused = {"error_code": "EXECUTION_GLOBAL_BARRIER"}
+        with patch.object(disp, "pico_action", return_value=refused):
+            self.tick()
+        self.assertEqual(self.world.started, [])
+        self.assertEqual(self.entries(batch_id)[1]["state"], "dispatched")
+        row = self.db.execute("SELECT * FROM approvals WHERE number=1").fetchone()
+        self.assertEqual(row["state"], "approved")
+        wait = batch.admission_wait(self.db, 1, row["execution_id"])
+        self.assertIsNone(wait["blocking_count"])
+        refused["admission"] = {"blocking_count": 2, "blockers": [
+            {"status": "interrupted", "execution_id": "old-execution", "path": "/private/record.json"},
+            {"status": "unreadable", "execution_id": "invalid name"}]}
+        with patch.object(disp, "pico_action", return_value=refused):
+            self.tick()
+        # A fresh dispatcher connection sees exactly the last refusal, not a new approval.
+        with contextlib.closing(disp.database(self.cfg)) as reopened:
+            item = batch.report(reopened, batch_id)["entries"][0]
+            self.assertIn("EXECUTION_GLOBAL_BARRIER", item["reason"])
+            self.assertEqual(item["admission"]["blocking_count"], 2)
+            self.assertEqual(item["admission"]["blockers"], [
+                {"status": "interrupted", "execution_id": "old-execution"},
+                {"status": "unreadable", "execution_id": None}])
+            self.assertNotIn("/private/", json.dumps(item))
+            self.assertIsNone(batch.admission_wait(reopened, 1, "different-attempt"))
+        self.tick()  # fake backend now admits the exact same authorized execution
+        self.assertEqual([n for n, _, _ in self.world.started], [1])
+        self.assertNotIn("admission", batch.report(self.db, batch_id)["entries"][0])
+        self.assertIsNone(batch.admission_wait(self.db, 1, row["execution_id"]))
+        self.run_until_final(batch_id)
+        self.assertEqual([n for n, _, _ in self.world.started], [1, 2])
+        self.assertEqual(self.state(batch_id), "finished")
+        self.assertEqual(len(self.confirmations), 1)
+
     def test_three_issues_one_confirmation_verified_merge_order(self):
         batch_id = self.authorize()
         self.assertEqual(len(self.confirmations), 1)

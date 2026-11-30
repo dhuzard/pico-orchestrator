@@ -203,6 +203,27 @@ class PlannerBase(BatchBase):
 
 
 class LifecycleTest(PlannerBase):
+    def test_status_distinguishes_global_admission_wait_from_running(self):
+        plan = self.prepared()
+        self.approve(plan)
+        done = self.run_plan(plan)
+        refused = {"error_code": "EXECUTION_GLOBAL_BARRIER",
+                   "admission": {"blocking_count": 1, "blockers": [
+                       {"status": "unreadable", "execution_id": None}]}}
+        with patch.object(disp, "pico_action", return_value=refused):
+            self.tick()
+        result = planner.status(self.cfg, self.db, REPO, root=self.root)
+        trace = result["plans"][0]["trace"]
+        self.assertEqual(trace[0]["state"], "dispatched")
+        self.assertIn("EXECUTION_GLOBAL_BARRIER", trace[0]["reason"])
+        self.assertEqual(trace[0]["admission"]["blocking_count"], 1)
+        self.assertEqual(self.world.started, [])
+        self.assertNotIn("admission", trace[1])
+        self.tick()
+        self.assertNotIn("admission", planner.status(self.cfg, self.db, REPO, root=self.root)["plans"][0]["trace"][0])
+        self.run_until_final(done["batch_id"])
+        self.assertEqual(self.state(done["batch_id"]), "finished")
+
     def test_three_source_issues_become_one_approved_batch_delivered_in_order(self):
         plan = self.prepared()
         self.assertEqual(plan["order"], ["A", "C", "B"])
@@ -939,6 +960,17 @@ class LauncherTest(_CacheFixture):
         self.assertEqual(Path(launch["cwd"]).resolve(), self.target.resolve())
         self.assertTrue(any(a.endswith("extensions/workflow-commands.ts") for a in launch["args"]))
         self.assertTrue(json.loads(launch["pin"])["backend_executable"])
+
+    def test_barrier_inventory_launcher_does_not_need_a_checkout_or_launch_pi(self):
+        env = self.env(PI_CODING_ORCHESTRATOR_REPO_URL=str(self.origin), PI_CODING_ORCHESTRATOR_HOME=str(self.cache),
+                       PI_CODING_ORCHESTRATOR_STATE_DIR=str(self.state), XDG_CONFIG_HOME=str(self.base / "config"))
+        env.pop("PI_CODING_ORCHESTRATOR_REF", None)
+        result = subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "scripts/use-latest.sh"),
+                                 "exec", "barriers"], cwd=self.base, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["state_dir"], str(self.state))
+        self.assertEqual(json.loads(result.stdout)["blocking_count"], 0)
+        self.assertFalse(self.capture.exists())
 
     def test_unknown_operation_is_refused_before_anything_runs(self):
         for args in ((), ("merge",), ("--help",)):
