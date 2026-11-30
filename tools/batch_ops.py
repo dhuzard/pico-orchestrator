@@ -141,7 +141,7 @@ def save_profile(entry: dict, confirm, *, path: Path | None = None) -> dict:
     if confirm(entry, value) != value:
         raise OpsError("PROFILE_CANCELLED", "the profile was not confirmed; nothing was written")
     profiles = load_profiles(path)
-    profiles[entry["repository"].casefold()] = {**entry, "trusted_at": activity.now(), "digest": value}
+    profiles[entry["repository"].casefold()] = {**entry, "confirmed_at": activity.now(), "digest": value}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_io.atomic_write_json(path, {"version": VERSION, "profiles": profiles}, refuse_symlinks=False, indent=2, sort_keys=True)
     os.chmod(path, 0o600)

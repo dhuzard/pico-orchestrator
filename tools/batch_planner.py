@@ -1336,7 +1336,7 @@ def _profile_command(args, repository: str, emit) -> int:
              f"No trusted profile for {repository} ({batch_ops.profiles_path()})." if entry is None else
              f"Trusted profile of {repository}:\n  dispatcher configuration: {entry['dispatcher_config']}\n"
              f"  runtime state directory:  {entry['state_dir']}\n  checkout:                 {entry['checkout']}\n"
-             f"  queue {entry.get('queue')}, dispatcher database {entry.get('dispatcher_state')}\n  trusted {entry.get('trusted_at')}")
+             f"  queue {entry.get('queue')}, dispatcher database {entry.get('dispatcher_state')}\n  confirmed {entry.get('confirmed_at')}")
         return 0
     if args.profile_action == "remove":
         if not sys.stdin.isatty():  # dropping the binding is the operator's decision, like creating it
