@@ -33,10 +33,13 @@ def record(execution_id, status, **extra):
     return {"record_version": hr.RECORD_VERSION, "execution_id": execution_id, "status": status, "repository": REPO, **extra}
 
 
-def write(state: Path, key: str, name: str, content) -> Path:
+def write(state: Path, key: str, name: str, content, age: int = 3600) -> Path:
+    """A record last written `age` seconds ago (historical by default)."""
     path = state / "executions" / key / f"{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content if isinstance(content, str) else json.dumps(content))
+    stamp = path.stat().st_mtime - age
+    os.utime(path, (stamp, stamp))
     return path
 
 
@@ -131,6 +134,51 @@ class DispatcherAdmissionTest(BatchBase):
         self.run_until_final(batch_id)
         self.assertEqual((self.state(batch_id), disp.admission_blocks(self.db), len(self.world.started)), ("finished", {}, 1))
 
+    def test_block_is_forgotten_when_the_task_stops_waiting_and_cancel_withdraws_the_unlaunched_approval(self):
+        self.block()
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.tick(2)
+        batch.cancel(self.cfg, self.db, batch_id)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM approvals WHERE number=1").fetchone())  # it can no longer launch
+        self.blocked = False
+        self.tick(3)
+        self.assertEqual((self.world.started, disp.admission_blocks(self.db)), ([], {}))
+        self.setUp()
+        self.block()
+        self.authorize(issues=(1,), depends={})
+        self.tick(2)
+        self.world.issues[1]["title"] = "Edited after approval"
+        self.tick(2)
+        self.assertEqual((self.db.execute("SELECT state FROM approvals WHERE number=1").fetchone()["state"],
+                          disp.admission_blocks(self.db)), ("stale", {}))
+
+    def test_waiting_reason_leaves_the_entry_once_it_launches(self):
+        self.block()
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.tick(2)
+        self.assertIn("waiting", self.entries(batch_id)[1]["reason"])
+        self.blocked = False
+        self.tick()
+        self.assertEqual(len(self.world.started), 1)
+        self.world.hold.add(self.world.started[0][1])  # keep it running
+        self.tick()
+        entry = self.entries(batch_id)[1]
+        self.assertEqual((entry["state"], entry["reason"]), ("dispatched", "dispatched by the batch"))
+
+    def test_waiting_for_a_running_execution_is_not_an_error_event(self):
+        self.BLOCKERS = [{"execution_id": "issue-live", "status": "launched", "category": "active", "reason": "r",
+                          "repository_key": "tool-2", "path": "/state/executions/tool-2/issue-live.json"}]
+        self.block()
+        self.authorize(issues=(1,), depends={})
+        self.tick(2)
+        self.assertIn("issue-live (active)", disp.admission_blocks(self.db)[1]["detail"])  # still visible in status
+        log = Path(self.tmp.name) / "activity.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        self.assertEqual([e for e in events if e["title"].startswith("Launch blocked")], [])
+        self.blocked = False
+        with patch.object(disp, "pico_action", side_effect=lambda *a, **k: {"error_code": "EXECUTION_GLOBAL_BARRIER", "blockers": "x"}):
+            self.tick()  # a malformed blocker list never stops the poll
+
     def test_other_launch_refusals_are_not_reported_as_admission_blocks(self):
         self.block(False)
         self.authorize(issues=(1,), depends={})
@@ -149,6 +197,10 @@ class ReconciliationTest(Registry):
                          (False, "exited"))
         self.assertIs(entries["tool-222222222222/issue-live.json"]["process_alive"], True)
         self.assertIsNone(entries["git-7d5d1a956bb0/w--t1.json"]["process_alive"])
+        self.assertIs(entries["oratlas-111111111111/issue-old1.json"]["process_alive"], False)
+        stray = write(self.state, ".hidden", "odd", "{")  # anything the barrier counts is listed, dot-directories included
+        self.assertIn(str(stray), {e["path"] for e in ops.inventory(self.state) if e["blocking"]})
+        stray.unlink()
         text = ops.render_inventory(list(entries.values()), str(self.state))
         self.assertIn("4 hold the global launch slot", text)
         self.assertIn("never deleted", text)
@@ -157,8 +209,7 @@ class ReconciliationTest(Registry):
         self.assertEqual(sorted(p.read_bytes() for p in self.state.rglob("*.json")), before)  # read-only
 
     def quarantine(self, selector, answer=None):
-        return ops.quarantine(self.state, selector, lambda entry, phrase: phrase if answer is None else answer, actor="terminal:test",
-                              clock=lambda: 1_796_000_000)
+        return ops.quarantine(self.state, selector, lambda entry, phrase: phrase if answer is None else answer, actor="terminal:test")
 
     def refused(self, code, selector, answer=None):
         with self.assertRaises(ops.OpsError) as raised:
@@ -191,6 +242,58 @@ class ReconciliationTest(Registry):
         with patch.object(os, "kill") as kill:
             self.quarantine(str(self.legacy))
         self.assertEqual([c for c in kill.call_args_list if c.args[1] != 0], [])  # only liveness probes (signal 0), never a signal
+
+    def test_an_execution_that_may_be_starting_or_is_supervised_is_never_set_aside(self):
+        me = os.getpid()
+        cases = {
+            "starting": (record("starting", "launching"), 5),                                        # written seconds ago
+            "supervised": (record("supervised", "launched", pid=2 ** 22 - 3, supervisor_pid=me, supervision_version=1), 3600),
+            "watched": (record("watched", "interrupted", pid=None, watchdog_pid=me), 3600),
+            "newer": ({"record_version": hr.RECORD_VERSION + 1, "status": "launched", "pid": me}, 3600),  # another runtime's record
+        }
+        for name, (content, age) in cases.items():
+            write(self.state, "tool-222222222222", name, content, age=age)
+        entries = {Path(e["path"]).stem: e for e in ops.inventory(self.state)}
+        self.assertIsNone(entries["starting"]["process_alive"])   # unknown, not "no live process"
+        self.assertTrue(entries["starting"]["recent"])
+        for name in ("supervised", "watched", "newer"):
+            self.assertIs(entries[name]["process_alive"], True, name)
+        for name in cases:
+            self.refused("EXECUTION_ACTIVE", f"tool-222222222222/{name}.json")
+        odd = write(self.state, "tool-222222222222", "odd-pid", record("odd-pid", "launched", pid="123"))
+        self.assertIsNone(next(e for e in ops.inventory(self.state) if e["path"] == str(odd))["process_alive"])
+        self.assertFalse((self.state / "executions" / ".quarantine").exists())
+
+    def test_nothing_moves_if_the_record_changes_or_is_locked_while_confirming(self):
+        def launches_meanwhile(entry, phrase):
+            self.legacy.write_text(json.dumps(record("issue-old1", "launched", pid=os.getpid(), supervision_version=1)))
+            return phrase
+        with self.assertRaises(ops.OpsError) as raised:
+            ops.quarantine(self.state, str(self.legacy), launches_meanwhile, actor="t")
+        self.assertEqual(raised.exception.code, "EXECUTION_ACTIVE")
+        self.assertTrue(self.legacy.exists())
+
+        def edited_meanwhile(entry, phrase):
+            self.corrupt.write_text("{still not json")
+            stamp = self.corrupt.stat().st_mtime - 3600
+            os.utime(self.corrupt, (stamp, stamp))
+            return phrase
+        with self.assertRaises(ops.OpsError) as raised:
+            ops.quarantine(self.state, str(self.corrupt), edited_meanwhile, actor="t")
+        self.assertIn("changed while you were confirming", raised.exception.detail)
+        import fcntl
+        with open(self.unknown.with_name(self.unknown.name + ".lock"), "a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.refused("EXECUTION_ACTIVE", str(self.unknown))
+        self.assertTrue(self.unknown.exists() and self.corrupt.exists())
+
+    def test_the_records_lock_file_stays_and_quarantine_folders_are_private(self):
+        lock = self.corrupt.with_name(self.corrupt.name + ".lock")
+        lock.write_text("")
+        receipt = self.quarantine(str(self.corrupt))
+        self.assertTrue(lock.exists())  # every process keeps locking the same file
+        for folder in (Path(receipt["to"]).parent, Path(receipt["to"]).parent.parent, self.state / "executions" / ".quarantine"):
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
 
     def test_confirmation_phrase_states_what_the_operator_asserts(self):
         entry = next(e for e in ops.inventory(self.state) if e["path"] == str(self.legacy))
@@ -270,6 +373,18 @@ class ProfileTest(unittest.TestCase):
         data["profiles"][REPO]["dispatcher_config"] = str(self.root / "other.json")
         self.file.write_text(json.dumps(data))
         self.refused("PROFILE_MISMATCH", self.resolve)  # edited after it was trusted
+        self.file.unlink()
+        self.save()
+        data = json.loads(self.file.read_text())
+        data["profiles"]["acme/other"] = data["profiles"][REPO]  # one repository's profile copied under another's name
+        self.file.write_text(json.dumps(data))
+        os.chmod(self.file, 0o600)
+        self.refused("PROFILE_MISMATCH", ops.profile_for, "acme/other", self.file)
+        cfg = disp.load_config(self.config)
+        resolved = self.resolve()
+        ops.verify_bound(resolved, cfg)
+        self.refused("PROFILE_MISMATCH", ops.verify_bound, resolved, {**cfg, "state": self.root / "another.sqlite3"})  # state_path edited
+        self.refused("PROFILE_MISMATCH", ops.verify_bound, resolved, {**cfg, "queue": "acme/other-queue"})
         os.chmod(self.file, 0o644)
         self.refused("PROFILE_UNTRUSTED", self.resolve)
         os.chmod(self.file, 0o600)
@@ -287,6 +402,7 @@ class FakeTarget:
     def __init__(self):
         self.policy, self.protection, self.runs, self.push, self.label, self.calls = policy(), {
             "required_status_checks": {"contexts": ["test"]}, "required_pull_request_reviews": None}, ["test"], True, True, []
+        self.rules, self.total_runs = [], None
 
     def __call__(self, kind, args):
         self.calls.append((kind, args))
@@ -309,12 +425,18 @@ class FakeTarget:
                 raise disp.DispatcherError("GitHub operation failed (exit 1): Not Found (HTTP 404)")
             text = yaml.safe_dump(self.policy)
             return {"type": "file", "encoding": "base64", "sha": "b" * 40, "content": base64.b64encode(text.encode()).decode()}
+        if endpoint == f"repos/{REPO}/rules/branches/main":
+            if isinstance(self.rules, Exception):
+                raise self.rules
+            return self.rules
         if endpoint == f"repos/{REPO}/branches/main/protection":
             if self.protection is None:
                 raise disp.DispatcherError("GitHub operation failed (exit 1): Branch not protected (HTTP 404)")
             return self.protection
         if endpoint.startswith(f"repos/{REPO}/commits/{HEAD}/check-runs"):
-            return {"check_runs": [{"name": name} for name in self.runs]}
+            if isinstance(self.runs, Exception):
+                raise self.runs
+            return {"check_runs": [{"name": name} for name in self.runs], "total_count": self.total_runs or len(self.runs)}
         raise AssertionError(f"unexpected doctor call {kind} {args}")
 
 
@@ -389,12 +511,24 @@ class DoctorTest(unittest.TestCase):
             ("repository_policy", lambda: setattr(self.github, "policy", None), "fail", "absent"),
             ("repository_policy", lambda: setattr(self.github, "policy", policy(merge={"enabled": False})), "fail", "merge not granted"),
             ("branch_protection", lambda: setattr(self.github, "protection", None), "warn", "no branch protection"),
+            ("branch_protection", lambda: [setattr(self.github, "protection", None), setattr(self.github, "rules", [
+                {"type": "pull_request", "parameters": {"required_approving_review_count": 1}}])], "fail", "approving review"),  # a ruleset
+            ("branch_protection", lambda: self.github.protection.update(required_pull_request_reviews={
+                "required_approving_review_count": 0, "require_code_owner_reviews": True}), "fail", "code owner"),
+            ("branch_protection", lambda: self.github.protection.update(lock_branch={"enabled": True}), "fail", "locked"),
+            ("branch_protection", lambda: self.github.protection.update(required_linear_history={"enabled": True}), "fail", "linear history"),
+            ("branch_protection", lambda: setattr(self.github, "rules", disp.DispatcherError("GitHub operation failed (exit 1): HTTP 403")),
+             "unknown", "not readable"),
+            ("expected_checks", lambda: setattr(self.github, "runs", disp.DispatcherError("GitHub operation failed (exit 1): HTTP 403")),
+             "unknown", "not readable"),
+            ("expected_checks", lambda: [setattr(self.github, "runs", ["other"]), setattr(self.github, "total_runs", 240)],
+             "unknown", "first 100"),
             ("branch_protection", lambda: setattr(self.github, "protection", {"required_status_checks": {"contexts": []}}),
              "warn", "does not require test"),
             ("branch_protection", lambda: setattr(self.github, "protection", {
                 "required_status_checks": {"contexts": ["test"]},
                 "required_pull_request_reviews": {"required_approving_review_count": 1}}), "fail", "approving review"),
-            ("expected_checks", lambda: setattr(self.github, "runs", ["pilot-tests"]), "warn", "did not run"),
+            ("expected_checks", lambda: setattr(self.github, "runs", ["pilot-tests"]), "warn", "did not appear"),
             ("git_transport", lambda: setattr(self, "git", (128, "", "fatal: could not read Username")), "fail", "could not read Username"),
             ("dispatcher_service", lambda: setattr(self, "running", False), "warn", "will not advance"),
         ]
@@ -430,6 +564,28 @@ class DoctorTest(unittest.TestCase):
             self.assertIn(text, check["detail"])
         self.assertIn("pico batch executions", check["fix"])
         self.assertIn("NOT READY", ops.render_doctor(report))
+
+    def test_a_running_execution_is_not_a_failure_but_a_dead_one_holding_the_slot_is(self):
+        write(self.state, "tool-222222222222", "issue-live", record("issue-live", "launched", pid=os.getpid(), supervision_version=1))
+        report, checks = self.doctor()
+        self.assertEqual((checks["execution_admission"]["status"], report["ready"]), ("ok", True))
+        self.assertIn("issue-live", checks["execution_admission"]["detail"])
+        write(self.state, "tool-222222222222", "issue-dead", record("issue-dead", "launched", pid=2 ** 22 - 3, supervision_version=1))
+        self.assertEqual(self.doctor()[1]["execution_admission"]["status"], "fail")
+
+    def test_dispatcher_using_another_runtime_state_directory_is_reported(self):
+        self.config.write_text(json.dumps(self.raw))
+        db = disp.database(disp.load_config(self.config))
+        db.execute("INSERT INTO approvals VALUES (4, 'd', ?, ?, 'issue-x', 'local-mutation', 'approved', NULL)", (REPO, str(self.checkout)))
+        db.execute("INSERT INTO admission_blocks VALUES (4, 'EXECUTION_GLOBAL_BARRIER', 'held by w--t1', '[]', '/home/op/.local/state/pi-coding-orchestrator', 'a', 'a')")
+        db.execute("INSERT INTO admission_blocks VALUES (9, 'EXECUTION_GLOBAL_BARRIER', 'old', '[]', NULL, 'a', 'a')")  # no approval: ignored
+        db.commit()
+        db.close()
+        report, checks = self.doctor()  # the doctor opens the database itself, read-only
+        self.assertEqual(checks["dispatcher_queue"]["status"], "fail")
+        self.assertIn("/home/op/.local/state/pi-coding-orchestrator", checks["dispatcher_queue"]["detail"])
+        self.assertIn("PI_CODING_ORCHESTRATOR_STATE_DIR", checks["dispatcher_queue"]["fix"])
+        self.assertNotIn("old", checks["dispatcher_queue"]["detail"])
 
     def test_dispatcher_lock_probe_never_blocks_or_takes_over(self):
         cfg = {"state": self.root / "d.sqlite3"}
@@ -479,6 +635,7 @@ class MaterializationErrorTest(PlannerBase):
         self.assertEqual(data["resolved"], {"dispatcher_config": "/etc/pilot.json", "dispatcher_state": str(self.cfg["state"]),
                                             "state_dir": str(self.root), "source": resolved["source"], "profile": False})
         self.assertIsNone(planner.next_action("submitted", None, 3, 3, "finished"))
+        self.assertIn("Every queue ticket exists and nothing is authorized yet", planner.next_action("materializing", None, 3, 3, None))
         self.assertIn("Prepare and approve a new plan", planner.next_action("stale", "x", 0, 3, None))
 
 
@@ -504,8 +661,30 @@ class MergeConsentTest(PlannerBase):
             self.assertIs(plan["source"]["merge_authorized"], True)
             ready = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)
             self.assertEqual(ready["blockers"], [])
-            self.assertIn("Automatic merge: explicitly requested by the operator.", planner.render(plan, ready))
+            self.assertRegex(planner.render(plan, ready), "Automatic merge: (requested in the operator's request text|authorized with --allow-merge)")
         self.approve(self.plan_for("#42 merge when all gates pass"))
+
+    def test_refusals_and_mere_mentions_are_never_read_as_consent(self):
+        refusals = ["do not auto-merge", "don't auto-merge", "no auto-merge", "never auto-merge", "without auto-merging",
+                    "don\u2019t merge", "do not under any circumstances merge", "don't you dare to ever merge",
+                    "open PRs, I will merge", "I'll merge after review", "leave merging to the maintainers",
+                    "hold off on merging", "skip the merge step", "stop before merge", "auto-merge: no", "merge = false",
+                    "draft PRs, merge disabled", "PRs only", "low risk but do not merge", "automatic PR, no merge"]
+        for text in refusals:
+            with self.subTest(refusal=text):
+                self.assertIs(planner.merge_intent("#42 " + text), False)
+        for text in ("merge conflicts must be avoided", "low risk of merge conflicts", "fix the merge helper in #2", "unmerged work",
+                     "max 2 hours", "", "use the merge queue"):
+            with self.subTest(silent=text):
+                self.assertIsNone(planner.merge_intent("#42 " + text))
+        for text in ("automatic PR and merge", "auto-merge only when all gates pass", "merge when all gates pass", "automatically merge",
+                     "open PRs then merge them", "automerge", "Never deploy; automatically merge eligible changes",
+                     "merge automatically but do not deploy"):
+            with self.subTest(consent=text):
+                self.assertIs(planner.merge_intent("#42 " + text), True)
+        plan = self.plan_for("#42 low risk, do not auto-merge")
+        self.refused("MERGE_DECLINED", self.approve, plan)
+        self.assertIn("NOT authorized by the operator", planner.render(plan))
 
     def test_a_prohibition_wins_over_the_flag_and_old_plans_gain_nothing(self):
         declined = self.plan_for("#42 PRs only, do not merge", allow_merge=True)
@@ -571,6 +750,17 @@ class CliTest(unittest.TestCase):
         shown = self.main("profile", "show")[1]
         self.assertIn(str(self.config), shown)
         self.assertIn(str(self.state), shown)
+        for argv in (("profile", "remove"), ("profile", "--config", "/x", "remove")):
+            code, _, err = self.main(*argv)  # dropping the binding needs the operator at a terminal, like creating it
+            self.assertEqual(code, 1)
+            self.assertIn("PROFILE_CANCELLED", err)
+        self.assertIsNotNone(ops.profile_for(REPO))
+        raw = json.loads(self.config.read_text())
+        raw["state_path"] = str(self.root / "elsewhere.sqlite3")
+        self.config.write_text(json.dumps(raw))
+        code, _, err = self.main("status")  # the bound file now points at another database
+        self.assertEqual(code, 1)
+        self.assertIn("PROFILE_MISMATCH", err)
 
     def test_status_from_a_bare_shell_or_another_directory_reads_the_profiled_database(self):
         self.trust()
@@ -584,6 +774,13 @@ class CliTest(unittest.TestCase):
         code, out, err = self.main("--repo", REPO, "status", cwd=elsewhere)  # pilot: TARGET_REPOSITORY_UNRESOLVED
         self.assertEqual(code, 0, err)
         self.assertIn(str(self.root / "pilot.sqlite3"), out)
+        code, out, err = self.main("status", "--repo", REPO, cwd=elsewhere)  # the order the `pico` launcher passes it in
+        self.assertEqual(code, 0, err)
+        subprocess.run(["git", "-C", str(self.checkout), "remote", "set-url", "origin", "git@github.com:someone/else.git"], check=True)
+        code, _, err = self.main("--repo", REPO, "status", cwd=elsewhere)  # the profile's checkout was re-pointed
+        self.assertEqual(code, 1)
+        self.assertIn("PROFILE_MISMATCH", err)
+        subprocess.run(["git", "-C", str(self.checkout), "remote", "set-url", "origin", f"git@github.com:{REPO}.git"], check=True)
         code, _, err = self.main("status", cwd=elsewhere)
         self.assertEqual(code, 1)
         self.assertIn("name a repository that has a profile with --repo", err)
@@ -597,6 +794,7 @@ class CliTest(unittest.TestCase):
         code, out, _ = self.main("--state-dir", str(self.state), "executions")
         self.assertEqual(code, 0)
         self.assertIn("BLOCKING git-7d5d1a956bb0/w--t1.json", out)
+        self.assertIn("process UNKNOWN", out)
         code, _, err = self.main("--state-dir", str(self.state), "executions", "reconcile", "git-7d5d1a956bb0/w--t1.json")
         self.assertEqual(code, 1)
         self.assertIn("EXECUTION_RECONCILE_CANCELLED", err)

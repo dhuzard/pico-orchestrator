@@ -90,8 +90,10 @@ export function batchAuthorityGuard(command: string): string | undefined {
     if (!entry) continue;
     const tail = segment.slice(entry.index + entry[0].length);
     // Trusting a profile and setting an execution record aside are operator decisions too.
-    const actions = planner ? "approve|run|resume|snapshot|reconcile|profile\\s+(?:set|remove)" : "approve|resume";
+    const actions = planner ? "approve|run|resume|snapshot|reconcile" : "approve|resume";
     if (new RegExp(`(?:^|\\s)(?:${actions})(?=\\s|$)`).test(tail) || tail.includes("--dialog-confirmation")) return OPERATOR_ONLY;
+    // `profile set` / `profile remove`, with options in any position.
+    if (planner && /(?:^|\s)profile(?=\s)/.test(tail) && /(?:^|\s)(?:set|remove)(?=\s|$)/.test(tail)) return OPERATOR_ONLY;
   }
   return undefined;
 }

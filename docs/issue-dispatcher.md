@@ -562,7 +562,7 @@ $D batch approve --issues 101,102,103 --depends 102:101 --max-repairs 2 --max-ho
 $D batch status                      # per-issue state, reason, PR, merge SHA, elapsed time, audit tokens
 $D batch pause  --batch batch-<id>   # stops new launches, mark-ready and merges
 $D batch resume --batch batch-<id>   # retype the same digest; a changed plan needs a new batch
-$D batch cancel --batch batch-<id>   # final; a running execution is not killed
+$D batch cancel --batch batch-<id>   # final; a running execution is not killed, an unlaunched approval is withdrawn
 ```
 
 A natural-language orchestration prompt ("resolve #101, #102 and #103, #102 after

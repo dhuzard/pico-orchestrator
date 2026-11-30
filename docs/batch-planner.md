@@ -114,8 +114,12 @@ medium risk, failure policy `stop`.
   says so in words ("automatic merge", "merge when all gates pass") or the
   snapshot was taken with `--allow-merge`. A request that does not mention
   merging is blocked with `MERGE_NOT_AUTHORIZED`: the absence of a prohibition is
-  not consent. A request that rules merging out ("no merge", "PRs only") is
-  blocked with `MERGE_DECLINED`, and the flag does not override it; use single
+  not consent. A request that rules merging out is blocked with
+  `MERGE_DECLINED`, and the flag does not override it. The request is read
+  clause by clause: any clause that mentions merging after a negation or hands
+  it to a person ("do not auto-merge", "I will merge", "leave merging to us",
+  "merge: no", "PRs only") is a refusal and one refusal wins; a clause about
+  merge conflicts, or one that only contains the word, says nothing; use single
   dispatcher approvals for PR-only delivery. The approval screen states
   "Automatic merge: explicitly requested by the operator".
 - The request is intent, not authority. Nothing runs until you approve.
@@ -336,17 +340,26 @@ pico batch profile set --config ~/.config/pi-coding-orchestrator/pilot-dispatche
   `PICO_DISPATCHER_CONFIG`, `--state-dir` or `PI_ORCHESTRATOR_STATE_DIR` naming
   another location is refused with `PROFILE_MISMATCH`; nothing is read from the
   other location. (The launcher's own default state directory is not a
-  mismatch.) A profile file edited after it was trusted is refused too.
+  mismatch.) The profile also binds the dispatcher database and queue named
+  inside that configuration: if `state_path` or `queue_repository` changes
+  later, commands stop with `PROFILE_MISMATCH` until you set the profile
+  again. A profile file edited after it was trusted, or an entry stored under
+  another repository's name, is refused too.
 - From outside the checkout, `pico batch status --repo owner/repository` finds
-  the checkout through the profile.
+  the checkout through the profile, after checking that it is still a checkout
+  of that repository.
 - Without a profile nothing changes, but `status` and `doctor` print which
   configuration, database and state directory they used and where each came
   from (flag, environment, default).
 - `profile set` checks that the dispatcher configuration loads and lists the
-  repository as a target, and needs a typed confirmation at a terminal.
-- Start the dispatcher service with `PI_ORCHESTRATOR_STATE_DIR` set to the
-  profile's runtime state directory; the profile does not start or configure
-  the service.
+  repository as a target. Setting and removing a profile both need a typed
+  confirmation at a terminal.
+- The profile does not start or configure the dispatcher service. Start the
+  service with `PI_CODING_ORCHESTRATOR_STATE_DIR` set to the profile's runtime
+  state directory: the `pico` launcher that the dispatcher calls derives
+  `PI_ORCHESTRATOR_STATE_DIR` from it and would otherwise use the default
+  directory. `batch doctor` fails `dispatcher_queue` when a blocked launch
+  reports another directory than the profile's.
 - A profile routes state and credential *files*. It is not credential
   isolation and not a sandbox: the agents still run as you.
 
@@ -364,12 +377,12 @@ and writes nothing.
 | `queue_credential` | The queue token works, can read the queue repository, and `pico:queued` exists. |
 | `target_credential` | The target login reads the repository and may push. |
 | `repository_policy` | `.pi/autonomy.yaml` on the default branch grants `push_branch`, `create_pr`, `mark_pr_ready`, `merge.enabled`. |
-| `branch_protection` | The default branch's required checks cover the expected checks; a required approving review fails (the autopilot never approves). Unreadable rules are `unknown`. |
-| `expected_checks` | Each expected check actually ran on the default branch head (a misspelt name would wait forever). |
+| `branch_protection` | Classic protection and repository rulesets of the default branch: required checks cover the expected checks; a required approving or code-owner review, a locked branch, or linear history with merge method `merge` fails (nothing would merge unattended). Unreadable rules are `unknown`. |
+| `expected_checks` | A hint: each expected check appears among the check runs of the default branch head (a misspelt name would wait forever). Commit statuses and pull-request-only workflows are not visible there; an unreadable or truncated list is `unknown`. |
 | `auditor` | The configured audit backend's own preflight: executable, version, login kind, model. |
-| `git_identity`, `git_transport` | Author and committer identity; `git ls-remote origin` in the dispatcher's checkout. Read access only: pushing is not tested, because that would write. |
+| `git_identity`, `git_transport` | Author and committer identity, and `git ls-remote origin`, both in the dispatcher's checkout and your current environment (the service's environment may differ). Read access only: pushing is not tested, because that would write. |
 | `dispatcher_service` | A dispatcher holds the database lock (warn when none runs: an approved batch will not advance). |
-| `execution_admission`, `dispatcher_queue` | No execution record holds the global launch slot, and no approved task is waiting at admission. Blocking records are named. |
+| `execution_admission`, `dispatcher_queue` | No record without a live process holds the global launch slot (a running execution is reported, not failed), no approved task is held at admission, and the dispatcher's runs use the same runtime state directory as these checks. Blocking records are named. The dispatcher database is opened read-only. |
 
 `ready` means no check failed. `warn` and `unknown` still need a look, and none
 of this proves the agents are isolated from your other credentials.
@@ -387,6 +400,10 @@ the task `approved` / `dispatched` with no explanation. Now:
 - The dispatcher keeps the approval, stores the block in `admission_blocks`,
   writes it to the batch entry's reason, logs it once and emits one activity
   event per distinct cause. It clears when the task launches.
+- Waiting for an execution that is running is ordinary serialization: it is
+  shown the same way but raises no error event. A block is forgotten when the
+  task launches, goes stale or is cancelled, and `batch cancel` withdraws a
+  batch approval that never launched, so it cannot start afterwards.
 - `batch status` shows `NOT LAUNCHING since …` with the blocking identifiers;
   `issue_dispatcher.py status` has `admission_block`; `batch doctor` fails
   `execution_admission`.
@@ -402,16 +419,26 @@ The inventory lists every record of the runtime state directory with its
 status, whether a process with its pid is alive, and whether and why it holds
 the launch slot. `reconcile` handles **one named record** that holds the slot:
 
-- a record whose pid is alive is refused (`EXECUTION_ACTIVE`); stop that
-  execution with `pico exec cancel`;
+- a record with any live recorded process (its child, supervisor or watchdog,
+  read from the raw file whatever its version) is refused (`EXECUTION_ACTIVE`);
+  stop that execution with `pico exec cancel`. So is a record written in the
+  last ten minutes, which may belong to a launch in progress, and a record
+  whose own lock is held;
 - a record that does not hold the slot is refused; history needs no action;
 - you type `no process is running for <key>/<file>` at a terminal. For an
   unreadable record PICO cannot know its process, so that sentence is your
   assertion: check for stray `pi`, `claude` or `codex` processes first;
-- the file is **moved** to `executions/.quarantine/<time>/…` with a receipt in
-  `.quarantine/log.jsonl`. Nothing is deleted, no process is signalled, and the
-  barrier is not skipped: it no longer finds that record. Move the file back to
-  undo.
+- after you confirm, everything is checked again under the lock every launch
+  takes, and the file must be byte-for-byte what you were shown; a launch that
+  completed while you were typing is not set aside;
+- the file is **moved** to `executions/.quarantine/<time>/…` (mode 0700) with a
+  receipt in `.quarantine/log.jsonl`; its `.lock` file stays in place. Nothing
+  is deleted, no process is signalled, and the barrier is not skipped: it no
+  longer finds that record. Move the file back to undo.
+
+The inventory shows "process UNKNOWN" when a record cannot say whether a
+process exists (unreadable, `launching`, `launch_uncertain`, or `launched`
+without a pid). Reconciling such a record rests on your typed assertion.
 
 There is no bulk option on purpose. If a registry is full of records you cannot
 account for, give the batch its own runtime state directory with a profile
@@ -432,8 +459,10 @@ The test suite used to be able to write execution records into
 `~/.local/state/pi-coding-orchestrator` (`tests/test_usage_accounting.py` wrote
 an unreadable `w--t1.json` there), which then held the launch slot of any
 dispatcher sharing that directory. `tests/conftest.py` and
-`tests/isolate-state.ts` now give every test run throwaway state and
-configuration directories. Records left by earlier runs are not removed
+`tests/isolate-state.ts` now give every test run throwaway per-user state and
+configuration directories and drop `PI_ORCHESTRATOR_STATE_DIR`,
+`PICO_DISPATCHER_CONFIG` and the budget variables, which the `pico` launcher
+exports into every session it starts. Records left by earlier runs are not removed
 automatically; `pico batch executions` shows them.
 
 ## Live pilot (first run done; qualification incomplete)

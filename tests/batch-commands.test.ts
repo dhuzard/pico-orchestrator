@@ -112,6 +112,8 @@ test("the model's own tool calls cannot approve, submit or resume a batch", () =
     "pico batch executions reconcile git-7d5d1a956bb0/w--t1.json",
     "python3 tools/batch_planner.py profile set --config /tmp/d.json --runtime-state /tmp/s",
     "pico batch profile remove",
+    "python3 tools/batch_planner.py profile --config /x remove",
+    "pico batch profile --json remove",
   ];
   for (const command of blocked) assert.match(batchAuthorityGuard(command) ?? "", /BATCH_AUTHORITY_OPERATOR_ONLY/, command);
   const allowed = [
@@ -259,5 +261,9 @@ test("the test run itself is isolated from the operator's runtime state", () => 
     assert.ok(process.env[name]?.includes("pico-test-state-"), `${name} must point at the throwaway test directory`);
   }
   assert.equal(process.env.PICO_DISPATCHER_CONFIG, undefined);
+  // The `pico` launcher exports this into every session; a test run started there must not inherit the live registry.
+  for (const name of ["PI_ORCHESTRATOR_STATE_DIR", "PICO_AGGREGATE_BUDGET_LEDGER", "PICO_PROVIDER_BUDGET_CONFIG"]) {
+    assert.equal(process.env[name], undefined, name);
+  }
   assert.match(readFileSync(join(ROOT, "package.json"), "utf8"), /--import \.\/tests\/isolate-state\.ts/);
 });

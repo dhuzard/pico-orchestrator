@@ -129,16 +129,40 @@ def parse_request(text: str) -> dict:
     if risk:
         limits["risk_ceiling"] = "medium" if "medium" in risk.group(1) else "low"
     tasks = number(r"(?:up to|at most|max(?:imum)?(?: of)?)\s+" + NUMBER + r"\s+(?:[a-z-]+\s+){0,3}?issues?\b")
-    merge = None
-    if re.search(r"\b(?:no|without|never|not|don't|do not)\s+(?:\w+\s+){0,2}?merg", low) \
-            or re.search(r"\b(?:prs?|pull requests?)\s+only\b", low) \
-            or re.search(r"\bmerg\w*\s+(?:\w+\s+){0,3}?(?:myself|ourselves|to me|to us|manually|by hand)\b", low):
-        merge = False
-    elif re.search(r"\bmerg", low):
-        merge = True
+    merge = merge_intent(text)
     return {"issues": list(dict.fromkeys(int(n) for n in REFERENCE.findall(text))), "limits": limits,
             "max_tasks": int(tasks) if tasks is not None else None, "merge": merge,
             "failure_policy": "continue_independent" if re.search(r"continue[\s_-]+(?:with\s+)?independent", low) else None}
+
+
+NEGATION = (r"\b(?:no|not|never|without|don't|dont|do not|won't|cannot|can't|skip|stop|avoid|hold|leave|before|until i|"
+            r"i will|i'll|we will|we'll|disable|disabled|manual|manually|by hand|myself|ourselves)\b")
+MERGE_OFF = r"merg\w*\W{0,3}(?:step\W{0,3})?(?:is\s+)?(?:no|off|false|disabled|manually|myself|ourselves|by hand|to (?:me|us|the \w+))\b"
+MERGE_ON = (r"\bauto(?:matic(?:ally)?)?[\s-]*merg|\bmerg\w*\s+(?:automatically|when|once|after|if|as soon as)\b|"
+            r"\b(?:and|then)\s+merg\w*\b|\bmerg\w*\s+(?:them|it|the\s+(?:prs?|pull requests?|changes?))\b")
+
+
+def merge_intent(text: str) -> bool | None:
+    """True only for an affirmative request to merge, False for any refusal, None when merging is not addressed.
+
+    Read clause by clause. A clause that mentions merging after a negation ("do not auto-merge", "I will merge",
+    "leave merging to us", "merge: no") is a refusal, and one refusal anywhere wins. A clause about merge
+    conflicts or that merely contains the word says nothing. Consent needs a positive phrase such as
+    "automatic merge", "and merge" or "merge when the gates pass".
+    """
+    low = (text if isinstance(text, str) else "").casefold().replace("\u2019", "'").replace("\u2018", "'")
+    if re.search(r"\b(?:prs?|pull requests?)\s+only\b|\bonly\s+(?:open\s+)?(?:prs?|pull requests?)\b|\bdraft\s+(?:prs?|pull requests?)\s+only\b", low):
+        return False
+    asked = None
+    for clause in re.split(r"[.;,\n]|\bbut\b", low):
+        found = re.search(r"merg", clause)
+        if not found or re.search(r"merge\s+(?:conflicts?|helper|commit|base|queue|request)", clause):
+            continue
+        if re.search(NEGATION, clause[:found.start()]) or re.search(MERGE_OFF, clause):
+            return False
+        if re.search(MERGE_ON, clause):
+            asked = True
+    return asked
 
 
 # -- storage --------------------------------------------------------------------------------------
@@ -955,6 +979,9 @@ def next_action(state: str, reason: str | None, created: int, total: int, batch_
     if state == "approved":
         return "Run `pico batch run` to create the queue tickets and submit the batch." + (
             f" The last attempt stopped: {reason}" if reason else "")
+    if state == "materializing" and created == total and not reason:
+        return ("Every queue ticket exists and nothing is authorized yet. Authorize with the dispatcher command "
+                "printed by `pico batch run --materialize-only`, or run `pico batch run` to submit the batch.")
     if state == "materializing":
         return (f"Submission is incomplete ({created} of {total} queue tickets recorded). "
                 + (f"The last attempt stopped: {reason}. " if reason else "No error was recorded; it may still be running. ")
@@ -1242,8 +1269,10 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
               f"risk ceiling {limits['risk_ceiling']}, failure policy {plan['failure_policy']}; per run "
               f"{per_run['max_duration_seconds'] or 'unknown'} s and {per_run['max_lead_calls'] or 'unknown'} lead calls.",
               f"Tokens: {plan['budgets']['tokens']['note']}",
-              "Automatic merge: " + ("explicitly requested by the operator." if merge_consent(plan) else
-                                      "NOT authorized by the operator; this plan cannot be approved as it is."),
+              "Automatic merge: " + (
+                  ("requested in the operator's request text." if parse_request(plan["source"]["request"])["merge"] is True
+                   else "authorized with --allow-merge when the snapshot was taken (recorded in the local plan).")
+                  if merge_consent(plan) else "NOT authorized by the operator; this plan cannot be approved as it is."),
               "Delivery: one pull request per task, independent audit, then mark ready and MERGE automatically while "
               f"{', '.join(plan['required_permissions'])} stay granted by .pi/autonomy.yaml on the default branch.",
               "Source issues are referenced with `Refs #N` and are never closed by the batch.",
@@ -1310,6 +1339,10 @@ def _profile_command(args, repository: str, emit) -> int:
              f"  queue {entry.get('queue')}, dispatcher database {entry.get('dispatcher_state')}\n  trusted {entry.get('trusted_at')}")
         return 0
     if args.profile_action == "remove":
+        if not sys.stdin.isatty():  # dropping the binding is the operator's decision, like creating it
+            raise batch_ops.OpsError("PROFILE_CANCELLED", "removing a profile needs an interactive terminal")
+        if input(f"Type 'remove profile {repository}' to drop its binding: ").strip() != f"remove profile {repository}":
+            raise batch_ops.OpsError("PROFILE_CANCELLED", "the profile was not removed")
         removed = batch_ops.remove_profile(repository)
         emit({"repository": repository, "removed": removed}, f"Profile of {repository} " + ("removed." if removed else "did not exist."))
         return 0
@@ -1328,7 +1361,9 @@ def _profile_command(args, repository: str, emit) -> int:
         wanted = f"trust profile {value[:12]}"
         return value if input(f"Type '{wanted}' to trust it: ").strip() == wanted else None
     saved = batch_ops.save_profile(entry, typed)
-    emit(saved, f"Profile of {repository} trusted. Start the dispatcher service with PI_ORCHESTRATOR_STATE_DIR={saved['state_dir']}.")
+    emit(saved, f"Profile of {repository} trusted. Start the dispatcher service with "
+                f"PI_CODING_ORCHESTRATOR_STATE_DIR={saved['state_dir']} (the `pico` launcher derives the runtime state "
+                "directory from it); `pico batch doctor` reports a dispatcher that uses another one.")
     return 0
 
 
@@ -1351,6 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="action", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--repo", default=argparse.SUPPRESS, help=argparse.SUPPRESS)  # also accepted after the operation
     s = sub.add_parser("snapshot", help="read the candidate source issues; changes nothing on GitHub", parents=[common], allow_abbrev=False)
     s.add_argument("--request", default="")
     s.add_argument("--max-hours", type=float)
@@ -1391,12 +1427,18 @@ def main(argv: list[str] | None = None) -> int:
             repository = github_integration.resolve_target(args.target, args.repo)
         except github_integration.IntegrationError as exc:
             # Outside the checkout, a repository named with --repo is found through its trusted profile.
-            known = batch_ops.profile_for(args.repo) if args.repo and batch_ops.REPO.fullmatch(args.repo) else None
+            known = batch_ops.profile_for(args.repo) if (exc.code == "TARGET_REPOSITORY_UNRESOLVED" and args.repo
+                                                         and batch_ops.REPO.fullmatch(args.repo)) else None
             if known is None:
                 hint = " Run it in the target checkout, or name a repository that has a profile with --repo." \
                     if exc.code == "TARGET_REPOSITORY_UNRESOLVED" else ""
                 raise PlanError(exc.code, exc.detail + hint) from None
-            args.target, repository = Path(known["checkout"]), known["repository"]
+            try:  # the profile's checkout must still be a checkout of that repository
+                repository = github_integration.resolve_target(Path(known["checkout"]), args.repo)
+            except github_integration.IntegrationError as moved:
+                raise PlanError("PROFILE_MISMATCH", f"the profile's checkout {known['checkout']} is no longer a checkout of "
+                                f"{args.repo} ({moved.code}); set the profile again") from None
+            args.target = Path(known["checkout"])
         if args.action == "profile":
             return _profile_command(args, repository, emit)
         resolved = batch_ops.resolve(repository, flag_config=args.dispatcher_config, flag_state=args.state_dir,
@@ -1427,6 +1469,7 @@ def main(argv: list[str] | None = None) -> int:
             emit(receipt, f"Moved {receipt['from']} to {receipt['to']}.")
             return 0
         cfg = disp.load_config(config_path) if config_path else None
+        batch_ops.verify_bound(resolved, cfg)
         db = open_db(cfg) if cfg else None
 
         def gh_json(a):  # target credential, resolved per call so a broken credential is a reported blocker

@@ -16,12 +16,9 @@ All notable changes to PICO are recorded here. The format follows
   the block (`admission_blocks`); `pico batch executions` inventory and one-record, confirmation-gated
   quarantine (never deletes, never signals a process); the reason a `batch run` stopped is stored and
   shown with the recovery step.
-
-### Changed
-
-- A batch plan can be approved only when the operator affirmatively asked for automatic merging (request
+- Changed: a batch plan can be approved only when the operator affirmatively asked for automatic merging (request
   text or `--allow-merge`); a request that does not mention merging is `MERGE_NOT_AUTHORIZED`.
-- The Python and TypeScript test runs use throwaway state and configuration directories;
+- Changed: the Python and TypeScript test runs use throwaway state and configuration directories;
   `tests/test_usage_accounting.py` no longer writes execution records into the user's real registry.
 
 - Configurable audit backends for the delivery autopilot: per target, `backend` is `anthropic-api`

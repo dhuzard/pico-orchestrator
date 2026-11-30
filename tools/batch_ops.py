@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -51,6 +52,8 @@ VERSION = 1
 REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 STATUSES = ("ok", "warn", "fail", "unknown")
 QUARANTINE = ".quarantine"
+RECENT_SECONDS = 600   # a record touched this recently may belong to a launch in progress
+UNCERTAIN = ("created", "launching", "launch_uncertain")
 
 
 class OpsError(Exception):
@@ -98,13 +101,17 @@ def profile_for(repository: str, path: Path | None = None) -> dict | None:
     if entry is None:
         return None
     if not isinstance(entry, dict) or any(not isinstance(entry.get(k), str) or not Path(entry[k]).is_absolute()
-                                          for k in ("dispatcher_config", "state_dir", "checkout")):
+                                          for k in ("dispatcher_config", "state_dir", "checkout", "dispatcher_state")) \
+            or not isinstance(entry.get("queue"), str):
         raise OpsError("PROFILE_INVALID", f"the profile of {repository} is incomplete; set it again")
+    if not isinstance(entry.get("repository"), str) or entry["repository"].casefold() != repository.casefold():
+        raise OpsError("PROFILE_MISMATCH", f"the profile stored for {repository} describes "
+                       f"{str(entry.get('repository'))[:80]}; a profile is never applied to another repository")
     return entry
 
 
 def profile_digest(entry: dict) -> str:
-    body = {k: entry[k] for k in ("repository", "dispatcher_config", "state_dir", "checkout")}
+    body = {k: entry[k] for k in ("repository", "dispatcher_config", "state_dir", "checkout", "queue", "dispatcher_state")}
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
@@ -165,7 +172,8 @@ def resolve(repository: str, *, flag_config: Path | None, flag_state: Path | Non
     env_state = env.get("PI_ORCHESTRATOR_STATE_DIR")
     if entry is None:
         config = flag_config or (Path(env_config).expanduser() if env_config else default_config)
-        state = flag_state or (Path(env_state).expanduser() if env_state else headless_run.state_root())
+        state = flag_state or (Path(env_state).expanduser() if env_state else
+                               Path(env.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "pi-coding-orchestrator")
         return {"profile": None, "dispatcher_config": str(config) if config else None, "state_dir": str(state),
                 "source": {"dispatcher_config": "flag" if flag_config else "environment" if env_config else
                            "default" if config else "none",
@@ -189,6 +197,19 @@ def resolve(repository: str, *, flag_config: Path | None, flag_state: Path | Non
             "source": {"dispatcher_config": "profile", "state_dir": "profile"}}
 
 
+def verify_bound(resolved: dict, cfg: dict | None) -> None:
+    """The profile binds the dispatcher DATABASE and queue, not only the configuration file's path."""
+    entry = resolved.get("profile")
+    if entry is None or cfg is None:
+        return
+    for label, bound, live in (("dispatcher database (state_path)", entry["dispatcher_state"], str(cfg["state"])),
+                               ("queue repository", entry["queue"].casefold(), cfg["queue"].casefold())):
+        if bound != live:
+            raise OpsError("PROFILE_MISMATCH", f"{entry['dispatcher_config']} now names another {label} ({live}) than the "
+                           f"one trusted in the profile ({bound}). Nothing was read from it; review the change and set "
+                           "the profile again")
+
+
 def describe(resolved: dict, cfg: dict | None) -> str:
     source = resolved["source"]
     return (f"Dispatcher configuration: {resolved['dispatcher_config'] or 'none'} ({source['dispatcher_config']}); "
@@ -197,36 +218,62 @@ def describe(resolved: dict, cfg: dict | None) -> str:
 
 
 # -- execution records ----------------------------------------------------------------------------
-def inventory(state_dir: Path) -> list[dict]:
-    """Every execution record under `state_dir`, with whether it holds the global launch slot. Read-only."""
+def _liveness(path: Path) -> tuple[bool | None, dict]:
+    """(alive, facts) from the raw file, whatever its version. True: a recorded process is alive. False: every recorded
+    process is gone and the status is not one that may precede a process. None: it cannot be told."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, {}
+    pids, odd = [], False
+    for key in ("pid", "supervisor_pid", "watchdog_pid"):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if type(value) is not int or value <= 0:
+            odd = True
+        else:
+            pids.append(value)
+    facts = {"status": raw.get("status") if isinstance(raw.get("status"), str) else None, "pids": pids,
+             "execution_id": raw.get("execution_id") if isinstance(raw.get("execution_id"), str) else None,
+             "repository": raw.get("repository") if isinstance(raw.get("repository"), str) else None,
+             "updated_at": raw.get("updated_at") if isinstance(raw.get("updated_at"), str) else None}
+    if any(headless_run.pid_alive(pid) for pid in pids):  # a reused pid counts as alive: reconciliation waits
+        return True, facts
+    if odd or facts["status"] in UNCERTAIN or (facts["status"] == "launched" and not pids):
+        return None, facts  # a child may exist that the record does not name
+    return (False if facts["status"] else None), facts
+
+
+def inventory(state_dir: Path, *, clock=time.time) -> list[dict]:
+    """Every execution record the launch barrier looks at under `state_dir`, with whether it holds the slot. Read-only."""
     base = Path(state_dir) / "executions"
     blocking = {b["path"]: b for b in headless_run.describe_barriers(Path(state_dir))}
     result = []
-    for directory in sorted(p for p in base.glob("*") if p.is_dir() and not p.name.startswith(".")) if base.is_dir() else []:
+    for directory in sorted(p for p in base.glob("*") if p.is_dir()) if base.is_dir() else []:
         for path in sorted(directory.glob("*.json")):
-            entry = {"path": str(path), "repository_key": directory.name, "execution_id": path.stem, "status": "unreadable",
-                     "repository": None, "updated_at": None, "pid": None, "process_alive": None, "blocking": False,
-                     "category": None, "reason": None}
+            alive, facts = _liveness(path)
             try:
-                record = headless_run.load_record(path)
-            except (headless_run.HeadlessError, OSError):
-                record = None
-            if isinstance(record, dict):
-                entry.update(execution_id=str(record.get("execution_id") or path.stem)[:200], status=str(record.get("status"))[:40],
-                             repository=record.get("repository") if isinstance(record.get("repository"), str) else None,
-                             updated_at=record.get("updated_at") if isinstance(record.get("updated_at"), str) else None,
-                             pid=record.get("pid") if type(record.get("pid")) is int else None)
-                # Conservative: any live process with the recorded pid counts, even when the record cannot prove it
-                # is the same one. A reused pid makes reconciliation wait; it never sets a live execution aside.
-                entry["process_alive"] = headless_run.pid_alive(entry["pid"]) if entry["pid"] else False
-            block = blocking.get(str(path))
-            if block:
-                entry.update(blocking=True, category=block["category"], reason=block["reason"])
-            try:
-                entry["modified"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
+                modified = path.stat().st_mtime
             except OSError:
-                entry["modified"] = None
-            result.append(entry)
+                modified = None
+            block = blocking.pop(str(path), None)
+            result.append({
+                "path": str(path), "repository_key": directory.name,
+                "execution_id": str(facts.get("execution_id") or path.stem)[:200],
+                "status": (block or {}).get("status") or str(facts.get("status") or "unreadable")[:40],
+                "repository": facts.get("repository"), "updated_at": facts.get("updated_at"),
+                "pids": facts.get("pids", []), "process_alive": alive, "blocking": block is not None,
+                "category": (block or {}).get("category"), "reason": (block or {}).get("reason"),
+                "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(modified)) if modified else None,
+                "recent": modified is None or clock() - modified < RECENT_SECONDS})
+    for path, block in sorted(blocking.items()):  # anything else the barrier counts (an unreadable directory, ...)
+        result.append({"path": path, "repository_key": Path(path).parent.name, "execution_id": block["execution_id"],
+                       "status": block["status"], "repository": None, "updated_at": None, "pids": [], "process_alive": None,
+                       "blocking": True, "category": block["category"], "reason": block["reason"], "modified": None,
+                       "recent": True})
     return result
 
 
@@ -234,15 +281,8 @@ def quarantine_phrase(entry: dict) -> str:
     return f"no process is running for {Path(entry['path']).parent.name}/{Path(entry['path']).name}"
 
 
-def quarantine(state_dir: Path, selector: str, confirm, *, actor: str, clock=time.time) -> dict:
-    """Move ONE record that holds the launch slot out of the registry. Never deletes, never signals a process.
-
-    `selector` is the record's path or its `<repository key>/<file name>`. A record whose process is alive, a record
-    that does not hold the slot, and an ambiguous selector are refused. `confirm(entry, phrase)` must return the
-    exact phrase the operator typed.
-    """
-    base = Path(state_dir) / "executions"
-    matches = [e for e in inventory(Path(state_dir))
+def _select(state_dir: Path, selector: str, clock) -> dict:
+    matches = [e for e in inventory(Path(state_dir), clock=clock)
                if selector in (e["path"], f"{e['repository_key']}/{Path(e['path']).name}")]
     if len(matches) != 1:
         raise OpsError("EXECUTION_NOT_FOUND", f"{selector!r} names {len(matches)} records; use the path or "
@@ -252,21 +292,57 @@ def quarantine(state_dir: Path, selector: str, confirm, *, actor: str, clock=tim
         raise OpsError("EXECUTION_NOT_BLOCKING", f"{entry['execution_id']} ({entry['status']}) does not hold the launch "
                        "slot; there is nothing to reconcile")
     if entry["process_alive"]:
-        raise OpsError("EXECUTION_ACTIVE", f"{entry['execution_id']} still has a live process (pid {entry['pid']}). Stop it "
+        raise OpsError("EXECUTION_ACTIVE", f"{entry['execution_id']} still has a live process (pid {entry['pids']}). Stop it "
                        "with `pico exec cancel` or wait for it; a live execution is never set aside")
+    if entry["recent"]:
+        raise OpsError("EXECUTION_ACTIVE", f"{entry['execution_id']} was written less than {RECENT_SECONDS // 60} minutes ago "
+                       "and may belong to a launch in progress; check it with `pico exec status` or try again later")
+    return entry
+
+
+def quarantine(state_dir: Path, selector: str, confirm, *, actor: str, clock=time.time) -> dict:
+    """Move ONE record that holds the launch slot out of the registry. Never deletes, never signals a process.
+
+    `selector` is the record's path or its `<repository key>/<file name>`. Refused: a record with a live process
+    (its child, supervisor or watchdog), one written in the last few minutes, one that does not hold the slot, an
+    ambiguous selector, and a record whose own lock is held. `confirm(entry, phrase)` must return the exact phrase
+    the operator typed. After the confirmation everything is checked again under the launch lock, with the file's
+    content unchanged, so a launch that completed while the operator was typing is not set aside.
+    """
+    base = Path(state_dir) / "executions"
+    entry = _select(state_dir, selector, clock)
+    source = Path(entry["path"])
+    try:
+        before = source.read_bytes()
+    except OSError:
+        before = None
     phrase = quarantine_phrase(entry)
     if confirm(entry, phrase) != phrase:
         raise OpsError("EXECUTION_RECONCILE_CANCELLED", "the confirmation was not typed; nothing was moved")
-    source = Path(entry["path"])
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
-    target = base / QUARANTINE / stamp / entry["repository_key"] / source.name
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if target.exists():
-        raise OpsError("EXECUTION_RECONCILE_CANCELLED", f"{target} already exists; try again in a second")
-    os.replace(source, target)
-    lock = source.with_name(source.name + ".lock")
-    if lock.exists():
-        os.replace(lock, target.with_name(lock.name))
+    with open(base / ".launch.lock", "a+", encoding="utf-8") as launch:  # the lock every launch takes to be admitted
+        fcntl.flock(launch, fcntl.LOCK_EX)
+        try:
+            entry = _select(state_dir, selector, clock)
+            try:
+                now = source.read_bytes()
+            except OSError:
+                now = None
+            if now != before:
+                raise OpsError("EXECUTION_ACTIVE", f"{entry['execution_id']} changed while you were confirming; inspect it again")
+            with open(source.with_name(source.name + ".lock"), "a+", encoding="utf-8") as record_lock:
+                try:
+                    fcntl.flock(record_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise OpsError("EXECUTION_ACTIVE", f"{entry['execution_id']} is being updated by another process") from None
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
+                target = base / QUARANTINE / stamp / entry["repository_key"] / source.name
+                for folder in (base / QUARANTINE, base / QUARANTINE / stamp, target.parent):
+                    folder.mkdir(mode=0o700, exist_ok=True)
+                if target.exists():
+                    raise OpsError("EXECUTION_RECONCILE_CANCELLED", f"{target} already exists; try again in a second")
+                os.replace(source, target)  # the record only; its lock file stays where every process expects it
+        finally:
+            fcntl.flock(launch, fcntl.LOCK_UN)
     receipt = {"at": activity.now(), "actor": actor[:100], "execution_id": entry["execution_id"], "status": entry["status"],
                "category": entry["category"], "from": str(source), "to": str(target), "action": "quarantined"}
     with open(base / QUARANTINE / "log.jsonl", "a", encoding="utf-8") as handle:
@@ -295,7 +371,7 @@ def dispatcher_running(cfg: dict) -> bool | None:
     if not lock_path.exists():
         return False
     try:
-        with open(lock_path, "a+", encoding="utf-8") as lock:
+        with open(lock_path, "r", encoding="utf-8") as lock:  # never creates the file; the lock is held for an instant
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -411,17 +487,52 @@ def doctor(repository: str, checkout: Path, resolved: dict, *, run=_run, gh=None
                    f"{', '.join(delivery_batch.REQUIRED_PERMISSIONS)}; merge ceiling {ceiling}")
 
         if default_branch:
-            def protection():
-                return call("target", ["api", f"repos/{repository}/branches/{default_branch}/protection"])
             try:
-                rules = protection()
-                contexts = sorted(set(((rules.get("required_status_checks") or {}).get("contexts")) or []))
-                reviews = ((rules.get("required_pull_request_reviews") or {}).get("required_approving_review_count")) or 0
+                merge_method = (options or {}).get("merge_method", "merge")
+                try:
+                    rules = call("target", ["api", f"repos/{repository}/branches/{default_branch}/protection"])
+                except Exception as exc:  # noqa: BLE001
+                    if "not protected" not in str(exc).lower():
+                        raise
+                    rules = None
+                # Repository rulesets are separate from classic protection and can require the same things.
+                active = call("target", ["api", f"repos/{repository}/rules/branches/{default_branch}"])
+                active = [r for r in active if isinstance(r, dict)] if isinstance(active, list) else []
+                classic = rules or {}
+                reviews_rule = classic.get("required_pull_request_reviews") or {}
+                contexts = set((classic.get("required_status_checks") or {}).get("contexts") or [])
+                contexts |= {c.get("context") for c in (classic.get("required_status_checks") or {}).get("checks") or []
+                             if isinstance(c, dict)}
+                reviews = reviews_rule.get("required_approving_review_count") or 0
+                blocking = []
+                if reviews_rule.get("require_code_owner_reviews"):
+                    blocking.append("a code owner review is required")
+                if (classic.get("lock_branch") or {}).get("enabled"):
+                    blocking.append("the branch is locked")
+                if (classic.get("required_linear_history") or {}).get("enabled") and merge_method == "merge":
+                    blocking.append("linear history is required but the merge method is merge")
+                for rule in active:
+                    parameters = rule.get("parameters") if isinstance(rule.get("parameters"), dict) else {}
+                    if rule.get("type") == "pull_request":
+                        reviews = max(reviews, parameters.get("required_approving_review_count") or 0)
+                        if parameters.get("require_code_owner_review"):
+                            blocking.append("a ruleset requires a code owner review")
+                    elif rule.get("type") == "required_status_checks":
+                        contexts |= {c.get("context") for c in parameters.get("required_status_checks") or [] if isinstance(c, dict)}
+                    elif rule.get("type") == "required_linear_history" and merge_method == "merge":
+                        blocking.append("a ruleset requires linear history but the merge method is merge")
+                contexts = sorted(c for c in contexts if isinstance(c, str))
                 absent = [c for c in expected if c not in contexts]
                 if reviews:
-                    _check(checks, "branch_protection", "fail", f"{default_branch} requires {reviews} approving review(s): the "
-                           "autopilot never approves, so nothing would merge unattended",
-                           "remove the required approving review for this branch, or merge by hand")
+                    blocking.insert(0, f"{reviews} approving review(s) are required and the autopilot never approves")
+                if blocking:
+                    _check(checks, "branch_protection", "fail", f"{default_branch}: " + "; ".join(blocking)
+                           + ". Nothing would merge unattended",
+                           "change the rule for this branch, or merge by hand")
+                elif rules is None and not active:
+                    _check(checks, "branch_protection", "warn", f"{default_branch} has no branch protection and no ruleset: "
+                           "only the dispatcher's own gates stand between a pull request and the branch",
+                           "protect the branch and require the expected checks")
                 elif absent:
                     _check(checks, "branch_protection", "warn", f"{default_branch} is protected, but GitHub does not require "
                            f"{', '.join(absent)}; the dispatcher still requires them before merging",
@@ -429,25 +540,30 @@ def doctor(repository: str, checkout: Path, resolved: dict, *, run=_run, gh=None
                 else:
                     _check(checks, "branch_protection", "ok", f"{default_branch} requires {', '.join(contexts) or 'no checks'}; "
                            "no required approving review")
-            except Exception as exc:  # noqa: BLE001
-                if "404" in str(exc):
-                    _check(checks, "branch_protection", "warn", f"{default_branch} has no branch protection: only the "
-                           "dispatcher's own gates stand between a pull request and the branch",
-                           "protect the branch and require the expected checks")
-                else:
-                    _check(checks, "branch_protection", "unknown", f"branch protection is not readable with the target "
-                           f"credential ({str(exc)[:120]})", "grant Administration read, or verify the rules by hand")
+            except Exception as exc:  # noqa: BLE001 - a 403 or 404 here says nothing about the rules themselves
+                _check(checks, "branch_protection", "unknown", f"the branch rules are not readable with the target "
+                       f"credential ({str(exc)[:120]})", "grant Administration read, or verify the rules by hand")
         if head and expected:
-            def seen():
+            # A hint only: the dispatcher reads Actions jobs and commit statuses per pull request (fine-grained tokens
+            # cannot hold the Checks permission), so an unreadable or incomplete list here is unknown, never a failure.
+            try:
                 runs = call("target", ["api", f"repos/{repository}/commits/{head}/check-runs?per_page=100"])
-                return {r.get("name") for r in runs.get("check_runs") or [] if isinstance(r, dict)}
-            names = attempt("expected_checks", "check runs of the default branch head", seen, "grant Checks or Actions read")
-            if names is not None:
+                names = {r.get("name") for r in runs.get("check_runs") or [] if isinstance(r, dict)}
                 absent = [c for c in expected if c not in names]
-                _check(checks, "expected_checks", "warn" if absent else "ok",
-                       (f"{', '.join(absent)} did not run on the default branch head {head[:12]}; a misspelt name would make "
-                        "every delivery wait forever") if absent else f"{', '.join(expected)} ran on {head[:12]}",
-                       "compare delivery_expected_checks with the names GitHub shows on a recent pull request" if absent else None)
+                partial = type(runs.get("total_count")) is int and runs["total_count"] > len(runs.get("check_runs") or [])
+                if not absent:
+                    _check(checks, "expected_checks", "ok", f"{', '.join(expected)} ran on {head[:12]}")
+                elif partial:
+                    _check(checks, "expected_checks", "unknown", f"{', '.join(absent)} not among the first 100 check runs of "
+                           f"{head[:12]}", "compare delivery_expected_checks with a recent pull request by hand")
+                else:
+                    _check(checks, "expected_checks", "warn", f"{', '.join(absent)} did not appear among the check runs of the "
+                           f"default branch head {head[:12]}. A misspelt name would make every delivery wait forever; "
+                           "commit statuses and workflows that run only on pull requests are not visible here",
+                           "compare delivery_expected_checks with the names GitHub shows on a recent pull request")
+            except Exception as exc:  # noqa: BLE001
+                _check(checks, "expected_checks", "unknown", f"check runs of {head[:12]} are not readable with the target "
+                       f"credential ({str(exc)[:100]})", "compare delivery_expected_checks with a recent pull request by hand")
 
     # Auditor: the configured backend, with its own preflight. No model is started.
     if options:
@@ -466,15 +582,16 @@ def doctor(repository: str, checkout: Path, resolved: dict, *, run=_run, gh=None
             _check(checks, "auditor", "unknown", f"the audit backend could not be checked ({type(exc).__name__})", None)
 
     # Git: identity for commits, and the transport the lead will push through.
+    target_checkout = cfg["targets"].get(key) if cfg else None
+    where = target_checkout or str(checkout)  # the checkout the dispatcher's runs use, not the operator's clone
     try:
-        headless_run.git_identity_environment(Path(checkout), dict(os.environ))
-        _check(checks, "git_identity", "ok", "author and committer identity are configured")
+        headless_run.git_identity_environment(Path(where), dict(os.environ))
+        _check(checks, "git_identity", "ok", f"author and committer identity are configured for {where} in this environment "
+               "(the service's environment may differ)")
     except headless_run.HeadlessError as exc:
         _check(checks, "git_identity", "fail", exc.detail, "git config user.name / user.email for the service account")
     except Exception as exc:  # noqa: BLE001
         _check(checks, "git_identity", "unknown", type(exc).__name__, None)
-    target_checkout = cfg["targets"].get(key) if cfg else None
-    where = target_checkout or str(checkout)
     code, out, err = run(["git", "-C", where, "ls-remote", "--heads", "origin"], timeout=30,
                          env={**_disp().clean_github_env(), "GIT_TERMINAL_PROMPT": "0"})
     if code == 0:
@@ -493,23 +610,44 @@ def doctor(repository: str, checkout: Path, resolved: dict, *, run=_run, gh=None
                 False: "no dispatcher service is running on this database: an approved batch will not advance",
                 None: "the dispatcher lock could not be probed"}[state],
                None if state else f"python3 tools/issue_dispatcher.py --config {resolved['dispatcher_config']} serve")
-    blockers = headless_run.describe_barriers(Path(resolved["state_dir"]))
-    if blockers:
-        names = ", ".join(f"{b['execution_id']} ({b['category']})" for b in blockers[:8])
-        _check(checks, "execution_admission", "fail", f"{len(blockers)} execution record(s) in {resolved['state_dir']} hold the "
-               f"global launch slot, so nothing new will launch: {names}{' ...' if len(blockers) > 8 else ''}",
+    records = [e for e in inventory(Path(resolved["state_dir"])) if e["blocking"]]
+    running_now = [e for e in records if e["category"] == "active" and e["process_alive"]]
+    stuck = [e for e in records if e not in running_now]
+    if stuck:
+        names = ", ".join(f"{e['execution_id']} ({e['category']})" for e in stuck[:8])
+        _check(checks, "execution_admission", "fail", f"{len(stuck)} execution record(s) in {resolved['state_dir']} hold the "
+               f"global launch slot with no live process, so nothing new will launch: {names}{' ...' if len(stuck) > 8 else ''}",
                "pico batch executions   # inspect, then reconcile each one explicitly")
+    elif running_now:
+        _check(checks, "execution_admission", "ok", f"{len(running_now)} execution(s) are running in {resolved['state_dir']} "
+               f"({', '.join(e['execution_id'] for e in running_now[:5])}); new launches wait for them, as designed")
     else:
         _check(checks, "execution_admission", "ok", f"no execution record in {resolved['state_dir']} holds the launch slot")
+    if db is None and cfg and Path(cfg["state"]).is_file():
+        try:  # read-only: the doctor never creates or migrates the dispatcher database
+            db = sqlite3.connect(Path(cfg["state"]).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            db.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            db = None
     if db is not None:
-        waiting = disp.admission_blocks(db)
-        active = [dict(r) for r in db.execute("SELECT number, state, execution_id FROM approvals WHERE state IN "
-                                             "('approved','launching','running','launch_uncertain')")]
-        if waiting:
+        try:
+            approved = {r["number"] for r in db.execute("SELECT number FROM approvals WHERE state IN ('approved','launching')")}
+            active = db.execute("SELECT COUNT(*) FROM approvals WHERE state IN ('approved','launching','running','launch_uncertain')").fetchone()[0]
+            waiting = {n: b for n, b in disp.admission_blocks(db).items() if n in approved}
+        except sqlite3.Error:
+            approved, active, waiting = set(), 0, {}
+        elsewhere = sorted({b["state_dir"] for b in waiting.values() if b.get("state_dir")
+                            and Path(b["state_dir"]).resolve() != Path(resolved["state_dir"]).resolve()})
+        if elsewhere:
+            _check(checks, "dispatcher_queue", "fail", f"the dispatcher's runs use the runtime state directory {elsewhere[0]}, "
+                   f"not {resolved['state_dir']}: the checks above looked at the wrong registry",
+                   "start the dispatcher service with PI_CODING_ORCHESTRATOR_STATE_DIR set to the profile's directory, or "
+                   "set the profile to the directory the service uses")
+        elif waiting:
             _check(checks, "dispatcher_queue", "fail", "; ".join(f"queue #{n}: {b['detail']}" for n, b in sorted(waiting.items()))[:600],
                    "pico batch executions")
         else:
-            _check(checks, "dispatcher_queue", "ok", f"{len(active)} dispatcher job(s) approved or running; none blocked at admission")
+            _check(checks, "dispatcher_queue", "ok", f"{active} dispatcher job(s) approved or running; none held at admission")
     counts = {s: sum(c["status"] == s for c in checks) for s in STATUSES}
     return {"version": VERSION, "kind": "pico-batch-doctor", "repository": repository, "ready": counts["fail"] == 0,
             "counts": counts, "checks": checks,
@@ -535,7 +673,8 @@ def render_inventory(entries: list[dict], state_dir: str) -> str:
     blocking = [e for e in entries if e["blocking"]]
     lines = [f"{len(entries)} execution record(s) in {state_dir}/executions; {len(blocking)} hold the global launch slot."]
     for e in entries:
-        alive = {True: "process alive", False: "no live process", None: "process unknown"}[e["process_alive"]]
+        alive = {True: f"process alive (pid {e['pids']})", False: "no live process",
+                 None: "process UNKNOWN (cannot be told from the record)"}[e["process_alive"]]
         lines.append(f"  {'BLOCKING' if e['blocking'] else '        '} {e['repository_key']}/{Path(e['path']).name}  "
                      f"{e['status']}  {alive}  modified {e['modified']}" + (f"  [{e['category']}: {e['reason']}]" if e["blocking"] else ""))
     if blocking:

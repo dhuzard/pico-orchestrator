@@ -421,6 +421,10 @@ def cancel(cfg: dict, db, batch_id: str, *, clock=time.time) -> None:
         raise BatchError("BATCH_NOT_OPEN", f"{batch_id} is {row['state']}")
     for entry in _entries(db, batch_id):
         if entry["state"] in ENTRY_OPEN:
+            # Written by the batch and not launched yet (for example held at the launch barrier): withdraw it,
+            # so it cannot start after the cancel. A launching or running execution is left alone.
+            db.execute("DELETE FROM approvals WHERE number=? AND execution_id=? AND state='approved'",
+                       (entry["issue"], entry["execution_id"]))
             _set_entry(db, entry, commit=False, state="cancelled", reason="BATCH_CANCELLED")
     _set_batch(db, batch_id, commit=False, state="cancelled", reason="cancelled by the operator", finished_at=clock())
     db.commit()

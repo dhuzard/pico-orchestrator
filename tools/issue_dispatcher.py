@@ -705,12 +705,15 @@ def record_admission(cfg: dict, db: sqlite3.Connection, row, record: dict | None
         if db.execute("DELETE FROM admission_blocks WHERE number=?", (number,)).rowcount:
             db.commit()
         return
-    blockers = [b for b in record.get("blockers") or [] if isinstance(b, dict)][:50]
+    raw = record.get("blockers")
+    blockers = [b for b in (raw if isinstance(raw, list) else []) if isinstance(b, dict)][:50]
     names = ", ".join(f"{str(b.get('execution_id'))[:80]} ({str(b.get('category'))[:30]})" for b in blockers[:5]) \
         or "not reported by this pico version"
     count = record.get("blocker_count") if type(record.get("blocker_count")) is int else len(blockers)
-    detail = (f"EXECUTION_GLOBAL_BARRIER: {count} execution record(s) hold the global launch slot: {names}"
-              f"{' ...' if count > 5 else ''}. Run `pico batch executions` to inspect and reconcile them.")[:600]
+    where = str(record.get("state_dir") or "")[:300]
+    detail = (f"EXECUTION_GLOBAL_BARRIER: {count} execution record(s)" + (f" in {where}" if where else "")
+              + f" hold the global launch slot: {names}{' ...' if count > 5 else ''}. "
+              "Run `pico batch executions` to inspect them.")[:600]
     stamp = activity.now()
     db.execute("INSERT INTO admission_blocks VALUES (?,?,?,?,?,?,?) ON CONFLICT(number) DO UPDATE SET detail=excluded.detail, "
                "blockers=excluded.blockers, state_dir=excluded.state_dir, updated_at=excluded.updated_at",
@@ -720,6 +723,8 @@ def record_admission(cfg: dict, db: sqlite3.Connection, row, record: dict | None
                (("waiting: " + detail)[:300], time.time(), number, row["execution_id"]))
     db.commit()
     notice(number, "launch blocked", detail)
+    if blockers and all(b.get("category") == "active" for b in blockers):
+        return  # another execution is running: ordinary serialization, visible in status, not an error event
     signature = hashlib.sha256(json.dumps(sorted(str(b.get("path")) for b in blockers)).encode()).hexdigest()[:16]
     if first_time(db, f"admission_block:{number}:{row['execution_id']}:{signature}"):
         activity.emit(cfg, "error", f"Launch blocked: queue #{number}", detail,
@@ -763,8 +768,17 @@ def batch_step(cfg: dict, db: sqlite3.Connection) -> None:
         print(f"pico-batch: step failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
 
 
+def clear_admission(db: sqlite3.Connection) -> None:
+    """Forget blocks of tasks that are no longer waiting to launch (launched, stale, cancelled, removed)."""
+    db.execute("DELETE FROM admission_blocks WHERE number NOT IN (SELECT number FROM approvals WHERE state IN ('approved', 'launching'))")
+    db.execute("UPDATE delivery_batch_entries SET reason='dispatched by the batch' WHERE state='dispatched' "
+               "AND reason LIKE 'waiting: EXECUTION_GLOBAL_BARRIER%' AND issue NOT IN (SELECT number FROM admission_blocks)")
+    db.commit()
+
+
 def tick(cfg: dict, db: sqlite3.Connection) -> None:
     batch_step(cfg, db)
+    clear_admission(db)
     rows = db.execute("SELECT * FROM approvals ORDER BY number").fetchall()
     for row in rows:
         fresh_intent = row['state'] == 'approved'
