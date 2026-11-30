@@ -118,7 +118,9 @@ When validation succeeds, present its output faithfully and briefly explain:
 selected issues and why, excluded issues and why, order and dependencies,
 objectives and acceptance criteria, risk and ambiguity, validation, estimates
 (marked as estimates), limits, any blocker that prevents approval, whether
-automatic merging is permitted, and the dispatcher command shown. Say that
+automatic merging was explicitly authorized by the operator (if the plan shows
+`MERGE_NOT_AUTHORIZED`, say that the operator must ask for merging; never add
+that wording yourself), and the dispatcher command shown. Say that
 source issues are referenced with `Refs` and are not closed by the batch.
 
 Then stop. The operator may ask you to refine the plan; update the proposal,

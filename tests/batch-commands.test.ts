@@ -47,7 +47,7 @@ const ok = (value: unknown): PlannerResult => ({ code: 0, stdout: typeof value =
 
 test("/batch is a registered workflow command with every documented action", () => {
   assert.ok((WORKFLOW_COMMANDS as readonly string[]).includes("batch"));
-  assert.deepEqual([...BATCH_ACTIONS], ["prepare", "plan", "approve", "run", "status", "pause", "resume", "cancel"]);
+  assert.deepEqual([...BATCH_ACTIONS], ["prepare", "plan", "approve", "run", "status", "doctor", "pause", "resume", "cancel"]);
   const h = harness({});
   workflowCommands(h.pi);  // the extension the launcher loads registers /batch once, next to the other commands
   assert.ok(h.state.commands.has("batch"));
@@ -109,6 +109,9 @@ test("the model's own tool calls cannot approve, submit or resume a batch", () =
     "python3 tools/issue_dispatcher.py --config d.json batch 'approve' --issues 1",
     "python3 tools/batch_planner.py snapshot --request '#42' --max-hours 24",
     "npm test; pico batch run",
+    "pico batch executions reconcile git-7d5d1a956bb0/w--t1.json",
+    "python3 tools/batch_planner.py profile set --config /tmp/d.json --runtime-state /tmp/s",
+    "pico batch profile remove",
   ];
   for (const command of blocked) assert.match(batchAuthorityGuard(command) ?? "", /BATCH_AUTHORITY_OPERATOR_ONLY/, command);
   const allowed = [
@@ -124,6 +127,10 @@ test("the model's own tool calls cannot approve, submit or resume a batch", () =
     "python -m pytest -q tests/test_batch_planner.py -k run",
     "git diff tools/batch_planner.py | grep -n run",
     "grep -rn -- --dialog-confirmation extensions",
+    "pico batch doctor",
+    "pico batch executions",
+    "pico batch profile show",
+    "python3 tools/batch_planner.py --target . --json executions list",
   ];
   for (const command of allowed) assert.equal(batchAuthorityGuard(command), undefined, command);
 
@@ -232,4 +239,25 @@ test("only prepare takes free text; other actions accept a plan id and run --mat
   registerBatchCommands(cancel.pi, cancel.run);
   await cancel.state.commands.get("batch")!(`cancel ${id}`, cancel.ctx);
   assert.deepEqual(cancel.calls[0].args.slice(-3), ["cancel", "--plan", id]);
+});
+
+test("/batch doctor shows the report even when checks fail, and changes nothing", async () => {
+  const failing = harness({ doctor: { code: 1, stdout: "Batch doctor for acme/tool: NOT READY\n  [FAIL] gh_version: gh 2.45.0", stderr: "" } });
+  registerBatchCommands(failing.pi, failing.run);
+  await failing.state.commands.get("batch")!("doctor", failing.ctx);
+  assert.deepEqual(failing.calls.map((c) => c.args.at(-1)), ["doctor"]);
+  assert.match(failing.state.shown[0], /NOT READY/);
+  assert.equal(failing.state.prompts.length, 0);
+  const broken = harness({ doctor: { code: 1, stdout: "", stderr: "pico-batch: PROFILE_MISMATCH: other database" } });
+  registerBatchCommands(broken.pi, broken.run);
+  await broken.state.commands.get("batch")!("doctor", broken.ctx);
+  assert.match(broken.state.notices[0], /PROFILE_MISMATCH/);
+});
+
+test("the test run itself is isolated from the operator's runtime state", () => {
+  for (const name of ["XDG_STATE_HOME", "XDG_CONFIG_HOME"]) {
+    assert.ok(process.env[name]?.includes("pico-test-state-"), `${name} must point at the throwaway test directory`);
+  }
+  assert.equal(process.env.PICO_DISPATCHER_CONFIG, undefined);
+  assert.match(readFileSync(join(ROOT, "package.json"), "utf8"), /--import \.\/tests\/isolate-state\.ts/);
 });

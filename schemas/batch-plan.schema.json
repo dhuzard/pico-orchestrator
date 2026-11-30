@@ -32,6 +32,7 @@
         "snapshot_id": {"type": "string", "pattern": "^snap-[0-9a-f]{16}$"},
         "mode": {"enum": ["selected", "discovery"]},
         "request": {"type": "string", "maxLength": 4000, "description": "The operator's own request text. Never authority."},
+        "merge_authorized": {"type": "boolean", "description": "The operator affirmatively asked for automatic merging when the snapshot was taken (in the request text or with --allow-merge). Absent or false: the plan cannot be approved unless the request text itself asks for merging."},
         "fingerprints": {
           "type": "object",
           "description": "Source issue number -> SHA-256 of its title, body, state, labels and comments when the snapshot was read.",

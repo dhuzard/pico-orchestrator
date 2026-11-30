@@ -88,9 +88,10 @@ RESUME_PROMPT = ("Continue the active orchestration run recorded in this session
 
 
 class HeadlessError(Exception):
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, **facts):
         self.code = code
         self.detail = detail
+        self.facts = facts  # structured, non-secret context printed with the error (for example `blockers`)
         super().__init__(f"{code}: {detail}")
 
 
@@ -246,6 +247,27 @@ def global_execution_barriers(root: Path | None = None) -> list[dict]:
     barriers.extend({'path': str(getattr(exc, 'filename', base)), 'status': 'unreadable', 'execution_id': None}
                     for exc in errors)
     return sorted(barriers, key=lambda entry: entry['path'])
+
+
+BARRIER_REASONS = {
+    "active": "an execution is launching or running, or its launch outcome is uncertain",
+    "legacy_interrupted": "an interrupted execution recorded before supervision cannot prove its child process ended",
+    "unreadable": "the record cannot be read or has an unknown status, so it cannot prove that no process exists",
+}
+
+
+def describe_barriers(root: Path | None = None, *, exclude: Path | None = None) -> list[dict]:
+    """The admission barriers with what an operator needs: which execution, which kind, why, where. Read-only."""
+    result = []
+    for entry in global_execution_barriers(root):
+        if exclude is not None and Path(entry["path"]) == exclude:
+            continue
+        category = ("unreadable" if entry["status"] == "unreadable" else
+                    "legacy_interrupted" if entry["status"] == "interrupted" else "active")
+        path = Path(entry["path"])
+        result.append({"execution_id": entry["execution_id"] or path.stem, "status": entry["status"], "category": category,
+                       "reason": BARRIER_REASONS[category], "repository_key": path.parent.name, "path": entry["path"]})
+    return result
 
 
 def save_record(path: Path, record: dict) -> None:
@@ -686,8 +708,16 @@ def start(*, target: Path, explicit_repo: str, execution_id: str, objective: str
     admission_id = None
     def admit():
         nonlocal admission_id
-        if serialize_global and any(Path(item['path']) != path for item in global_execution_barriers()):
-            raise HeadlessError('EXECUTION_GLOBAL_BARRIER', 'Another execution is active or uncertain; inspect it before launching')
+        if serialize_global:
+            blockers = describe_barriers(exclude=path)
+            if blockers:
+                names = ', '.join(f"{b['execution_id']} ({b['category']})" for b in blockers[:5])
+                raise HeadlessError('EXECUTION_GLOBAL_BARRIER',
+                                    f"{len(blockers)} execution record(s) in {state_root() / 'executions'} hold the global "
+                                    f"launch slot: {names}{' ...' if len(blockers) > 5 else ''}. Inspect them with "
+                                    "`pico batch executions`; nothing was launched",
+                                    blockers=blockers[:50], blocker_count=len(blockers),
+                                    state_dir=str(state_root()))
         if before_spawn is not None:
             before_spawn()
         if provider_config and not ledger_path:
@@ -1149,7 +1179,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             record = cancel(target=args.target, explicit_repo=args.repo, execution_id=args.execution_id)
     except HeadlessError as exc:
-        print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.detail}, sort_keys=True))
+        print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.detail, **exc.facts}, sort_keys=True))
         return 1
     run = record.get("run") or {}
     ok = record["status"] in {"launched", "exited", "cancelled", "interrupted"} and (

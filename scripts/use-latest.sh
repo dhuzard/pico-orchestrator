@@ -60,7 +60,7 @@ Usage:
   use-latest.sh workspace schedule <workspace-manifest> [--max-parallel N] [--allow-mutation] [--resume-interrupted] [--json] [--no-access-check]
   use-latest.sh workspace launch|status|cancel <workspace-manifest> [--task <id>] [--allow-mutation] [--resume] [--no-wait] [--ignore-budget] [--no-access-check]
   use-latest.sh workspace preflight <workspace-manifest> [--allow-mutation] [--json] [--no-access-check]
-  use-latest.sh batch prepare [request...] | plan | approve | run [--materialize-only] | status | pause | resume | cancel   (in the target checkout)
+  use-latest.sh batch prepare [request...] | plan | approve | run [--materialize-only] | status | doctor | profile [show|set|remove] | executions [list|reconcile <record>] | pause | resume | cancel
   use-latest.sh exec start|status|cancel --repo owner/repository --execution-id <id> [--target repo] [--objective ...] [--allow-mutation] [--resume] [--no-wait] [--max-duration SECONDS] [--max-lead-calls N] [--lead-calls-warn-at N]
   use-latest.sh preflight|doctor [target-repo] [--json]
   use-latest.sh sync [target-repo] [--copy-extension] [--github-templates] [--overwrite]
@@ -759,9 +759,9 @@ EOF
     # lead); every other operation is the deterministic tools/batch_planner.py.
     # Nothing here schedules or merges: `run` hands over to the dispatcher batch.
     case "${1:-}" in
-      prepare|snapshot|validate|plan|approve|run|status|pause|resume|cancel) ;;
+      prepare|snapshot|validate|plan|approve|run|status|pause|resume|cancel|doctor|profile|executions) ;;
       *)
-        echo "batch requires prepare, plan, approve, run, status, pause, resume or cancel" >&2
+        echo "batch requires prepare, plan, approve, run, status, doctor, profile, executions, pause, resume or cancel" >&2
         exit 2
         ;;
     esac

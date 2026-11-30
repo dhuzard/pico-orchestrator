@@ -650,7 +650,7 @@ class AuthorizationTest(PlannerBase):
         first = self.prepared(issues=[issue_entry(42), issue_entry(43), issue_entry(44, "BLOCKED")], tasks=self.tasks()[:2])
         self.approve(first)
         running = self.run_plan(first)
-        snap = self.snap("#44")
+        snap = self.snap("#44 automatic merge")
         second = planner.prepare(self.proposal(snap, issues=[issue_entry(44)], tasks=[self.tasks()[2]]), snap,
                                  checkout=self.checkout, cfg=self.cfg)
         self.approve(second)

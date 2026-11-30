@@ -102,6 +102,14 @@ class RenderTest(unittest.TestCase):
 
 
 class InflightTest(unittest.TestCase):
+    def setUp(self):
+        # These tests write execution records: never into the operator's real registry.
+        self._state = tempfile.TemporaryDirectory()
+        self.addCleanup(self._state.cleanup)
+        patcher = mock.patch.dict("os.environ", {"PI_ORCHESTRATOR_STATE_DIR": self._state.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def plan(self, base: Path) -> dict:
         return {"workspace_id": "w", "budget": {"max_tokens": 100},
                 "repositories": [{"id": "r", "git_common_dir": str(base / "git")}],

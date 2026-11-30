@@ -628,6 +628,14 @@ remaining entries are skipped; with `continue_independent` only entries that
 depend on the blocked one are. The batch's time limit blocks it as
 `BATCH_TIME_EXHAUSTED`.
 
+**A task that does not launch.** The global launch barrier (`--serialize-global`)
+refuses a launch while another execution in the same runtime state directory is
+running, uncertain, unreadable or an interrupted pre-supervision record. The
+dispatcher keeps the approval and records why in `admission_blocks` (shown as
+`admission_block` by `status`), in the batch entry's reason and in one activity
+event, naming the blocking execution ids and categories. `pico batch executions`
+lists and reconciles them; see [batch-planner.md](batch-planner.md#operating-a-batch).
+
 **Restart and duplicates.** Every transition is a SQLite transaction in the
 dispatcher database (`delivery_batches`, `delivery_batch_entries`; additive). The
 existing idempotent launch, per-head audit records, `--match-head-commit` merge
