@@ -474,7 +474,7 @@ def prepare(proposal: dict, snap: dict, *, checkout: Path | None = None, cfg: di
 
     # Deterministic gates on each classification: the model proposes, these decide.
     for number, item in decisions.items():
-        source, signals = sources[number], sources[number]["signals"]
+        signals = sources[number]["signals"]
         ambiguity, risk = item["ambiguity"], item["risk"]
         levels = {name: dim["level"] for name, dim in ambiguity["assessment"].items()}
         if ambiguity["score"] != max(levels.values()):
