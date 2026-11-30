@@ -14,7 +14,7 @@
   },
   "provider_env_file": "/home/pico/.config/pi-coding-orchestrator/provider-api.env",
   "delivery_autopilot": {
-    "Neuronautix/metadatapp": {"merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 150000}
+    "Neuronautix/metadatapp": {"backend": "anthropic-api", "merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 150000}
   },
   "notify": {
     "telegram_env_file": "/home/pico/.local/state/pi-coding-orchestrator/telegram.env",

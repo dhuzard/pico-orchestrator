@@ -8,6 +8,16 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Added
 
+- Configurable audit backends for the delivery autopilot: per target, `backend` is `anthropic-api`
+  (default, unchanged), `claude-code` or `codex-cli`, with `model` and `auth` (`subscription` by
+  default). The CLI backends run the same audit prompt, report schema, pass rule, attempt limit and
+  merge gates in a fresh, tool-less, isolated process with the operator's existing login, so
+  `provider_env_file` is required only for `anthropic-api`. Nothing falls back: an unavailable
+  backend or the wrong kind of login postpones the audit, and a timeout, quota or authentication
+  error, tool use, another model or malformed output is a failed attempt. Audit rows record backend,
+  version, model, login kind, duration and whether token usage was reported. New
+  `tools/audit_backends.py`; additive columns on `delivery_audits`. Claude Code was exercised once
+  for real; the Codex backend only against fakes.
 - Backlog-to-batch planner (#132): `/batch prepare|plan|approve|run|status|pause|resume|cancel` in PICO
   and `pico batch ...` in a terminal. A read-only snapshot of the target's GitHub issues is turned by
   the session lead into a proposal; `tools/batch_planner.py` validates it deterministically against

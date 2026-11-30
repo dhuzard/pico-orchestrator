@@ -24,8 +24,7 @@ import batch_planner as planner  # noqa: E402
 import delivery_autopilot as ap  # noqa: E402
 import delivery_batch as batch  # noqa: E402
 import github_integration  # noqa: E402
-import issue_dispatcher as disp  # noqa: E402
-from test_delivery_batch import QUEUE, REPO, BatchBase, policy  # noqa: E402
+from test_delivery_batch import QUEUE, REPO, BatchBase, disp, policy  # noqa: E402  (the dispatcher instance BatchBase patches)
 from test_launcher_preflight_chain import _CacheFixture  # noqa: E402
 
 REQUEST = "#42 #43 #44 Maximum six hours, two repairs per issue, medium risk ceiling, automatic PR and merge."
