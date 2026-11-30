@@ -54,6 +54,7 @@ import jsonschema
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import activity  # noqa: E402
+import delivery_batch  # noqa: E402
 import delivery_observer  # noqa: E402
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -303,8 +304,12 @@ def live_pr(gh_json, repository: str, number: int) -> dict:
     return pr
 
 
-def require_eligible(pr: dict, repository: str, head: str) -> None:
-    """Fork and identity problems are final; draft, closed or a moved head wait for a later poll."""
+def require_eligible(pr: dict, repository: str, head: str, *, allow_draft: bool = False) -> None:
+    """Fork and identity problems are final; draft, closed or a moved head wait for a later poll.
+
+    `allow_draft` is only for a batch entry (#130): its draft is audited, and marked ready by `_merge`
+    immediately before merging, under the live `mark_pr_ready` permission.
+    """
     base_repo = str(((pr.get("base") or {}).get("repo") or {}).get("full_name", ""))
     head_repo = str(((pr.get("head") or {}).get("repo") or {}).get("full_name", ""))
     if base_repo.casefold() != repository.casefold():
@@ -313,7 +318,7 @@ def require_eligible(pr: dict, repository: str, head: str) -> None:
         raise Blocked("the pull request comes from a fork or another repository")
     if pr.get("merged_at") or pr.get("state") != "open":
         raise Ineligible("the pull request is not open")
-    if pr.get("draft") is True:
+    if pr.get("draft") is True and not allow_draft:
         raise Ineligible("the pull request is a draft")
     if pr["head"]["sha"] != head:
         raise Ineligible("the pull request head moved since the last observation")
@@ -701,12 +706,16 @@ def step(cfg: dict, db, *, gh_json, gh_text, read_issue, opener=urllib.request.u
         now = clock()
         if rec is not None and rec["next_attempt_at"] > now:
             continue
+        # A batch entry is written to only while its batch is active and the entry awaits its merge.
+        grant = delivery_batch.grant(db, item, now)
+        if grant is not None and not grant["writable"]:
+            continue
         if rec is None or rec["status"] in ("retry", "ineligible"):
             done = _audit(cfg, db, item, approval, options, rec, gh_json=gh_json, gh_text=gh_text,
-                          read_issue=read_issue, opener=opener, sender=sender, now=now)
+                          read_issue=read_issue, opener=opener, sender=sender, now=now, grant=grant)
         elif rec["status"] == "passed":
             done = _merge(cfg, db, item, approval, options, rec, gh_json=gh_json, gh_text=gh_text,
-                          read_issue=read_issue, sender=sender, now=now)
+                          read_issue=read_issue, sender=sender, now=now, grant=grant)
         elif rec["status"] == "failed" and not rec["comment_posted"] and rec["comment_attempts"] < MAX_ATTEMPTS:
             done = _retry_failure_comment(db, item, rec, gh_json=gh_json, now=now)
         else:
@@ -723,7 +732,18 @@ def _emit(cfg, kind, title, summary, item, sender, sha=None):
                   sha=sha or item.get("head_sha"), sender=sender)
 
 
-def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, opener, sender, now) -> str | None:
+def _batch_gate(call):
+    """Run a delivery_batch check, mapping its outcome onto the autopilot's exception classes."""
+    try:
+        return call()
+    except delivery_batch.AuthorityDenied as exc:
+        raise Blocked(str(exc)) from None
+    except delivery_batch.AuthorityUnavailable as exc:
+        raise AutopilotError(str(exc)) from None
+
+
+def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, opener, sender, now,
+           grant=None) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = (rec["attempts"] if rec else 0) + 1
@@ -733,10 +753,13 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         _notice(f"{label}: audit postponed: {exc}")
         return None
     report, usage, blocked, task = None, {"input_tokens": 0, "output_tokens": 0}, None, None
+    draft_ok = grant is not None
     try:
         pr = live_pr(gh_json, repo, number)
-        require_eligible(pr, repo, head)
+        require_eligible(pr, repo, head, allow_draft=draft_ok)
         require_default_base(gh_json, pr, repo)
+        if grant is not None:
+            _batch_gate(lambda: delivery_batch.require_prerequisites(gh_json, repo, grant, head))
         files = changed_files(gh_json, repo, number, pr.get("changed_files"))
         hits = sorted({f"{path} ({reason})" for path in files if (reason := protected_reason(path))})
         if hits:
@@ -744,7 +767,7 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         diff = fetch_diff(gh_text, repo, number, options["max_diff_bytes"])
         task = approved_task(read_issue, item["issue"], approval["digest"])
         again = live_pr(gh_json, repo, number)
-        require_eligible(again, repo, head)  # the diff belongs to the audited head
+        require_eligible(again, repo, head, allow_draft=draft_ok)  # the diff belongs to the audited head
         require_default_base(gh_json, again, repo)
         prompt = build_prompt(task, pr, diff, ci_summary(item))
         report, usage = call_model(key, options["model"], prompt, opener=opener)
@@ -780,7 +803,7 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
     saved = _write(db, item, status="passed", reason="audit passed", next_attempt_at=0, **common)
     _emit(cfg, "audit_passed", f"Audit passed: {label}", report.get("summary", ""), item, sender)
     return "passed+" + (_merge(cfg, db, item, approval, options, saved, gh_json=gh_json, gh_text=gh_text,
-                               read_issue=read_issue, sender=sender, now=now) or "waiting")
+                               read_issue=read_issue, sender=sender, now=now, grant=grant) or "waiting")
 
 
 def _fail(cfg, db, item, rec, reasons, report, blocked, *, gh_json, sender, now) -> None:
@@ -811,7 +834,36 @@ def _retry_failure_comment(db, item, rec, *, gh_json, now) -> str:
     return "comment"
 
 
-def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, sender, now) -> str | None:
+def _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr) -> dict:
+    """Batch entries only: re-read the live authority, check risk and prerequisites, then mark the draft ready.
+
+    Runs after a passing audit of this exact head and immediately before the merge gates. Returns the
+    live pull request (ready for review). Never applies to a delivery outside a batch.
+    """
+    repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
+    require_eligible(pr, repo, head, allow_draft=True)
+    require_default_base(gh_json, pr, repo)
+    draft = pr.get("draft") is True
+    authority = _batch_gate(lambda: delivery_batch.live_authority(gh_json, repo))
+    needed = ("mark_pr_ready", "merge") if draft else ("merge",)
+    _batch_gate(lambda: delivery_batch.require_permissions(authority, needed, risk=rec["risk"],
+                                                           ceiling=grant["risk_ceiling"]))
+    _batch_gate(lambda: delivery_batch.require_prerequisites(gh_json, repo, grant, head))
+    if not draft:
+        return pr
+    require_fresh_checks(gh_json, cfg, item)
+    again = live_pr(gh_json, repo, number)
+    require_eligible(again, repo, head, allow_draft=True)
+    if again.get("draft") is True:
+        gh_text(["pr", "ready", str(number), "--repo", repo])
+        again = live_pr(gh_json, repo, number)
+    if again.get("draft") is not False or again["head"]["sha"] != head:
+        raise AutopilotError("GitHub does not report the pull request ready for review at the audited head")
+    return again
+
+
+def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, sender, now,
+           grant=None) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = rec["merge_attempts"] + 1
@@ -821,6 +873,8 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
             merged = pr  # an earlier attempt merged, but GitHub reported it late
         else:
             approved_task(read_issue, item["issue"], approval["digest"])
+            if grant is not None:
+                pr = _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr)
             require_eligible(pr, repo, head)  # never merge a head that moved since the audit
             require_default_base(gh_json, pr, repo)
             require_fresh_checks(gh_json, cfg, item)
@@ -837,6 +891,10 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
                 post_comment(gh_json, repo, number, head, report_comment(rec, True, [], report, None))
                 rec = _write(db, item, comment_posted=1)
             approved_task(read_issue, item["issue"], approval["digest"])
+            if grant is not None:  # the authority is read once more right before the merge
+                authority = _batch_gate(lambda: delivery_batch.live_authority(gh_json, repo))
+                _batch_gate(lambda: delivery_batch.require_permissions(authority, ("merge",), risk=rec["risk"],
+                                                                       ceiling=grant["risk_ceiling"]))
             gh_text(["pr", "merge", str(number), "--repo", repo, MERGE_FLAGS[options["merge_method"]],
                      "--match-head-commit", head])
             merged = live_pr(gh_json, repo, number)

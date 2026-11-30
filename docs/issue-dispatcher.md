@@ -210,8 +210,8 @@ The unit has **no dependency on `moltis.service`**. It runs as `pico` in the sup
 ## Current restrictions / follow-ups
 
 - A private queue repository is an optional separate project; this PR neither creates it nor changes target projects.
-- No automatic issue discovery beyond operator approval (`approve --issue N`). Approved jobs are stored in SQLite and polled. Only one runs at a time; it does not yet implement #34 dependencies or merge-gating.
-- No automatic draft PR, deployment, permission escalation, task creation or autostart on installation. No automatic merge unless a target opts in to `delivery_autopilot` (see [Automatic audit and merge of deliveries](#automatic-audit-and-merge-of-deliveries)).
+- No automatic issue discovery beyond operator approval (`approve --issue N`). Approved jobs are stored in SQLite and polled. Only one runs at a time. Dependencies and merge-gated ordering exist only inside an authorized batch (see [Multi-issue delivery batches](#multi-issue-delivery-batches-opt-in-130)).
+- No automatic draft PR, deployment, permission escalation, task creation or autostart on installation. No automatic merge unless a target opts in to `delivery_autopilot` (see [Automatic audit and merge of deliveries](#automatic-audit-and-merge-of-deliveries)); a draft is marked ready only for an entry of an authorized batch.
 - Status is written as GitHub issue comments when possible. Comment delivery is retried on failure, but a crash between comment and local checkpoint can duplicate a status comment.
 - Task authorization is a local exact-title/body digest, not a cryptographic statement about human identity against a compromised same-user process. Store state and credentials with strict permissions. Any lead capable of reading the local state or GitHub credentials remains part of the threat model.
 - `interrupted` is terminal for this prototype; no unattended retries, no resume, no automatic expansion of permissions. A new issue and new explicit approval is required for a new execution attempt.
@@ -403,6 +403,110 @@ merged delivery says "Merged automatically after a passing audit".
 The audit is the only gate when the target has no branch protection (like
 Neuronautix/metadatapp). A wrong pass by the model is merged; the pre-checks keep
 workflow, agent-policy and credential files out of automatic merges.
+
+## Multi-issue delivery batches (opt-in, #130)
+
+A batch lets you authorize several queue issues for one target **once** and then
+leave the dispatcher to implement, audit, publish and merge them in dependency
+order, with no per-issue confirmation while every gate passes. It is opt-in per
+batch and per target and adds no scheduler or merge engine: it writes ordinary
+`approvals` rows one at a time (the existing single-job lifecycle launches them)
+and the existing delivery autopilot audits and merges. Without a batch nothing
+changes: single approvals, drafts and the manual workflow behave as before.
+
+Prerequisites for the target: `delivery_autopilot` and `delivery_expected_checks`
+in `dispatcher.json`, separate target credentials (`target_gh_config_dir`), and a
+committed `.pi/autonomy.yaml` **on the default branch on GitHub** granting
+`push_branch`, `create_pr`, `mark_pr_ready` and `merge.enabled`, with
+`merge.max_failure_cost` at least the batch's risk ceiling. The working tree and PR
+branches are never read for authority, and nothing in an issue, PR or comment can
+grant it.
+
+```bash
+D="python3 tools/issue_dispatcher.py --config ~/.config/pi-coding-orchestrator/dispatcher.json"
+# Read-only: the exact plan and its digest.
+$D batch plan --issues 101,102,103 --depends 102:101 --max-repairs 2 --max-hours 6 --risk-ceiling medium
+# One interactive confirmation for the whole batch: type `approve batch <digest prefix>`.
+$D batch approve --issues 101,102,103 --depends 102:101 --max-repairs 2 --max-hours 6 --risk-ceiling medium
+$D batch status                      # per-issue state, reason, PR, merge SHA, elapsed time, audit tokens
+$D batch pause  --batch batch-<id>   # stops new launches, mark-ready and merges
+$D batch resume --batch batch-<id>   # retype the same digest; a changed plan needs a new batch
+$D batch cancel --batch batch-<id>   # final; a running execution is not killed
+```
+
+A natural-language orchestration prompt ("resolve #101, #102 and #103, #102 after
+#101, at most 2 repairs, 6 hours, never deploy") maps onto these flags; the prompt
+itself is not authorization.
+
+**Planning fails closed** (`BATCH_*` codes) on: an issue that does not parse as a
+queue task, has no assessable acceptance criteria, is already approved or in
+another open batch; more than one target; a dependency on an issue outside the
+batch or a cycle; a target not opted in, without expected checks or without
+separate credentials; a missing, invalid or insufficient default-branch policy;
+or limits out of range (1–10 issues, 0–2 repairs per issue, at most 24 hours,
+risk ceiling `low` or `medium`). The plan digest binds every issue digest and
+execution id, the order, the limits, the per-run duration and call caps, the
+aggregate ledger, the expected checks, the merge method and the policy blob.
+
+**Execution, one issue at a time per batch:**
+
+1. An entry is launched only when all its prerequisites are `delivered`, no other
+   entry of the batch is in flight and no dispatcher job is active. Immediately
+   before, the issue is re-read (an edit blocks the entry with `ISSUE_CHANGED`),
+   the dispatcher configuration must still match the plan (`PLAN_INPUTS_CHANGED`
+   pauses), the live policy must still grant the permissions above
+   (`AUTHORITY_REVOKED` pauses), and the current default branch must contain each
+   prerequisite's merge commit. The run is told that base commit and to deliver
+   exactly one PR for the issue.
+2. A completed execution only moves the entry to `awaiting_merge`. The autopilot
+   audits its **draft** PR (same pre-checks, same model audit, same pass rule; the
+   head must also contain every prerequisite merge, else a repairable
+   `stale base`).
+3. After a passing audit and immediately before merging, the autopilot re-reads
+   the live policy, requires the audited risk to be within both the batch ceiling
+   and `merge.max_failure_cost`, re-checks the expected checks on the exact head,
+   marks **that** draft ready (`gh pr ready`, only with `mark_pr_ready`), then runs
+   the existing merge gates and merges with `--match-head-commit`. No admin
+   override or branch-protection bypass is used; GitHub's own rules still apply.
+4. An entry is `delivered` only when GitHub reports its own PR merged at the
+   audited head by the autopilot after a passing audit. A PR merged without that
+   audit blocks the entry (`MERGED_WITHOUT_AUDIT`). Dependents start only then.
+
+**Failures.** Failed expected checks, or a failed audit (verdict `fail`, or a
+failed pre-check such as a stale base), start a repair while the batch's allowance
+lasts: the same issue is relaunched (execution id `<id>-r<n>`, same budget task,
+same caps) and told the failure, the PR and its branch, and to update that same PR.
+A repair that binds a different PR is blocked (`PR_CHANGED`) and never written to.
+Reviewer comments are never turned into scope. A human change request
+(`CHANGES_REQUESTED`), a closed PR, an incomplete execution (`EXECUTION_<STATE>`),
+a refused merge (`NOT_MERGED`) or an exhausted allowance (`REPAIRS_EXHAUSTED`)
+blocks the entry with a stable reason. With `--failure-policy stop` (default) the
+remaining entries are skipped; with `continue_independent` only entries that
+depend on the blocked one are. The batch's time limit blocks it as
+`BATCH_TIME_EXHAUSTED`.
+
+**Restart and duplicates.** Every transition is a SQLite transaction in the
+dispatcher database (`delivery_batches`, `delivery_batch_entries`; additive). The
+existing idempotent launch, per-head audit records, `--match-head-commit` merge
+and a draft check before `gh pr ready` mean a crash during dispatch, mark-ready
+or merge resumes from verified state without a second launch, PR or merge; the
+service lock keeps a second dispatcher from running.
+
+**Reporting.** `batch status` and the activity log (kind `batch`, shown in the
+Garden activity panel) give each entry's state and reason, PR link, merge SHA,
+repairs used, elapsed time and the auditor's input/output tokens. Lead and worker
+token usage is not collected by the dispatcher and is reported as unavailable;
+see each execution's provenance.
+
+**Not covered yet.** Ambiguity is scored by the routed lead inside each run
+(`docs/ambiguity.md`), not by the planner; a run that blocks on ambiguity or
+authority blocks its entry. Whether a repair run actually updates the existing
+PR depends on the lead following its instructions; the batch only refuses to
+write to any other PR. The Garden has no batch panel or batch controls yet (CLI
+only). The deterministic tests (`tests/test_delivery_batch.py`) use fake GitHub,
+`pico exec` and auditor; **no live unattended batch has been run**. Before
+granting unattended write and merge credentials, run the live pilot described in
+#130 on a disposable repository with isolated credentials.
 
 ## Activity and notifications
 

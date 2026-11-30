@@ -28,6 +28,7 @@ import delivery_store
 import delivery_observer
 import activity
 import delivery_autopilot
+import delivery_batch
 
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HEADING = re.compile(r"^## ([^\n]+)\s*$", re.MULTILINE)
@@ -302,6 +303,7 @@ def database(cfg: dict):
         root_issue INTEGER NOT NULL, parent_head TEXT NOT NULL, digest TEXT NOT NULL)''')
     db.commit()
     delivery_autopilot.initialize(db)
+    delivery_batch.initialize(db)
     # Activity events already sent, so a transient observation gap does not announce a delivery twice.
     db.execute('CREATE TABLE IF NOT EXISTS activity_marks (mark TEXT PRIMARY KEY, at TEXT NOT NULL)')
     db.commit()
@@ -353,6 +355,8 @@ def record_approval(cfg: dict, number: int, mutate: bool, confirm, repair_of: in
         current = db.execute("SELECT state FROM approvals WHERE number=?", (number,)).fetchone()
         if current and current["state"] not in APPROVABLE:
             raise AlreadyDispatched("task was already dispatched; create a new issue for a new attempt")
+        if delivery_batch.open_entry(db, number) is not None:
+            raise AlreadyDispatched("task belongs to an authorized batch; the batch dispatches it")
         repair = None
         if repair_of is not None:
             if not mutate:
@@ -367,6 +371,8 @@ def record_approval(cfg: dict, number: int, mutate: bool, confirm, repair_of: in
         current = db.execute('SELECT state FROM approvals WHERE number=?', (number,)).fetchone()
         if current and current['state'] not in APPROVABLE:
             raise AlreadyDispatched('task changed while approval was pending; refusing to overwrite its execution state')
+        if delivery_batch.open_entry(db, number) is not None:
+            raise AlreadyDispatched('task joined an authorized batch while approval was pending')
         if repair is not None:
             lineage = db.execute('SELECT root_issue FROM delivery_repairs WHERE repair_issue=?', (repair_of,)).fetchone()
             root_issue = lineage[0] if lineage else repair_of
@@ -673,6 +679,8 @@ def announce_approvals(cfg: dict, db: sqlite3.Connection) -> None:
         row = db.execute("SELECT digest, state FROM approvals WHERE number=?", (task.number,)).fetchone()
         if row is not None and not (row["state"] == "stale" and row["digest"] != task.digest):
             continue
+        if delivery_batch.open_entry(db, task.number) is not None:
+            continue  # authorized as part of a batch
         if not first_time(db, f"approval_needed:{task.number}:{task.digest}"):
             continue
         brief = " ".join(objective.split())
@@ -697,7 +705,20 @@ def autopilot_step(cfg: dict, db: sqlite3.Connection) -> None:
         print(f"pico-autopilot: step failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
 
 
+def batch_step(cfg: dict, db: sqlite3.Connection) -> None:
+    """Advance authorized batches (#130) from the dispatcher's own records; never stops the poll loop."""
+    try:
+        if db.execute("SELECT 1 FROM delivery_batches WHERE state='active' LIMIT 1").fetchone() is None:
+            return
+        env = target_env(cfg)
+        delivery_batch.step(cfg, db, gh_json=lambda args: command([cfg["gh"], *args], env=env),
+                            read_issue=lambda number: issue_view(cfg, number))
+    except Exception as exc:  # noqa: BLE001 - logged; the next poll retries
+        print(f"pico-batch: step failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
+
+
 def tick(cfg: dict, db: sqlite3.Connection) -> None:
+    batch_step(cfg, db)
     rows = db.execute("SELECT * FROM approvals ORDER BY number").fetchall()
     for row in rows:
         fresh_intent = row['state'] == 'approved'
@@ -754,7 +775,7 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                 else:
                     repair = db.execute('SELECT * FROM delivery_repairs WHERE repair_issue=?', (row['number'],)).fetchone()
                     if repair is None:
-                        record = pico_action(cfg, row, "start", issue.objective)
+                        record = pico_action(cfg, row, "start", delivery_batch.objective(db, row, issue.objective))
                         state = classify(record)
                     else:
                         fresh = repair_parent(cfg, db, repair['parent_issue'], issue)
@@ -813,6 +834,39 @@ def run_service(cfg: dict, once: bool) -> None:
                 time.sleep(cfg["poll"])
 
 
+def batch_command(cfg: dict, args) -> None:
+    """`batch plan|approve|status|pause|resume|cancel`; only `approve` and `resume` authorize, interactively."""
+    with database(cfg) as db:
+        if args.batch_action in ("plan", "approve"):
+            try:
+                issues = [int(x.strip().lstrip("#")) for x in args.issues.split(",") if x.strip()]
+            except ValueError as exc:
+                raise delivery_batch.BatchError("BATCH_ISSUES_INVALID", "issues must be numbers") from exc
+            env = target_env(cfg) if "target_gh_config_dir" in cfg else None
+            plan = delivery_batch.build_plan(
+                cfg, db, issues, delivery_batch.parse_depends(args.depends),
+                read_issue=lambda number: issue_view(cfg, number),
+                gh_json=lambda a: command([cfg["gh"], *a], env=env),
+                max_repairs=args.max_repairs, max_hours=args.max_hours, risk_ceiling=args.risk_ceiling,
+                failure_policy=args.failure_policy)
+            value = delivery_batch.digest(plan)
+            if args.batch_action == "plan":
+                print(delivery_batch.render(plan, value))
+                print(json.dumps({"digest": value, "plan": plan}, indent=2))
+                return
+            batch_id = delivery_batch.authorize(cfg, db, plan, delivery_batch.terminal_confirm("approve batch"),
+                                                actor=delivery_batch.actor())
+            print(f"Authorized {batch_id}; the dispatcher service delivers it in order.")
+        elif args.batch_action == "status":
+            print(json.dumps(delivery_batch.statuses(db, args.batch), indent=2))
+        elif args.batch_action == "pause":
+            delivery_batch.pause(cfg, db, args.batch)
+        elif args.batch_action == "resume":
+            delivery_batch.resume(cfg, db, args.batch, delivery_batch.terminal_confirm("resume batch"))
+        elif args.batch_action == "cancel":
+            delivery_batch.cancel(cfg, db, args.batch)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--config", type=Path, required=True)
@@ -824,6 +878,21 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("once", help="reconcile/dispatch one poll; no daemon installation")
     sub.add_parser("serve", help="poll indefinitely (suitable for systemd)")
     sub.add_parser("status", help="print durable local task states")
+    b = sub.add_parser("batch", help="plan, authorize once and control a multi-issue delivery batch")
+    bsub = b.add_subparsers(dest="batch_action", required=True)
+    for name, text in (("plan", "print the exact batch plan and its digest; changes nothing"),
+                       ("approve", "authorize the whole batch once from the local terminal")):
+        q = bsub.add_parser(name, help=text)
+        q.add_argument("--issues", required=True, help="comma-separated queue issue numbers, e.g. 101,102,103")
+        q.add_argument("--depends", action="append", default=[], help="ISSUE:PREREQUISITE[,...], e.g. 102:101")
+        q.add_argument("--max-repairs", type=int, default=delivery_batch.MAX_REPAIRS)
+        q.add_argument("--max-hours", type=float, default=6)
+        q.add_argument("--risk-ceiling", choices=delivery_batch.CEILINGS, default="medium")
+        q.add_argument("--failure-policy", choices=delivery_batch.FAILURE_POLICIES, default="stop")
+    bs = bsub.add_parser("status", help="print batch states and reports")
+    bs.add_argument("--batch")
+    for name in ("pause", "resume", "cancel"):
+        bsub.add_parser(name, help=f"{name} a batch").add_argument("--batch", required=True)
     args = p.parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -832,13 +901,15 @@ def main(argv: list[str] | None = None) -> int:
                 approve(cfg, args.issue, args.allow_mutation)
             else:
                 approve(cfg, args.issue, args.allow_mutation, repair_of=args.repair_of)
+        elif args.action == "batch":
+            batch_command(cfg, args)
         elif args.action == "status":
             with database(cfg) as db:
                 deliveries = {x["queue_issue"]: x for x in delivery_store.list_deliveries(cfg["state"])}
                 print(json.dumps([{**dict(x), "delivery": deliveries.get(x["number"])} for x in db.execute("SELECT * FROM approvals ORDER BY number")], indent=2))
         else:
             run_service(cfg, once=args.action == "once")
-    except (DispatcherError, ValueError, OSError, sqlite3.Error) as exc:
+    except (DispatcherError, delivery_batch.BatchError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"pico-dispatcher: {exc}", file=sys.stderr)
         return 1
     return 0
