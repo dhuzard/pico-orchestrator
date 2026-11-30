@@ -102,7 +102,13 @@ test("the model's own tool calls cannot approve, submit or resume a batch", () =
     "python3 tools/issue_dispatcher.py --config d.json batch approve --issues 1,2",
     "python3 tools/issue_dispatcher.py --config d.json approve --issue 3 --allow-mutation",
     "python3 tools/issue_dispatcher.py --config d.json batch resume --batch batch-1",
-    "sqlite3 x 'select 1' --dialog-confirmation",
+    "python3 tools/batch_planner.py --target . \"approve\" --dialog-confirmation <<< '{}'",
+    "python3 tools/batch_planner.py 'run'",
+    "cd tools && python3 -m batch_planner approve",
+    "pico  batch \"approve\"",
+    "python3 tools/issue_dispatcher.py --config d.json batch 'approve' --issues 1",
+    "python3 tools/batch_planner.py snapshot --request '#42' --max-hours 24",
+    "npm test; pico batch run",
   ];
   for (const command of blocked) assert.match(batchAuthorityGuard(command) ?? "", /BATCH_AUTHORITY_OPERATOR_ONLY/, command);
   const allowed = [
@@ -114,6 +120,10 @@ test("the model's own tool calls cannot approve, submit or resume a batch", () =
     "python3 tools/issue_dispatcher.py --config d.json once",
     "grep -n approve tools/issue_dispatcher.py",
     "npm run test",
+    "python3 tools/batch_planner.py status; npm run check",
+    "python -m pytest -q tests/test_batch_planner.py -k run",
+    "git diff tools/batch_planner.py | grep -n run",
+    "grep -rn -- --dialog-confirmation extensions",
   ];
   for (const command of allowed) assert.equal(batchAuthorityGuard(command), undefined, command);
 
@@ -202,4 +212,24 @@ test("/batch run, pause and cancel ask first; plan and status only read", async 
   await usage.state.commands.get("batch")!("merge everything", usage.ctx);
   assert.match(usage.state.notices[0], /Usage: \/batch/);
   assert.equal(usage.calls.length, 0);
+});
+
+test("only prepare takes free text; other actions accept a plan id and run --materialize-only", async () => {
+  const id = "plan-0123456789abcdef";
+  const run = harness({ run: ok("tickets") });
+  registerBatchCommands(run.pi, run.run);
+  await run.state.commands.get("batch")!(`run --materialize-only ${id}`, run.ctx);
+  assert.deepEqual(run.calls[0].args.slice(-4), ["run", "--materialize-only", "--plan", id]);
+  assert.match(run.state.prompts[0], /Create the approved queue tickets/);
+  for (const args of ["run --force", "cancel everything", "approve --dialog-confirmation", "pause --materialize-only", "plan ../x"]) {
+    const h = harness({});
+    registerBatchCommands(h.pi, h.run);
+    await h.state.commands.get("batch")!(args, h.ctx);
+    assert.equal(h.calls.length, 0, args);
+    assert.match(h.state.notices[0], /does not take/);
+  }
+  const cancel = harness({ cancel: ok("cancelled") });
+  registerBatchCommands(cancel.pi, cancel.run);
+  await cancel.state.commands.get("batch")!(`cancel ${id}`, cancel.ctx);
+  assert.deepEqual(cancel.calls[0].args.slice(-3), ["cancel", "--plan", id]);
 });

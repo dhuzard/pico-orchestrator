@@ -60,9 +60,9 @@ Inside PICO (`pico run .` in the target checkout):
 | `/batch prepare #42 #43 #44` | The same for exactly these issues. Every one gets a classification; none is added. |
 | `/batch plan` | Show the prepared plan again, with current blockers. |
 | `/batch approve` | Show the plan and the approval digest, then ask you to type `approve batch <digest prefix>`. |
-| `/batch run` | After a yes/no question: create the approved queue tickets and submit the batch. |
+| `/batch run` | After a yes/no question: create the approved queue tickets and submit the batch. `/batch run --materialize-only` creates the tickets and stops. |
 | `/batch status` | Per task: source issue, queue ticket, execution, PR, audit, merge. |
-| `/batch pause` | Stop new launches, mark-ready and merges. |
+| `/batch pause` | Stop new launches, mark-ready and merges. With several open plans, name one: `/batch pause plan-<id>`. |
 | `/batch resume` | Resume after you type `resume batch <digest prefix>`. |
 | `/batch cancel` | Final. A running execution is not killed; queue tickets stay open. |
 
@@ -149,10 +149,10 @@ The model proposes; `validate` decides. Codes are stable.
 | `PLAN_STALE` | Written for another snapshot; or, later, a source issue changed or gained a pull request. |
 | `PLAN_SCOPE_WIDENED` | An issue that is not in the snapshot, or more tasks than you asked for. |
 | `PLAN_COVERAGE` | A selected issue without a classification; a `READY` issue without a task or a task for a non-`READY` issue. |
-| `PLAN_DUPLICATE`, `PLAN_DUPLICATE_WORK` | Duplicate task or classification; a closed issue not marked `ALREADY_ADDRESSED`; a `READY` issue with an open pull request or an open plan. |
+| `PLAN_DUPLICATE`, `PLAN_DUPLICATE_WORK` | Duplicate task or classification; a closed issue not marked `ALREADY_ADDRESSED`; a `READY` issue with an open pull request, an open plan, or an earlier plan that already delivered it. |
 | `PLAN_AMBIGUOUS`, `PLAN_AMBIGUITY_INVALID` | `READY` with ambiguity 7 or more; a score that is not the maximum dimension; a dimension of 4 or more without a named choice and evidence. |
 | `PLAN_RISK`, `PLAN_PROTECTED_SCOPE` | `READY` but security-sensitive or above the risk ceiling; a scope path the autopilot treats as protected. |
-| `PLAN_CRITERIA_UNSUPPORTED`, `PLAN_CRITERIA_INVALID` | A criterion that is not a verbatim quote of its source issue or backed by an existing repository file; no criterion from the source issue at all; a criterion that is not one plain line. |
+| `PLAN_CRITERIA_UNSUPPORTED`, `PLAN_CRITERIA_INVALID` | A `source` criterion whose text is not the issue's own words verbatim; a `repository` criterion that does not name one of the task's validation commands, or whose evidence file does not contain that command; no criterion from the source issue at all; a criterion that is not one plain line. |
 | `PLAN_DEPENDENCY_INVALID`, `PLAN_DEPENDENCY_CYCLE` | A dependency on an unknown task or itself, without evidence, an `explicit` dependency that does not quote its source issue, or a cycle. |
 | `PLAN_SCOPE_UNBOUNDED`, `PLAN_SCOPE_OVERLAP` | Wildcards, the repository root or paths outside it; two tasks that write the same path with no dependency between them. |
 | `PLAN_TRANSFORMATION_INVALID`, `PLAN_REVIEW_REQUIRED` | An undeclared or unexplained split or consolidation; a refined, split, consolidated or not completely covered issue without a passing independent planning review that covers it. |
@@ -160,11 +160,20 @@ The model proposes; `validate` decides. Codes are stable.
 | `PLAN_TEXT_INVALID`, `PLAN_TICKET_INVALID` | Control characters or a Markdown heading in any text; a ticket the real dispatcher parser would refuse (objective section over 3200 characters, criteria over 700). |
 | `PLAN_EMPTY` | No issue is ready. |
 
-Two limits of this layer, stated plainly. Verbatim-quote checks prove a
-criterion or dependency is *anchored* in the source issue, not that the task's
-objective means the same thing as the issue: that judgement is the planner's,
-the independent reviewer's and yours. And the review's independence is declared
-by the lead and shown to you; code cannot verify which model wrote it.
+Limits of this layer, stated plainly:
+
+- Criteria are the issue's own sentences, so they cannot be invented or
+  reworded. The task **objective**, scope and validation commands are the
+  planner's text. Code cannot prove an objective means what the issue means;
+  that judgement is the planner's, the independent reviewer's and, at
+  approval, yours. The approval screen therefore shows every ticket in full.
+- A sentence quoted from a third party's comment counts as the issue's words.
+  Read the criteria.
+- The review's independence is declared by the lead and shown to you; code
+  cannot verify which model wrote it.
+- `snapshot` also refuses limits outside the engine's range (`LIMIT_INVALID`)
+  and a repository with 100 or more open pull requests (`SOURCE_TOO_MANY`),
+  where one that already covers an issue could be missed.
 
 ## The plan contract
 
@@ -185,8 +194,14 @@ measured (the auditor's).
 
 ## Approval: one confirmation, and what it binds
 
-`approve` re-reads every source issue (any change is `PLAN_STALE`), refuses a
-source issue owned by another open plan (`PLAN_SOURCE_IN_FLIGHT`), and runs the
+The prepared plan is a local file, so `approve` does not trust it. It re-reads
+every source issue (any change is `PLAN_STALE`), re-checks the plan against
+the schema, re-checks every criterion against the live issues, and recomputes
+each queue ticket from the task fields (`PLAN_TAMPERED` if a ticket is not the
+one its task produces). It refuses a source issue owned by another open plan
+(`PLAN_SOURCE_IN_FLIGHT`). The screen you confirm shows your original request,
+the limits, the target and checkout, and **the exact text of every queue
+ticket**, untruncated. Then it runs the
 **existing** `delivery_batch.build_plan` on the exact tickets as a dry run. That
 applies every #130 check before anything exists: allowlist, parser and size
 limits, criteria, autopilot opt-in, expected checks, separate credentials, and
@@ -200,10 +215,17 @@ binding, by typing `approve batch <first 12 characters>`:
 
 - in a terminal, on an interactive TTY (as the existing dispatcher approvals);
 - in PICO, in the `/batch approve` dialog. Slash commands are typed by you, not
-  by the model, and the extension refuses the model's own shell calls to
-  `batch approve`, `batch run`, `batch resume` and the dispatcher's `approve`
-  (`BATCH_AUTHORITY_OPERATOR_ONLY`). `/batch approve` refuses without an
-  interactive UI.
+  by the model. `/batch approve` refuses without an interactive UI.
+
+Inside PICO the extension also refuses the lead's own shell calls to
+`batch snapshot`, `batch approve`, `batch run`, `batch resume` and the
+dispatcher's `approve` (`BATCH_AUTHORITY_OPERATOR_ONLY`). That guard is **best
+effort**: it reads command text, so it stops a lead that follows an injected
+instruction literally, not a process determined to evade it. Neither
+confirmation channel is proof against code running as you: a local process can
+drive a pseudo-terminal or the dialog channel. The planner's guarantee is
+narrower and holds regardless: what gets authorized is exactly the plan whose
+digest was confirmed, and that plan was shown in full.
 
 The approved plan and binding are stored in the dispatcher database
 (`batch_plans`, mode 0600), not in the plan file; `run` uses that copy.
@@ -225,7 +247,10 @@ The existing gate is not weakened: it is satisfied only for the plan your
 approval is cryptographically bound to. If you prefer the original second
 confirmation, use `pico batch run --materialize-only`: it creates the tickets,
 prints the exact `issue_dispatcher.py batch approve …` command and stops. After
-you authorize that yourself, `pico batch run` links the batch to the plan.
+you authorize that yourself with the same limits, `pico batch status` (or `run`)
+links the batch to the plan; a batch with other limits or dependencies is not
+adopted (`PLAN_BINDING_MISMATCH`). One `batch run` at a time
+(`PLAN_RUN_IN_PROGRESS`).
 
 This is not an OS sandbox. A process running as you can write the same files
 you can; the confirmation has the same trust boundary as the existing terminal
@@ -256,7 +281,8 @@ with fixed `gh` arguments and the queue credential only.
 
 ## Status and provenance
 
-`pico batch status --json` (kind `pico-batch-status`, version 1) is the data
+`python3 tools/batch_planner.py --target . status --json` (kind
+`pico-batch-status`, version 1; `pico batch status --json` is the same) is the data
 contract a Garden batch view can read later. Per plan: plan and approval
 digests, approver, plan state, batch id and state, counts, measured usage. Per
 task, the chain:
@@ -312,7 +338,10 @@ is **not validated**.
 - A Garden batch panel and controls reading `pico-batch-status`.
 - Closing a source issue automatically when all of its mapped tasks are
   delivered and the target's `issue_reference` policy is `closes`.
-- Detecting merged pull requests that already addressed an open issue (today:
-  closed issues and open pull requests deterministically; merged work only
-  through the planner's reading of the code).
+- Detecting merged pull requests that already addressed an open issue (today,
+  deterministically: closed issues, open pull requests, and issues an earlier
+  plan delivered; other merged work only through the planner's reading of the
+  code).
+- A confirmation channel that code running as the operator cannot drive (needs
+  OS-level separation of the approver from the lead).
 - Lead and worker token usage per batch (the dispatcher does not collect it).

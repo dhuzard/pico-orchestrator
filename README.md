@@ -725,9 +725,9 @@ without writing queue issues or dispatcher commands:
 ```
 
 Preparation is read-only and proposed by the session lead; deterministic code
-validates the proposal (no invented acceptance criteria, no added issues, no
-widened limits, valid dependencies, no duplicate work) and you authorize the
-exact plan. Execution is the existing dispatcher batch with all its gates. A
+validates the proposal (acceptance criteria are the issue's own words, no added
+issues, no widened limits, valid dependencies, no work an open pull request or
+earlier plan already covers) and you authorize the exact plan, shown in full. Execution is the existing dispatcher batch with all its gates. A
 prompt is never authorization. `/batch prepare` without issue numbers proposes
 a batch from the open backlog. The same operations exist as `pico batch ...`
 in a terminal. Details, refusal codes and the not-yet-performed live pilot:

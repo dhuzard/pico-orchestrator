@@ -12,7 +12,7 @@ All notable changes to PICO are recorded here. The format follows
   and `pico batch ...` in a terminal. A read-only snapshot of the target's GitHub issues is turned by
   the session lead into a proposal; `tools/batch_planner.py` validates it deterministically against
   `schemas/batch-plan.schema.json` (issues only from the snapshot, limits only tightened, criteria
-  quoted from the source issue, dependency DAG, no duplicate or in-flight work, independent review for
+  in the source issue's own words, dependency DAG, no duplicate or in-flight work, independent review for
   split or refined issues) and derives the exact dispatcher queue tickets. One typed confirmation binds
   the plan and the existing batch planner's dry-run result; `run` creates the tickets idempotently,
   requires the real batch to equal that binding and hands over to the #130 batch engine. Source and

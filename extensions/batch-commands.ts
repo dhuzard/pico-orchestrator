@@ -6,7 +6,7 @@
  * in tools/batch_planner.py. This file only: runs that tool, hands the planning
  * prompt to the session lead for `/batch prepare`, collects the operator's
  * typed confirmation in a Pi dialog for `/batch approve` and `/batch resume`,
- * and refuses the model's own tool calls to the authorizing entry points.
+ * and refuses, best effort, the model's own tool calls to the authorizing entry points.
  *
  * Slash commands are typed by the person at the terminal; the model cannot
  * invoke them. That, and the tool-call guard below, is the confirmation's trust
@@ -71,25 +71,27 @@ export function buildPreparePrompt(snapshot: SnapshotBrief, request: string, cwd
   return template.replace(/\$([A-Z_]+)/g, (whole, name: string) => (name in values ? values[name] : whole));
 }
 
-const AUTHORIZING = /(?:^|\s)(?:approve|run|resume)(?=\s|$)/;
+const PLANNER_ENTRY = /(?<![\w-])batch_planner\b|\bpico\s+batch\b|use-latest\.sh\s+batch\b/;
+const DISPATCHER_ENTRY = /(?<![\w-])issue_dispatcher\b/;
+const OPERATOR_ONLY = "BATCH_AUTHORITY_OPERATOR_ONLY: preparing a snapshot, approving, submitting or resuming a batch is " +
+  "the operator's action (/batch prepare, /batch approve, /batch run, /batch resume, or the terminal)";
 
 /**
  * Why a model tool call may not run this shell command, or undefined.
- * Approving, submitting and resuming a batch belong to the operator.
+ *
+ * Best effort, not containment: it reads the command text (quotes removed, one
+ * simple command at a time) and so stops a lead that follows an injected
+ * instruction literally. A process that sets out to evade it can; the
+ * confirmation's real boundary is the same as every local PICO approval.
  */
 export function batchAuthorityGuard(command: string): string | undefined {
-  if (command.includes("--dialog-confirmation")) {
-    return "BATCH_AUTHORITY_OPERATOR_ONLY: the batch confirmation channel is reserved for the operator's /batch dialog";
-  }
-  const planner = /batch_planner\.py|\bpico\s+batch\b|use-latest\.sh\s+batch\b/.exec(command);
-  const dispatcher = /issue_dispatcher\.py/.exec(command);
-  const entry = planner ?? dispatcher;
-  if (!entry) return undefined;
-  const tail = command.slice(entry.index + entry[0].length);
-  const authorizing = dispatcher && !planner ? /(?:^|\s)(?:approve|resume)(?=\s|$)/ : AUTHORIZING;
-  if (authorizing.test(tail)) {
-    return "BATCH_AUTHORITY_OPERATOR_ONLY: approving, submitting or resuming a batch is the operator's action " +
-      "(/batch approve, /batch run, /batch resume, or the terminal); a model cannot confirm its own plan";
+  for (const segment of command.replace(/['"\\]/g, "").split(/[;|&\n]+/)) {
+    const planner = PLANNER_ENTRY.exec(segment);
+    const entry = planner ?? DISPATCHER_ENTRY.exec(segment);
+    if (!entry) continue;
+    const tail = segment.slice(entry.index + entry[0].length);
+    const actions = planner ? "approve|run|resume|snapshot" : "approve|resume";
+    if (new RegExp(`(?:^|\\s)(?:${actions})(?=\\s|$)`).test(tail) || tail.includes("--dialog-confirmation")) return OPERATOR_ONLY;
   }
   return undefined;
 }
@@ -137,12 +139,12 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
   }
 
   /** Preview, typed digest phrase in a Pi dialog, then the action with that exact confirmation. */
-  async function confirmed(ctx: CommandContext, action: "approve" | "resume"): Promise<void> {
+  async function confirmed(ctx: CommandContext, action: "approve" | "resume", extra: string[]): Promise<void> {
     if (!ctx.hasUI) {
       ctx.ui.notify(`/batch ${action} needs an interactive session: the operator types the confirmation`, "error");
       return;
     }
-    const preview = await run(plannerArgv(ctx.cwd, action, ["--preview"]), ctx.cwd, { signal: ctx.signal });
+    const preview = await run(plannerArgv(ctx.cwd, action, [...extra, "--preview"]), ctx.cwd, { signal: ctx.signal });
     const data = parse(preview);
     if (data && typeof data.text === "string") show(data.text);
     if (preview.code !== 0 || !data || typeof data.digest !== "string" || typeof data.phrase !== "string") {
@@ -155,7 +157,7 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
       ctx.ui.notify(`/batch ${action} cancelled: the confirmation was not typed`, "info");
       return;
     }
-    const result = await run(plannerArgv(ctx.cwd, action, ["--dialog-confirmation"]), ctx.cwd,
+    const result = await run(plannerArgv(ctx.cwd, action, [...extra, "--dialog-confirmation"]), ctx.cwd,
       { signal: ctx.signal, stdin: JSON.stringify({ digest: data.digest, phrase: typed!.trim() }) + "\n" });
     if (result.code !== 0) {
       ctx.ui.notify(`/batch ${action} refused: ${failure(result)}`.slice(0, 600), "error");
@@ -172,6 +174,13 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
         const parsed = parseBatchArgs(args);
         if ("error" in parsed) { ctx.ui.notify(parsed.error, "error"); return; }
         const { action, rest } = parsed;
+        // Only `prepare` takes free text. Elsewhere: an optional plan id, and for `run` --materialize-only.
+        const extra: string[] = [];
+        for (const word of action === "prepare" || !rest ? [] : rest.split(/\s+/)) {
+          if (/^plan-[0-9a-f]{16}$/.test(word) && !extra.includes("--plan")) extra.push("--plan", word);
+          else if (word === "--materialize-only" && action === "run") extra.push(word);
+          else { ctx.ui.notify(`/batch ${action} does not take '${word.slice(0, 60)}'. ${BATCH_USAGE}`, "error"); return; }
+        }
         if (action === "prepare") {
           const result = await run(plannerArgv(ctx.cwd, "snapshot", [`--request=${rest}`]), ctx.cwd, { signal: ctx.signal });
           const data = parse(result);
@@ -184,18 +193,20 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
           pi.sendUserMessage(buildPreparePrompt(data as unknown as SnapshotBrief, rest, ctx.cwd),
             { deliverAs: "followUp", expandPromptTemplates: false });
         } else if (action === "plan" || action === "status") {
-          await report(ctx, action);
+          await report(ctx, action, action === "plan" ? extra : []);
         } else if (action === "approve" || action === "resume") {
-          await confirmed(ctx, action);
+          await confirmed(ctx, action, extra);
         } else {
           if (!ctx.hasUI) { ctx.ui.notify(`/batch ${action} needs an interactive session`, "error"); return; }
           const question = {
-            run: ["Submit the approved batch?", "Creates the approved queue tickets and hands the batch to the dispatcher. Only the plan you approved can be submitted."],
+            run: extra.includes("--materialize-only")
+              ? ["Create the approved queue tickets?", "Creates the tickets and prints the dispatcher command. Nothing is authorized."]
+              : ["Submit the approved batch?", "Creates the approved queue tickets and hands the batch to the dispatcher. Only the plan you approved can be submitted."],
             pause: ["Pause the batch?", "No new launch, mark-ready or merge until it is resumed. A running execution is not killed."],
             cancel: ["Cancel the batch?", "Final. A running execution is not killed; queue tickets stay open."],
           }[action];
           if (!await ctx.ui.confirm(question[0], question[1])) { ctx.ui.notify(`/batch ${action} aborted`, "info"); return; }
-          await report(ctx, action);
+          await report(ctx, action, extra);
         }
       } catch (error) {
         ctx.ui.notify(`/batch failed: ${(error as Error).message}`, "error");

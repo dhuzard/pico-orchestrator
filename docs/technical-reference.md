@@ -2627,8 +2627,8 @@ the contract in short:
 - **Validation is deterministic.** `prepare()` checks the proposal against
   `schemas/batch-plan.schema.json` and the snapshot: issues only from the
   snapshot, limits only tightened below the operator's, ambiguity by the
-  existing rubric, acceptance criteria quoted verbatim from the source issue or
-  backed by an existing file, bounded non-overlapping scopes, a dependency DAG,
+  existing rubric, acceptance criteria in the source issue's own words or
+  naming a validation command a repository file documents, bounded non-overlapping scopes, a dependency DAG,
   no duplicate or in-flight work, an independent review for transformed issues.
   It derives each task's exact queue ticket and the plan digest.
 - **One approval.** `approve` dry-runs the existing
