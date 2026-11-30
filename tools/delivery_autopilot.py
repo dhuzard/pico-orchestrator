@@ -184,6 +184,40 @@ def settings(cfg: dict, repository: str) -> dict | None:
     return (cfg.get("delivery_autopilot") or {}).get(str(repository).casefold())
 
 
+def audit_binding(options: dict) -> dict:
+    """What a batch approval binds about the audit: backend, the RESOLVED model id, login kind allowed, diff ceiling.
+
+    Pure configuration (no process is started). A CLI backend without an explicit model resolves PICO's `high`
+    profile to its backend model id here, so a later profile change is a change of this binding.
+    Raises audit_backends.Unavailable when that profile cannot be resolved.
+    """
+    backend = options.get("backend", audit_backends.API)
+    return {"backend": backend, "model": options.get("model") or audit_backends.default_model(backend),
+            "auth": "api-key" if backend == audit_backends.API else options.get("auth") or "subscription",
+            "max_diff_bytes": options["max_diff_bytes"]}
+
+
+def audit_drift(options: dict, granted: dict | None) -> str | None:
+    """Why the live audit configuration is not the one a batch entry's approval bound, or None. None outside a batch.
+
+    A batch approved before audit backends existed bound none; it keeps exactly what existed then (the
+    `anthropic-api` backend) and gains nothing new.
+    """
+    if granted is None:
+        return None
+    try:
+        live = audit_binding(options)
+    except audit_backends.Unavailable as exc:
+        return f"the audit model cannot be resolved ({exc.code})"
+    bound = granted.get("audit")
+    if bound is None:
+        return None if live["backend"] == audit_backends.API else \
+            f"this batch was approved before audit backends existed and allows only {audit_backends.API}, not {live['backend']}"
+    moved = [f"{name} {bound.get(name)} -> {live[name]}" for name in ("backend", "model", "auth", "max_diff_bytes")
+             if bound.get(name) != live[name]]
+    return "; ".join(moved) or None
+
+
 def validate_config(raw, targets: dict, expected: dict, has_target_credentials: bool, provider_env) -> dict:
     """Normalize `delivery_autopilot` from dispatcher.json; ValueError on anything unexpected."""
     if raw is None:
@@ -790,12 +824,30 @@ def _batch_gate(call):
         raise AutopilotError(str(exc)) from None
 
 
+def _paused_for_drift(cfg, db, options, grant, label, rec=None) -> bool:
+    """Batch entries only: pause the batch when the audit configuration, or the audit on record, is not the approved one."""
+    drift = audit_drift(options, grant)
+    bound = (grant or {}).get("audit")
+    if drift is None and rec is not None and grant is not None:
+        allowed = (bound["backend"], bound["model"]) if bound else (audit_backends.API, rec.get("model"))
+        # Rows written before backends existed have no backend: they were anthropic-api audits.
+        if (rec.get("backend") or audit_backends.API, rec.get("model")) != allowed:
+            drift = f"the passing audit ran on {rec.get('backend')} {rec.get('model')}, not the approved {allowed[0]} {allowed[1]}"
+    if drift is None:
+        return False
+    delivery_batch.pause_for_drift(cfg, db, grant["batch_id"], drift)
+    _notice(f"{label}: batch paused: audit configuration changed after approval: {drift}")
+    return True
+
+
 def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, opener, sender, now,
            grant=None) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = (rec["attempts"] if rec else 0) + 1
     backend = options.get("backend", audit_backends.API)
+    if _paused_for_drift(cfg, db, options, grant, label):
+        return None
     try:  # preflight: nothing is started and no attempt is used when the configured backend cannot run
         if backend == audit_backends.API:
             key = api_key(cfg)
@@ -806,6 +858,9 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         _notice(f"{label}: audit postponed: {exc}")
         return None
     model = session["model"]
+    if grant is not None and grant.get("audit") is not None and model != grant["audit"]["model"]:
+        delivery_batch.pause_for_drift(cfg, db, grant["batch_id"], f"model {grant['audit']['model']} -> {model}")
+        return None
     where = dict(backend=backend, backend_version=session["version"], auth_mode=session["auth_mode"])
     report, usage, blocked, task = None, {"input_tokens": 0, "output_tokens": 0}, None, None
     started, observed = None, 0
@@ -935,6 +990,8 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = rec["merge_attempts"] + 1
+    if _paused_for_drift(cfg, db, options, grant, label, rec):
+        return None  # nothing is marked ready or merged; the operator authorizes the changed audit or restores it
     try:
         pr = live_pr(gh_json, repo, number)
         if rec["merge_attempts"] and pr.get("merged_at") and pr["head"]["sha"] == head:

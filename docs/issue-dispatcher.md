@@ -403,13 +403,28 @@ ends in `AUDIT_TIMEOUT` (15 minutes, the whole process group is killed),
 the three attempts; after the third the delivery is `audit_failed`. The CLI's own
 error text is classified, never stored or posted.
 
+**Batches.** A batch approval binds these settings (see
+[Multi-issue delivery batches](#multi-issue-delivery-batches-opt-in-130)). They are
+re-read from the live configuration before an entry is dispatched, before its
+audit and before its mark-ready and merge; the audit on record must also have run
+on the approved backend and model, and the CLI's preflight must resolve the
+approved model. Any difference pauses the batch with `AUDIT_BACKEND_CHANGED` before
+a launch, a model call or a GitHub write, and uses no audit attempt. Resuming
+re-confirms the *same* plan, so it only continues once the approved settings are
+back; to run with different audit settings, cancel and authorize a new batch. A
+batch authorized before these settings were bound keeps exactly what existed then:
+it may run only on `anthropic-api`, and switching its target to a CLI backend
+pauses it. A single (non-batch) approval is not bound to audit settings; its
+delivery is audited with the target's current configuration, as before.
+
 **Provenance.** Each audit row records `backend`, `backend_version`, `model`,
 `auth_mode` (for example `subscription (claude.ai)`), `duration_ms`, the input and
 output tokens the backend reported, and `usage_observed`. When a backend reports no
 usage the PR comment says "tokens not reported by the backend" instead of zero.
 A subscription login has no per-call price; no cost is computed.
 
-**Status.** The Claude Code backend was exercised once for real (Claude Code
+**Status.** `codex-cli` is **experimental and unvalidated**: do not rely on it
+for unattended merges until its smoke test passes on your host. The Claude Code backend was exercised once for real (Claude Code
 2.1.332, a small model, one synthetic diff) through the opt-in smoke test below.
 The Codex backend has only run against scripted fakes: its flags and event format
 were read from the Codex source, and `--sandbox`, `--model`, `--cd` and `--config`
@@ -555,7 +570,11 @@ separate credentials; a missing, invalid or insufficient default-branch policy;
 or limits out of range (1–10 issues, 0–2 repairs per issue, at most 24 hours,
 risk ceiling `low` or `medium`). The plan digest binds every issue digest and
 execution id, the order, the limits, the per-run duration and call caps, the
-aggregate ledger, the expected checks, the merge method and the policy blob.
+aggregate ledger, the expected checks, the merge method, the policy blob and the
+[audit settings](#audit-backend): backend, model, login kind (`auth`) and
+`max_diff_bytes`. The model is bound as its resolved id: for a CLI backend without
+an explicit `model`, the id PICO's `high` profile resolves to when the plan is
+built, not the profile name. The plan preview shows them on an `Audit:` line.
 
 **Execution, one issue at a time per batch:**
 
@@ -564,7 +583,8 @@ aggregate ledger, the expected checks, the merge method and the policy blob.
    before, the issue is re-read (an edit blocks the entry with `ISSUE_CHANGED`),
    the dispatcher configuration must still match the plan (`PLAN_INPUTS_CHANGED`
    pauses), the live policy must still grant the permissions above
-   (`AUTHORITY_REVOKED` pauses), and the current default branch must contain each
+   (`AUTHORITY_REVOKED` pauses), the audit settings must still be the approved ones
+   (`AUDIT_BACKEND_CHANGED` pauses), and the current default branch must contain each
    prerequisite's merge commit. The run is told that base commit and to deliver
    exactly one PR for the issue.
 2. A completed execution only moves the entry to `awaiting_merge`. The autopilot

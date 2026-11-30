@@ -208,7 +208,8 @@ limits, criteria, autopilot opt-in, expected checks, separate credentials, and
 the live default-branch policy. Its result, with task ids in place of queue
 numbers, is the *execution binding*: queue repository, target, checkout,
 ticket digests, criteria, dependencies, limits, per-run caps, aggregate ledger,
-expected checks, merge method and the policy blob.
+expected checks, merge method, the policy blob and the audit settings (backend,
+resolved model id, login kind, diff ceiling; shown on the `Audit:` line).
 
 You confirm the **approval digest** = SHA-256 of the plan digest and that
 binding, by typing `approve batch <first 12 characters>`:

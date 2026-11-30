@@ -17,7 +17,11 @@ All notable changes to PICO are recorded here. The format follows
   error, tool use, another model or malformed output is a failed attempt. Audit rows record backend,
   version, model, login kind, duration and whether token usage was reported. New
   `tools/audit_backends.py`; additive columns on `delivery_audits`. Claude Code was exercised once
-  for real; the Codex backend only against fakes.
+  for real; the Codex backend only against fakes and is experimental until its smoke test is run.
+  A batch approval now binds the audit backend, resolved model id, login kind and `max_diff_bytes` in
+  its plan digest and shows them in the preview; they are rechecked before dispatch, audit and merge,
+  and a change pauses the batch (`AUDIT_BACKEND_CHANGED`). Batches authorized earlier may run only on
+  `anthropic-api`.
 - Backlog-to-batch planner (#132): `/batch prepare|plan|approve|run|status|pause|resume|cancel` in PICO
   and `pico batch ...` in a terminal. A read-only snapshot of the target's GitHub issues is turned by
   the session lead into a proposal; `tools/batch_planner.py` validates it deterministically against
