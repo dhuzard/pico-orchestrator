@@ -8,6 +8,89 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Added
 
+- Backlog-to-batch planner (#132): `/batch prepare|plan|approve|run|status|pause|resume|cancel` in PICO
+  and `pico batch ...` in a terminal. A read-only snapshot of the target's GitHub issues is turned by
+  the session lead into a proposal; `tools/batch_planner.py` validates it deterministically against
+  `schemas/batch-plan.schema.json` (issues only from the snapshot, limits only tightened, criteria
+  in the source issue's own words, dependency DAG, no duplicate or in-flight work, independent review for
+  split or refined issues) and derives the exact dispatcher queue tickets. One typed confirmation binds
+  the plan and the existing batch planner's dry-run result; `run` creates the tickets idempotently,
+  requires the real batch to equal that binding and hands over to the #130 batch engine. Source and
+  queue issue numbers are separate everywhere and source issues are never closed by the batch. New
+  additive tables `batch_plans` and `batch_plan_tickets`. Deterministic offline tests only; the live
+  pilot in `docs/batch-planner.md` has not been run.
+- Multi-issue delivery batches (#130): `issue_dispatcher.py batch plan|approve|status|pause|resume|cancel`.
+  One terminal confirmation of a digest-bound plan (issues and digests, dependency DAG, limits,
+  expected checks, policy blob) authorizes a bounded batch for one target. Entries launch one at a
+  time through the existing dispatcher, only after every prerequisite PR is verified merged and the
+  default branch contains it. For batch entries only, the autopilot audits the draft, then re-reads
+  `.pi/autonomy.yaml` on the default branch (`mark_pr_ready`, `merge.enabled`,
+  `merge.max_failure_cost`), checks the batch risk ceiling and prerequisites, marks that exact draft
+  ready and merges with the existing gates. Bounded repairs of the same issue and PR, failure policy,
+  time limit, pause/cancel, stable reasons and a final report. New tables `delivery_batches` and
+  `delivery_batch_entries` (additive), activity kind `batch`. Deterministic offline tests only; no
+  live unattended batch has been run.
+- Garden links in notices: optional `notify.garden_url` in `dispatcher.json` (https,
+  no credentials, query or fragment, so never the session token). Telegram notices
+  for `approval_needed`, `audit_failed`, `error`, `delivery_opened` and a
+  `run_finished` that did not complete end with `Garden: <url>`.
+- Activity kind `approval_needed`: with notices configured, the dispatcher reports
+  each valid open `pico:queued` issue without an approval once per issue and digest
+  (an edited issue is announced again; marks in `activity_marks`). It never approves.
+- The Garden page remembers its session token in `localStorage` (per origin) after
+  opening the `#token=` link, so a plain Garden link works; a refused token is
+  forgotten and the page asks for the launch URL again (`viewer/token.js`).
+
+- Opt-in automatic audit and merge of the dispatcher's own delivery PRs
+  (`delivery_autopilot` per target in `dispatcher.json`). Once every expected check
+  passed on the current head, deterministic pre-checks run (diff size; no `.github/`,
+  `.pi/`, `CODEOWNERS`, `.env` or secret-like paths; no fork; approved issue
+  unchanged), then one Anthropic Messages API audit with structured output, the
+  issue, PR text and diff marked untrusted. The pass rule is applied in code. A pass
+  posts the report and merges with `gh pr merge --match-head-commit`; a fail posts
+  the report and shows `audit_failed`. At most three attempts per head SHA. New
+  `delivery_audits` table (additive) and delivery states `auditing` and
+  `audit_failed`. Without the setting nothing changes.
+- Activity log `<state dir>/activity.jsonl` (approvals, finished runs, delivery PRs,
+  audits, merges, deploys), a **Recent activity** Garden panel (`GET /api/activity`)
+  and optional send-only Telegram notices (`notify.telegram_env_file`). New CLI
+  `tools/activity.py emit` for external tools such as the deploy script. Template
+  `deploy/dispatcher.json.template`.
+- Opt-in Garden approval of dispatcher queue issues (`pico watch --approvals
+  --dispatcher-config <file>`), usable from a phone through Tailscale Serve. The
+  terminal `approve` and the Garden call one shared approval core
+  (`record_approval`) and write the same row; the terminal still needs a TTY and
+  the typed digest. The Garden previews each approval and confirms it with an HMAC
+  over issue, digest, target, checkout, mode and login, recomputed on the re-read
+  issue. `--allowed-host` and `--require-tailscale-login` bind remote approvals to
+  a Tailscale login; `--token-file` keeps a 0600 session token across restarts.
+  Previews and attempts are audited in `garden-approvals.jsonl`. No repair, reject or dispatch
+  action. New template `deploy/systemd/pico-garden.service`.
+- A lead process that stops on its model's usage quota or rate limit settles as
+  `MODEL_QUOTA_EXHAUSTED`, not `ORCHESTRATION_OUTCOME_UNRECORDED`, with the provider's
+  reset time when it states one. The dispatcher shows "Retry after <time>";
+  nothing retries automatically (#110).
+- Unavailable GitHub delivery observation is classified (`auth`, `not_found`,
+  `rate_limited`, `gh_too_old`, `gh_missing`, `network`, `invalid_response`,
+  `unexpected`), with a matching next action and one journal line per cause; the
+  `gh` message itself is never kept (#111).
+- Opt-in Garden delivery feedback (`pico watch --feedback`): a delivery card can
+  send a PR comment, or a change request pinned to the observed commit, as the
+  person's own `gh` account. Previewed and confirmed per send, refused when the PR
+  moved, closed or crossed repositories; never approves, merges or starts a model.
+- Opt-in provider HTTP admission for reviewed OpenAI/Anthropic API paths,
+  with shared token/dollar reservations, isolated auth and conservative crash recovery.
+- Paired launch-brief efficiency benchmark with private input snapshots,
+  runtime fingerprints and independent acceptance checks; paid runs remain explicit.
+- Durable post-execution delivery observations, human-review packets and a
+  read-only Garden attention view; explicit single-repair approval preserves
+  original run history and rechecks the parent PR head.
+- Independent headless supervision, execution-wide deadlines, launch briefs,
+  uncertain-launch barriers and opt-in atomic aggregate launch allowances.
+
+- A pinned, offline Claude sandbox compatibility verifier and a dedicated AppArmor
+  profile candidate, with containment checks and explicit deployment/rollback instructions.
+
 - `pico workspace init` builds a workspace manifest: it discovers the Git checkouts below a root, lets
   you select 2 to 64 of them, verifies each read-only on GitHub, previews the manifest with the planner's
   waves and blockers, and writes a new file only after `yes` (or `--spec FILE --approve`). It never
@@ -19,6 +102,15 @@ All notable changes to PICO are recorded here. The format follows
   re-asked. See `docs/workspace-interactive-design.md`.
 
 ### Changed
+
+- Orchestration prompts now close all successful phases after integration and
+  required review before publication, and use run-unique publication branches.
+- Linux worker preflight now checks nested namespace mapping before inference.
+  Incompatible hosts fail closed; the dedicated compatibility candidate requires operator rollout.
+- Worker worktrees must live outside the parent checkout. Integration can bind a
+  verified external checkout, keeps the parent unchanged, and must finish before
+  a phase completes. Direct CLI publication requires `--parent-run-id` and validates
+  integrated content and required review before producing or applying its publication plan.
 
 - Workspace tasks are checked for mutation authorization before launch, and waiting for a human's
   approval is no longer reported as a failure. On scientific-review-four-repo-proposal-v1, two
@@ -78,6 +170,24 @@ All notable changes to PICO are recorded here. The format follows
   promotion authority for the issue dispatcher (#34).
 
 ### Security
+
+- Remote Garden hardening. A request sent to an `--allowed-host` name (Tailscale
+  Serve) now needs exactly one allowed `Tailscale-User-Login` on every endpoint,
+  static files and reads (`/api/runs`, `/api/deliveries`) included, and a remote
+  POST must carry `Origin: https://<that host>`; a loopback `Origin` on a remote
+  `Host` is refused. Delivery feedback now works from the phone, but only with a
+  verified login. Loopback requests are unchanged.
+- `--token-file` must lie inside the PICO state directory (`--state-dir`), which
+  worker sandboxes cannot read; a path elsewhere refuses to start. The template
+  `deploy/systemd/pico-garden.service` uses
+  `~/.local/state/pi-coding-orchestrator/garden-token` and the same `User=` as
+  `pico-dispatcher.service`.
+- Workers can no longer read PICO's configuration directory
+  (`$XDG_CONFIG_HOME/pi-coding-orchestrator`, default `~/.config/pi-coding-orchestrator`:
+  `dispatcher.json`, `provider-api.env`, the queue token).
+- An unavailable delivery observation keeps the evidence gathered before the error
+  (`base`, `rules`, `checks_source`) next to the classified cause; Garden approval
+  previews are audited in `garden-approvals.jsonl` too (stage `preview`, no issue text).
 
 - Mutating Claude workers run in Claude Code's OS sandbox by default (#63, slices 2 to 4).
   Their shell commands may write only in the bound worktree, its git metadata, the temp
@@ -218,6 +328,9 @@ All notable changes to PICO are recorded here. The format follows
   `retry_succeeded`) within the existing bounds.
 
 ### Fixed
+
+- Missing usage records and incomplete prices now hold applicable workspace
+  budget gates; publication intent is persisted before remote side effects.
 
 - A task can be published again after its draft PR was closed without merging (#67). Its branch
   stayed refused with `PUBLICATION_PR_CONFLICT` for good, and the #4 pilot had to delete and recreate a

@@ -23,7 +23,12 @@ and independent reviewers check their work when the policy requires it. PICO
 records what happened as run
 provenance, and Pico Garden shows it in your browser. PICO is a development
 orchestration tool. It does not merge, publish or deploy on its own, and it
-does not judge whether model output is correct.
+does not judge whether model output is correct. The opt-in issue dispatcher can
+audit and merge its own delivery PRs, and deliver a batch of issues after one
+explicit authorization, only where the target's committed policy grants it
+([docs/issue-dispatcher.md](docs/issue-dispatcher.md)). `/batch` prepares such a batch from the
+repository's own GitHub issues for you to review and authorize
+([docs/batch-planner.md](docs/batch-planner.md)).
 
 ```text
  you: /orchestrate <bounded objective>
@@ -79,6 +84,10 @@ PICO runs on Linux and macOS, and on Windows through WSL2. You need:
   schemas, routing semantics, execution plans, provenance and workspaces.
 - [Model and runtime configuration](docs/model-runtime-configuration.md):
   choosing concrete Claude and Codex models for each capacity tier.
+- [Provider request budgets](docs/provider-budget.md): opt-in API request
+  admission with token limits and conservative dollar reservations.
+- [Efficiency benchmark](benchmarks/efficiency/README.md): isolated paired
+  runs with fixed inputs, acceptance checks and explicit measurement coverage.
 - [Task ambiguity and model capacity](docs/ambiguity.md) and
   [evaluating model capacity](docs/model-ambiguity-evaluation.md).
 - [Work modes](docs/work-modes.md): how the lead decomposes mixed work.
@@ -372,7 +381,10 @@ reconciles the record against the live process and provenance, and
 `pico exec cancel` stops the process and closes the run as `EXECUTION_CANCELLED`.
 `--max-duration SECONDS` (or `max_duration_seconds` on a workspace task, with
 a manifest default) caps a child's wall-clock time: it is stopped and its run
-closed `BLOCKED` with `EXECUTION_TIME_LIMIT`. No limit is set by default.
+closed `BLOCKED` with `EXECUTION_TIME_LIMIT`. A separate watchdog enforces the
+deadline without dispatcher polling. An interrupted execution retains its
+original deadline on resume; a terminal run cannot resume. No limit is set by
+default.
 `--max-lead-calls N` (or `max_lead_calls` on a workspace task, a manifest default, or
 `limits.max_lead_calls` in `.pi/autonomy.yaml`) bounds the lead's model calls: the lead is
 warned once at 80% (`lead_calls_warn_at`), limited to `status` and `finish` at the limit,
@@ -401,9 +413,11 @@ current CI state. The action runs only after you confirm, and only if nothing
 changed since the preview. The launch URL carries a one-session token, so open
 the Garden from that URL and keep it private. With `--controls` on, the page
 sends the token on every poll, and the runs, workspace and issues data are
-not served without it. The page keeps the token in memory only, so after a
-reload, or in a second tab, it shows "Open the URL printed at launch"; open
-the full launch URL from the terminal again. Without `--controls` the Garden stays read-only.
+not served without it. The page removes the token from the address bar and
+remembers it in this browser (`localStorage`, per origin), so a reload or a
+later tokenless link works. A token the server refuses (for example after a
+restart created a new one) is forgotten, and the page shows "Open the URL
+printed at launch"; open the full launch URL from the terminal again. Without `--controls` the Garden stays read-only.
 
 The buttons call the same commands as the terminal, so the autonomy policy
 still decides. When **Request PR** is refused because `.pi/autonomy.yaml` does
@@ -442,7 +456,9 @@ ready.
 ### Publish an integrated batch
 
 The parent orchestrator can now publish a reviewed `pico/` branch through
-`tools/github_integration.py --publish`. It checks the target GitHub remote and
+`tools/github_integration.py --publish --parent-run-id <run-id>`. The CLI checks
+the parent run's integrated evidence and required review against the candidate
+commit before publication. It also checks the target GitHub remote and
 `.pi/autonomy.yaml` permissions, then produces a dry-run `plan_hash` covering
 the branch commit, remote state, title, and PR body. Applying that hash pushes
 one explicit branch ref without force and opens a draft PR. A stale plan or
@@ -655,7 +671,7 @@ pico prompt
 
 When running Pi through the helper, the loaded workflow commands are machine-checked against this registry:
 
-<!-- workflow-command-registry --> /initialize /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto
+<!-- workflow-command-registry --> /initialize /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto /batch
 
 ### Choose a command
 
@@ -671,8 +687,9 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | `/plan-implementation <objective>` | Inspect the code and produce an implementation plan. It does not implement unless you explicitly ask. | `/plan-implementation Add bulk metadata editing with undo.` |
 | `/update-agents [scope]` | Improve `AGENTS.md` using verified repository facts. | `/update-agents Document the test and publishing commands.` |
 | `/orchestrate-auto <objective>` | Work through the orchestration protocol within configured authority, stopping at approval boundaries. | `/orchestrate-auto Fix the failing metadata tests and open a PR.` |
+| `/batch prepare\|plan\|approve\|run\|status\|pause\|resume\|cancel` | Turn GitHub issues into a reviewed, authorized delivery batch for the opt-in dispatcher. | `/batch prepare #42 #43 max 6 hours, 2 repairs, medium risk, automatic merge` |
 
-All commands in the table except `/initialize` and `/lookup` use the shared
+All commands in the table except `/initialize`, `/lookup` and `/batch` use the shared
 orchestration protocol. `/audit`, `/audit-backend`, `/audit-frontend`,
 `/quick-audit`, and `/update-agents` have default objectives when called without
 arguments. `/lookup`, `/orchestrate`, `/plan-implementation`, and
@@ -687,10 +704,34 @@ manage mission state; they do not merge PRs or deploy changes:
 | --- | --- |
 | `/deliver <goal>` | Create a mission and start planning. |
 | `/deliver-status [MISSION-ID]` | Show one mission, or list all missions without an ID. |
+| `/deliver-brief MISSION-ID` | Show a bounded, read-only mission and backlog brief for resuming work. |
 | `/deliver-link MISSION-ID BACKLOG-ID` | Link an existing backlog item to a mission. |
 | `/deliver-pause MISSION-ID` | Pause a running mission. |
 | `/deliver-resume MISSION-ID` | Resume a planned or paused mission. |
 | `/deliver-cancel MISSION-ID` | Cancel a mission after interactive confirmation. |
+
+### Deliver several GitHub issues as one authorized batch
+
+With the opt-in [issue dispatcher](docs/issue-dispatcher.md) configured for the
+repository, `/batch` takes you from open issues to a running delivery batch
+without writing queue issues or dispatcher commands:
+
+```text
+/batch prepare #42 #43 #44 max 6 hours, 2 repairs per issue, medium risk, automatic PR and merge
+/batch plan        # selected and excluded issues, order, criteria, risk, limits, blockers
+/batch approve     # type `approve batch <digest prefix>`: the one confirmation
+/batch run         # creates the approved queue tickets and submits the batch
+/batch status      # source issue -> queue ticket -> execution -> PR -> audit -> merge
+```
+
+Preparation is read-only and proposed by the session lead; deterministic code
+validates the proposal (acceptance criteria are the issue's own words, no added
+issues, no widened limits, valid dependencies, no work an open pull request or
+earlier plan already covers) and you authorize the exact plan, shown in full. Execution is the existing dispatcher batch with all its gates. A
+prompt is never authorization. `/batch prepare` without issue numbers proposes
+a batch from the open backlog. The same operations exist as `pico batch ...`
+in a terminal. Details, refusal codes and the not-yet-performed live pilot:
+[docs/batch-planner.md](docs/batch-planner.md).
 
 ### Tips for effective requests
 
@@ -814,7 +855,11 @@ creates durable mission state in `missions/missions.yaml` and queues bounded
 `/orchestrate` planning for the next engineering task. Mission goals that
 contain explicit bullets like `- ORCH-016: Scheduler invoking /orchestrate` can
 be expanded with `python3 tools/mission.py plan-backlog MISSION-001` into a
-validated backlog DAG linked back to the mission. `/deliver-status`,
+validated backlog DAG linked back to the mission. `/deliver-brief MISSION-ID`
+reads stored mission and backlog state into a short JSON brief: it shows at
+most five pending task IDs and counts anything omitted. Use `/deliver-status`
+for the full record. The brief does not check live GitHub or CI state.
+`/deliver-status`,
 `/deliver-link`, `/deliver-pause`, `/deliver-resume`, and `/deliver-cancel`
 are thin command wrappers around `tools/mission.py`; they do not push branches, mutate GitHub,
 mark PRs ready, merge, deploy, or replace the `/orchestrate` execution engine.
@@ -854,7 +899,7 @@ checkpoints. Backend conversation history is never reused.
 | `WAVE_UNDECLARED` | Workers of different tasks would overlap outside one declared wave. |
 | `INTEGRATION_IN_PROGRESS` | A worker launch while the parent integrates a wave. |
 | `WORKER_CONFIG_INVALID` | `PI_ORCHESTRATOR_WORKER_ENV_ALLOW` names an invalid variable, `PI_ORCHESTRATOR_WORKER_SANDBOX` is not unset, `0` or `1`, or the worker sandbox cannot be expressed (the worktree, or a declared cache directory, overlaps a protected path). The worker is not started. |
-| `WORKER_SANDBOX_UNAVAILABLE` | A mutating Claude worker needs the OS sandbox (on by default) and it cannot start: no bubblewrap or socat on Linux, a bubblewrap that cannot create namespaces (for example AppArmor on Ubuntu 24.04+), an unsupported platform, or Claude Code's own `failIfUnavailable` refusal. The worker is not started. Install the prerequisites, or opt out explicitly with `PI_ORCHESTRATOR_WORKER_SANDBOX=0` (recorded on the run). |
+| `WORKER_SANDBOX_UNAVAILABLE` | A mutating Claude worker needs the OS sandbox (on by default) and it cannot start: no bubblewrap, socat or unshare on Linux, a bubblewrap that cannot create or map the tested namespaces (for example AppArmor on Ubuntu 24.04+), an unsupported platform, or Claude Code's own `failIfUnavailable` refusal. The worker is not started. Install the prerequisites, or opt out explicitly with `PI_ORCHESTRATOR_WORKER_SANDBOX=0` (recorded on the run). |
 | `WORKER_SCOPE_VIOLATION` | The parent checkout changed during a worker call. Further workers are blocked; nothing is reverted. |
 | `MUTATION_MODE_MISMATCH` | The `AskClaude` `mode` differs from the routed step's mutation permission. |
 | `WORKER_TIMEOUT` / `WORKER_ABORTED` / `WORKER_OUTPUT_LIMIT` | A `ClaudeWorker` run exceeded `PI_CLAUDE_WORKER_TIMEOUT_MS` (default 30 min), was aborted, or exceeded its output cap; its Claude Code process is killed. |
@@ -872,7 +917,7 @@ Agent. A read-only step gets only Read, Glob, and Grep. `git push`, `gh`,
 `git worktree`, and branch deletion are denied tools; other out-of-scope
 actions rely on the worker contract and the parent-checkout snapshot.
 A mutating Claude worker's shell commands also run in Claude Code's OS sandbox
-by default (bubblewrap and socat on Linux and WSL2, Seatbelt on macOS): they
+by default (bubblewrap, socat and unshare on Linux and WSL2, Seatbelt on macOS): they
 may write only in the bound worktree, its git metadata, the temp directory and
 cache directories the repository declares; they cannot read PICO's state
 directory, `~/.config/gh` or other credential files; and they have no network
@@ -883,7 +928,7 @@ The user's own `~/.claude/settings.json` (`excludedCommands`, `allowWrite`,
 `allowedDomains`) still merges in and can widen the sandbox; PICO records
 which of those keys it sets. Declared cache directories are the user's real
 caches, so a worker can poison them. Without the prerequisites (bubblewrap
-that can create namespaces, socat, Claude Code 2.1.285 or later) the worker
+that can create outer and nested namespaces, socat, unshare, Claude Code 2.1.285 or later) the worker
 fails closed with `WORKER_SANDBOX_UNAVAILABLE`;
 `PI_ORCHESTRATOR_WORKER_SANDBOX=0` is the explicit opt-out and is recorded on
 the run. Codex workers and the lead are not sandboxed by PICO. Details and
@@ -944,6 +989,17 @@ checkpoint output size. Explicit checkpoints remain available through
 `checkpoints/<owner>__<repo>/<run_id>/<seq>.json`. Checkpoint failures do not
 block orchestration. Claude Code and Pi subagent workers manage their own
 context and start fresh.
+
+For a model with a very large context window, Pi's default compaction threshold
+may be too high for typical orchestration runs to reach. A target repository can
+pilot an earlier threshold through Pi's project `.pi/settings.json` using a
+model-specific `compaction.modelOverrides` entry. See
+[the context efficiency pilot](docs/context-efficiency.md) for the measured
+baseline, a reproducible token comparison, and the rollback plan. Use
+`tools/benchmark_metrics.py` for provider-reported input volume including
+cache reads; its separate budget-spend metric intentionally excludes them.
+This is a Pi setting, not a PICO
+worker gate.
 
 Parent provenance (`parent_orchestration.context`) records the baseline, peak
 context and working tokens, Pi compactions, explicit checkpoint references, and per-backend
@@ -1020,11 +1076,12 @@ Known limitations:
 
 - worker token telemetry depends on backend/provider support (`ClaudeWorker`
   and Pi subagents report token usage; `AskClaude` reports duration only);
-- mission and phase token budgets are planned (ORCH-025) and not yet enforced;
-- cost estimation is intentionally absent without a reviewed pricing table;
-  only Claude Code's own `total_cost_usd` is recorded, as
-  `estimated_cost_usd` in `worker_usage`;
-- merge and deploy actions are not autonomous.
+- mission and phase token budgets are planned (ORCH-025); the optional API
+  gateway instead enforces configured task/attempt/day/lifetime request budgets;
+- provider-gateway dollar accounting uses reviewed conservative pricing ceilings,
+  independently of model-reported cost estimates and vendor invoices;
+- deploy is never autonomous; merge is autonomous only for the opt-in dispatcher
+  autopilot and authorized delivery batches, under the target's committed policy.
 
 ## Technical reference
 

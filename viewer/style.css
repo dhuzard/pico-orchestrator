@@ -144,3 +144,53 @@ button.model-cell{border:0;background:none;padding:0;font:inherit;color:#3b878d;
 .setup-page #existing-name { display: block; width: min(100%, 32rem); box-sizing: border-box; padding: .55rem; border: 1px solid #a9a79f; border-radius: 7px; font: inherit; }
 .setup-import-repo { border-top: 1px solid #e5e5df; padding: .7rem 0; overflow-wrap: anywhere; }
 .setup-import-repo p { margin: .25rem 0; }
+/* Post-execution handoff: read-only, exact-commit evidence and human next steps. */
+.delivery-panel {margin-bottom:24px}
+.delivery-filters {display:flex;flex-wrap:wrap;margin-bottom:16px}
+.delivery-card {border-top:1px solid #dce6dd;padding:16px 0;overflow-wrap:anywhere}
+.delivery-heading {display:flex;justify-content:space-between;align-items:start;gap:12px;flex-wrap:wrap}
+.delivery-next {font-size:14px;color:#405342;line-height:1.6}
+.delivery-facts {display:flex;flex-wrap:wrap;gap:8px 18px;font-size:12px;color:#536656}
+.delivery-warning {color:#865e21;font-size:12px;line-height:1.6}
+.delivery-evidence {margin-top:12px;font-size:12px}
+.delivery-evidence summary {cursor:pointer;padding:6px 0}
+.delivery-filters button {min-height:44px}
+.delivery-feedback {margin-top:12px;font-size:12px}
+.delivery-feedback summary {cursor:pointer;padding:6px 0;font-weight:700;color:#486f54}
+.delivery-feedback textarea {display:block;width:100%;min-height:84px;margin:8px 0;border:1px solid #dcdfd4;border-radius:10px;padding:9px;font:inherit;font-size:13px;color:#344139;background:#fff;resize:vertical}
+.delivery-feedback select {margin:0 10px 8px 0;border:1px solid #dcdfd4;border-radius:9px;padding:8px;background:#f9faf7;color:#425548}
+.delivery-feedback button {margin:4px 8px 4px 0;min-height:40px}
+.feedback-preview {border:1px solid #e3e9df;border-radius:12px;background:#f9faf7;padding:10px 14px;margin:8px 0;color:#405342}
+.feedback-quote {margin:8px 0;padding:8px 12px;border-left:3px solid #a7cda7;background:#fff;white-space:pre-wrap}
+.delivery-feedback textarea:focus-visible,.delivery-feedback select:focus-visible{outline:2px solid #438d91;outline-offset:2px}
+.approvals-panel {margin-bottom:24px}
+.approval-card {border-top:1px solid #dce6dd;padding:16px 0;overflow-wrap:anywhere}
+.approval-heading {display:flex;justify-content:space-between;align-items:start;gap:10px;flex-wrap:wrap}
+.approval-title {font-size:15px;color:#405342;line-height:1.4}
+.approval-state.approved {background:#e9f6ec;color:#3f7a51}
+.approval-state.stale,.approval-state.blocked {background:#faeeea;color:#9a5d4d}
+.approval-facts {display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:8px;font-size:13px;color:#536656}
+.approval-details {margin-top:10px;font-size:13px}
+.approval-details summary {cursor:pointer;padding:10px 0;min-height:44px;font-weight:700;color:#486f54}
+.approval-section strong {display:block;margin-top:6px;color:#405342}
+.approval-text {white-space:pre-wrap;margin:4px 0 8px;line-height:1.5;color:#344139}
+.approval-actions {display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+.approval-button {min-height:48px;padding:12px 18px;font-size:14px}
+.approval-button.mutation {border-color:#c99a7f;color:#8a4f33}
+.approval-mode {font-size:16px;margin:0 0 6px}
+.approval-mode strong {font-size:17px}
+.approval-digest {font-family:ui-monospace,monospace;font-size:13px;margin:0 0 12px;overflow-wrap:anywhere}
+.action-dialog {max-height:calc(100dvh - 32px);overflow:auto}
+#action-confirm,#action-cancel {min-height:44px}
+@media(max-width:540px){.approval-actions{flex-direction:column}.approval-button{width:100%}.action-buttons{display:flex;flex-direction:column-reverse;gap:10px}.action-buttons button{width:100%;min-height:48px}}
+.feed-panel {margin-bottom:24px}
+.feed-list {display:flex;flex-direction:column;max-height:520px;overflow:auto}
+.feed-item {display:flex;gap:12px;padding:12px 0;border-top:1px solid #f0f2ed;overflow-wrap:anywhere}
+.feed-icon {height:32px;width:32px;border-radius:10px;background:#edf4ec;display:grid;place-items:center;font-size:16px;flex:none}
+.feed-item.audit_failed .feed-icon,.feed-item.error .feed-icon {background:#faeae4}
+.feed-body {min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}
+.feed-meta {font-size:11px;color:#8a9a8c}
+.feed-title {font-size:14px;color:#405342;line-height:1.4}
+.feed-summary {margin:0;font-size:13px;line-height:1.5;color:#536656}
+.feed-body .pr-link {align-self:flex-start;min-height:36px}
+@media(max-width:540px){.feed-list{max-height:none}.feed-title{font-size:15px}.feed-summary{font-size:14px}}

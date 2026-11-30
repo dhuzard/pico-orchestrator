@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -124,6 +125,23 @@ class _ChainFixture(unittest.TestCase):
 
 
 class LauncherPreflightChainTest(_ChainFixture):
+    def test_interactive_launchers_refuse_configured_budgets_before_pi_or_fetch(self):
+        for script, arguments in (("run-local.sh", [str(self.target)]),
+                                  ("use-latest.sh", ["run", str(self.target)])):
+            for variable in ("PICO_PROVIDER_BUDGET_CONFIG", "PICO_AGGREGATE_BUDGET_LEDGER"):
+                with self.subTest(script=script, variable=variable):
+                    cache = self.base / "unused-cache"
+                    env = self.env(**{variable: str(self.base / "private-config"),
+                                      "PI_CODING_ORCHESTRATOR_HOME": str(cache)})
+                    result = subprocess.run(["bash", str(ROOT / "scripts" / script), *arguments],
+                                            cwd=self.base, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("PROVIDER_BUDGET_UNSUPPORTED", result.stderr)
+                    self.assertIn("pico exec start", result.stderr)
+                    self.assertFalse(self.capture.exists(), "Pi must not start")
+                    self.assertFalse(cache.exists(), "refusal must precede cache fetch")
+        self.assert_no_inference_and_clean_target()
+
     # -- supported chain ----------------------------------------------------
 
     def test_run_local_pin_external_target_route_preflight_ready(self):
@@ -282,6 +300,42 @@ class UseLatestCacheTest(_CacheFixture):
         runtime = Path(path_proc.stdout.strip())
         self.assertEqual(runtime.parent.resolve(), (self.cache / "runtimes").resolve())
         self.assertEqual((runtime / ".pico-runtime").read_text().strip(), self.cache_head())
+
+    def test_runtime_archive_is_complete_before_extraction(self):
+        # Model an extractor that will not consume a producer's trailing bytes.
+        # Requiring a file here avoids a timing-dependent SIGPIPE in git archive.
+        tar = self.bin / "tar"
+        real_tar = shlex.quote(shutil.which("tar"))
+        tar.write_text(f"#!/bin/sh\n[ \"$1\" = '-xf' ] || exit 91\nexec {real_tar} \"$@\"\n")
+        tar.chmod(0o755)
+        proc = self.use_latest("path")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        runtime = Path(proc.stdout.strip())
+        self.assertEqual((runtime / ".pico-runtime").read_text().strip(), self.cache_head())
+        self.assertTrue((runtime / "scripts" / "run-local.sh").is_file())
+        self.assertEqual(list((self.cache / "runtimes").glob(".tmp.*")), [])
+
+    def test_runtime_archive_and_extraction_fail_closed(self):
+        real_git = shlex.quote(shutil.which("git"))
+        for failure in ("archive", "extract"):
+            with self.subTest(failure=failure):
+                if self.cache.exists():
+                    shutil.rmtree(self.cache)
+                git = self.bin / "git"
+                tar = self.bin / "tar"
+                if failure == "archive":
+                    git.write_text(f"#!/bin/sh\n[ \"$3\" != archive ] || exit 92\nexec {real_git} \"$@\"\n")
+                    git.chmod(0o755)
+                else:
+                    git.unlink(missing_ok=True)
+                    tar.write_text("#!/bin/sh\nexit 93\n")
+                    tar.chmod(0o755)
+                proc = self.use_latest("path")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Could not materialize orchestrator runtime", proc.stderr)
+                self.assertEqual(list((self.cache / "runtimes").iterdir()), [])
+                tar.unlink(missing_ok=True)
+                git.unlink(missing_ok=True)
 
     def test_use_latest_pins_and_reaches_ready_from_external_target(self):
         proc = self.use_latest("run", str(self.target), "--repo", "Examplecorp/examplelab")
@@ -665,7 +719,8 @@ class ProjectPinReviewTest(_CacheFixture):
 
     def test_pin_change_from_last_approved_warns_and_update_records_approval(self):
         first = _git("rev-parse", "HEAD", cwd=self.seed)
-        self.assertEqual(self.use_latest("pin", str(self.target)).returncode, 0)
+        pin = self.use_latest("pin", str(self.target))
+        self.assertEqual(pin.returncode, 0, pin.stderr)
         approved = self.run_target()
         self.assertEqual(approved.returncode, 0, approved.stderr)
         self.assertNotIn("warning: project pin", approved.stderr)

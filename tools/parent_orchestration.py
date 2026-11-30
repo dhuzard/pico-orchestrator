@@ -426,6 +426,8 @@ def status(run_id: str, *, repo_root: Path = ROOT, worktree: Path | None = None,
             # Tasks a mutating worker may have written for and that no integrated wave covers yet: a resumed lifecycle
             # refuses to integrate them until their worktrees are bound (and so diff-checked) again.
             "bound_phases": sorted(phase["id"] for phase in parent["phases"] if phase.get("workspace_bound")),
+            # A latched parent-checkout scope check: a resumed lifecycle keeps refusing workers and COMPLETED.
+            "scope_latch": scope_latch(parent),
             "path_floor_phases": sorted(phase["id"] for phase in parent["phases"]
                                         if any(e.get("reason") == PATH_FLOOR_REASON for e in phase.get("escalations") or [])
                                         and phase.get("workspace_bound"))}
@@ -694,6 +696,79 @@ def _worker_sandbox_event(parent: dict, event: dict) -> dict:
     return effective
 
 
+SCOPE_CODES = {"drift": "WORKER_SCOPE_VIOLATION", "unverifiable": "WORKER_SCOPE_UNVERIFIABLE"}
+SCOPE_STAGES = {"before", "after"}
+MAX_SCOPE_CHECKS = 50
+SCOPE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+SCOPE_FIELDS = ("stage", "verdict", "latched", "phase", "task_id", "step_id", "tool", "before_digest", "after_digest",
+                "changed_count", "operation", "suboperation", "error_kind", "exit_code", "signal", "elapsed_ms",
+                "deadline_ms", "timeout_ms")
+
+
+def _scope_check_event(parent: dict, event: dict) -> None:
+    """Record one parent-checkout scope check that failed, written only by the lifecycle extension.
+
+    `drift`: complete before and after digests differ (WORKER_SCOPE_VIOLATION); the checkout changed while a worker
+    call was in flight, and which process changed it is not established. `unverifiable`: a snapshot could not be
+    taken (WORKER_SCOPE_UNVERIFIABLE); nothing is claimed about a change. A `latched` entry (an after-call check)
+    refuses COMPLETED for the rest of the run and is reported by `status` as `scope_latch`; a `before` failure only
+    refused that one call. Metadata only: digests, counts, the failing operation and its exit status and timings;
+    never paths, Git output or file contents.
+    """
+    verdict, stage, latched = event["verdict"], event["stage"], event["latched"]
+    if verdict not in SCOPE_CODES or stage not in SCOPE_STAGES or type(latched) is not bool or (latched and stage != "after"):
+        raise ParentRunError("invalid scope check", error_code="PARENT_EVENT_FIELDS_INVALID")
+
+    def optional(field: str, check) -> Any:
+        value = event.get(field)
+        if value is not None and not check(value):
+            raise ParentRunError(f"invalid scope check {field}", error_code="PARENT_EVENT_FIELDS_INVALID")
+        return value
+
+    def count(value: Any) -> bool:
+        return type(value) is int and 0 <= value <= 10**9
+
+    def token(value: Any) -> bool:
+        return isinstance(value, str) and bool(SCOPE_TOKEN_RE.fullmatch(value))
+
+    def digest(value: Any) -> bool:
+        return isinstance(value, str) and bool(DIGEST_RE.fullmatch(value))
+
+    entry = {"at": _now(), "code": SCOPE_CODES[verdict], "stage": stage, "verdict": verdict, "latched": latched,
+             "phase": optional("phase", lambda value: isinstance(value, str) and bool(ID_RE.fullmatch(value))),
+             "task_id": optional("task_id", lambda value: isinstance(value, str) and bool(ID_RE.fullmatch(value))),
+             "step_id": optional("step_id", lambda value: isinstance(value, str) and bool(ID_RE.fullmatch(value))),
+             "tool": optional("tool", token),
+             "before_digest": optional("before_digest", digest), "after_digest": optional("after_digest", digest),
+             "changed_count": optional("changed_count", count),
+             "operation": optional("operation", token), "suboperation": optional("suboperation", token),
+             "error_kind": optional("error_kind", token),
+             "exit_code": optional("exit_code", lambda value: type(value) is int and -1024 <= value <= 1024),
+             "signal": optional("signal", token),
+             "elapsed_ms": optional("elapsed_ms", count), "deadline_ms": optional("deadline_ms", count),
+             "timeout_ms": optional("timeout_ms", count)}
+    # Drift is two complete digests that differ; unverifiable never carries an after digest.
+    if verdict == "drift" and (entry["before_digest"] is None or entry["after_digest"] is None
+                               or entry["before_digest"] == entry["after_digest"] or entry["error_kind"] is not None):
+        raise ParentRunError("drift needs two different complete digests", error_code="PARENT_EVENT_FIELDS_INVALID")
+    if verdict == "unverifiable" and (entry["after_digest"] is not None or entry["error_kind"] is None):
+        raise ParentRunError("an unverifiable check has a failure and no after digest", error_code="PARENT_EVENT_FIELDS_INVALID")
+    if latched and entry["before_digest"] is None:
+        raise ParentRunError("a latched check compares with a before digest", error_code="PARENT_EVENT_FIELDS_INVALID")
+    checks = parent.setdefault("scope_checks", [])
+    checks.append(entry)
+    if len(checks) > MAX_SCOPE_CHECKS:
+        # Never drop the first latched entry: it is what refuses COMPLETED.
+        first = next((index for index, item in enumerate(checks) if item["latched"]), None)
+        drop = next(index for index in range(len(checks)) if index != first)
+        del checks[drop]
+
+
+def scope_latch(parent: dict) -> str | None:
+    """The blocker of the first latched scope check, or None."""
+    return next((item["code"] for item in parent.get("scope_checks") or [] if item.get("latched")), None)
+
+
 def _failure_event(parent: dict, event: dict) -> None:
     """Record one structured failure of a worker step, written only by the lifecycle extension.
 
@@ -860,7 +935,7 @@ def _usage_event(parent: dict, event: dict) -> None:
     usage["cost_complete"] = usage.get("cost_complete", True) and _event_priced(event, cost)
 
 
-def _clean_integration_snapshot(parent: dict) -> str | None:
+def _clean_integration_snapshot(parent: dict, path: str | None = None) -> str | None:
     """Commit and branch identity only when the entire visible checkout is clean and verifiable.
 
     A dirty or unreadable baseline may still integrate, but cannot be aborted automatically.
@@ -868,7 +943,7 @@ def _clean_integration_snapshot(parent: dict) -> str | None:
     prevent a clean-looking but unfinished merge or rebase from being accepted.
     """
     checkpoint = parent.get("checkpoint") or {}
-    path = checkpoint.get("worktree")
+    path = path or checkpoint.get("worktree")
     if not isinstance(path, str):
         return None
     root = Path(path)
@@ -913,6 +988,8 @@ def _wave_event(parent: dict, event: dict) -> None:
     status = event.get("status")
     if status not in WAVE_EVENT_STATUSES:
         raise ParentRunError("invalid wave status", error_code="PARENT_WAVE_STATUS_INVALID")
+    if "integration_path" in event and status != "integrating":
+        raise ParentRunError("integration path is only accepted at integration start", error_code="INTEGRATION_WORKTREE_INVALID")
     if status in {"integrating", "integrated"}:
         pending = [task_id for task_id in task_ids
                    if any(phase["id"] == task_id and phase.get("escalations")
@@ -933,13 +1010,25 @@ def _wave_event(parent: dict, event: dict) -> None:
         raise ParentRunError("wave tasks conflict with prior event", error_code="PARENT_EVENT_CONFLICT")
     elif wave["status"] == "abandoned" or WAVE_STATUSES.index(status) < WAVE_STATUSES.index(wave["status"]):
         raise ParentRunError("wave cannot move backwards", error_code="PARENT_WAVE_TRANSITION_INVALID")
+    if status == "integrating" and wave["status"] == "integrating" and "integration_path" in event:
+        if event["integration_path"] != wave.get("integration_path"):
+            raise ParentRunError("integration checkout cannot change", error_code="INTEGRATION_WORKTREE_INVALID")
     if status == "abandoned":
-        current = _clean_integration_snapshot(parent)
+        current = _clean_integration_snapshot(parent, wave.get("integration_path"))
         if (wave["status"] != "integrating" or not wave.get("integration_snapshot")
                 or current is None or current != wave["integration_snapshot"]):
             raise ParentRunError("integration checkout cannot be verified as restored", error_code="INTEGRATION_RESTORE_REQUIRED")
     if status == "integrating" and wave["status"] != "integrating":
-        digest = _clean_integration_snapshot(parent)
+        path = event.get("integration_path")
+        if path is not None:
+            target = (parent.get("checkpoint") or {}).get("worktree")
+            if not isinstance(path, str) or not isinstance(target, str):
+                raise ParentRunError("invalid integration worktree", error_code="INTEGRATION_WORKTREE_INVALID")
+            checked = session_scope.worktree(target, path)
+            if not checked.get("ok"):
+                raise ParentRunError("invalid integration worktree", error_code="INTEGRATION_WORKTREE_INVALID")
+            wave["integration_path"] = checked["path"]
+        digest = _clean_integration_snapshot(parent, path)
         if digest is not None:
             wave["integration_snapshot"] = digest
     wave["status"] = status
@@ -1165,6 +1254,32 @@ def _phase(parent: dict, phase_id: str) -> dict:
     return phase
 
 
+def link_publication_child(run_id: str, phase_id: str, child_id: str, *, repo_root: Path = ROOT) -> None:
+    """Link the publication run the trusted adapter started for this parent; idempotent.
+
+    The adapter runs as a subprocess of the lead and holds no lease, so, like
+    step records, this write takes the run lock only. It can add nothing but a
+    child id to an existing phase, and only for a child whose own record names
+    this parent, so the link does not depend on the lead recording a child event.
+    """
+    child_id = _safe(child_id, ID_RE, "child run id")
+    with _run_lock(repo_root, run_id):
+        record = provenance.get_run(repo_root, run_id)
+        if record["outcome"] != "in_progress":
+            raise ParentRunError("parent run is terminal")
+        parent = _parent(record)
+        phase = next((p for p in parent["phases"] if p["id"] == phase_id), None)
+        if phase is None or child_id == run_id:
+            raise ParentRunError("unknown phase or self link")
+        child = provenance.get_run(repo_root, child_id)
+        receipt = (child.get("github_integration") or {}).get("publication_receipt") or {}
+        if receipt.get("parent_run_id") != run_id:
+            raise ParentRunError("child run does not publish for this parent")
+        if child_id not in phase.setdefault("child_run_ids", []):
+            phase["child_run_ids"].append(child_id)
+            provenance.update_parent_orchestration(repo_root, run_id, parent)
+
+
 def record_event(run_id: str, event: dict, *, owner_id: str | None = None, repo_root: Path = ROOT) -> dict:
     with _owned(run_id, owner_id, repo_root):
         return _record_event_unlocked(run_id, event, repo_root=repo_root)
@@ -1183,7 +1298,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         "mutation": {"kind", "github", "code"},
         "context": {"kind", "starting_commit", "baseline_tokens", "context_tokens", "working_tokens", "compaction"},
         "usage": {"kind", "backend", "estimated_cost_usd", *USAGE_COUNTERS},
-        "wave": {"kind", "wave_id", "task_ids", "status"},
+        "wave": {"kind", "wave_id", "task_ids", "status", "integration_path"},
         "concurrency": {"kind", "peak_workers", "active_ms"},
         "spawn": {"kind"},
         "activity": {"kind", "status", "tool", "task_id", "step_id", "subagent_id", "route", "prompt_digest",
@@ -1200,6 +1315,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
                            "policy_commit", "local_drift", "user_settings_widening"},
         "diff_floors": {"kind", "phase", "status", "from_route", "to_route", "capacity_raised", "matches", "head",
                         "route_task_result", "paths", "operation", "base", "wave_id", "path_digests"},
+        "scope_check": {"kind", *SCOPE_FIELDS},
     }
     required = {
         "phase": {"kind", "phase", "status"},
@@ -1223,6 +1339,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         "retry_gate": {"kind", "phase", "step_id", "retry_budget", "source"},
         "worker_sandbox": {"kind", "state", "source"},
         "diff_floors": {"kind", "phase", "status", "matches"},
+        "scope_check": {"kind", "stage", "verdict", "latched"},
     }
     if kind not in allowed or set(event) - allowed[kind]:
         raise ParentRunError("unsupported event or unexpected fields")
@@ -1251,6 +1368,9 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         status = event.get("status")
         if status not in PHASE_STATUSES:
             raise ParentRunError("invalid phase status", error_code="PARENT_PHASE_STATUS_INVALID")
+        if status == "completed" and phase.get("workspace_bound"):
+            raise ParentRunError("integrate the task's wave before completing its phase",
+                                 error_code="PARENT_PHASE_INTEGRATION_REQUIRED")
         if phase["status"] in {"completed", "blocked", "failed", "partial"} and status != phase["status"]:
             raise ParentRunError("phase is already terminal", error_code="PARENT_PHASE_TRANSITION_INVALID")
         phase["status"] = status
@@ -1534,6 +1654,8 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         return {**parent, "worker_sandbox_effective": effective}
     elif kind == "diff_floors":
         _diff_floors_event(parent, event)
+    elif kind == "scope_check":
+        _scope_check_event(parent, event)
     elif kind == "retry_gate":
         gate = _retry_gate_event(parent, event)
         provenance.update_parent_orchestration(repo_root, run_id, parent)
@@ -1585,17 +1707,18 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
 
 
 def finish(run_id: str, status: str, *, blocker_code: str | None = None, owner_id: str | None = None,
-           repo_root: Path = ROOT) -> dict:
+           repo_root: Path = ROOT, lead_stop: dict | None = None) -> dict:
     """Finalize the run as its owner; the explicit outcome releases that owner's lease."""
     with _owned(run_id, owner_id, repo_root) as held:
-        record = _finish_unlocked(run_id, status, blocker_code=blocker_code, repo_root=repo_root)
+        record = _finish_unlocked(run_id, status, blocker_code=blocker_code, repo_root=repo_root,
+                                  lead_stop=lead_stop)
         if record.get("outcome") != "in_progress" and held.lease is not None:
             held.release()
     return record
 
 
 def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = None,
-                     repo_root: Path = ROOT) -> dict:
+                     repo_root: Path = ROOT, lead_stop: dict | None = None) -> dict:
     if status not in STATUSES:
         raise ParentRunError("invalid final status")
     record = provenance.get_run(repo_root, run_id)
@@ -1603,6 +1726,12 @@ def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = Non
     if record["outcome"] != "in_progress":
         return record
     if status == "COMPLETED":
+        latched = scope_latch(parent)
+        if latched:
+            raise ParentRunError("a worker call's parent-checkout check " +
+                                 ("found the checkout changed" if latched == "WORKER_SCOPE_VIOLATION"
+                                  else "could not verify the checkout") + "; finish PARTIAL or BLOCKED",
+                                 error_code=latched)
         phases = parent["phases"]
         unconfirmed = [phase["id"] for phase in phases if phase.get("escalations")
                        and not phase["escalations"][-1].get("confirmed")]
@@ -1646,6 +1775,8 @@ def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = Non
         _reconcile_open(parent, status)
     parent["final_status"] = status
     parent["blocker_code"] = _safe(blocker_code, CODE_RE, "blocker code")
+    if lead_stop is not None:
+        parent["lead_stop"] = lead_stop
     return provenance.finish_run(repo_root, run_id, outcome=status.lower(),
                                  parent_orchestration=parent,
                                  orchestration_metrics=delegation_metrics(record, parent))
@@ -1691,16 +1822,33 @@ def _reconcile_open(parent: dict, status: str) -> None:
         del parent["reconciled"]
 
 
-def settle(run_id: str, *, owner_id: str | None = None, repo_root: Path = ROOT) -> dict:
-    """Fail closed when the agent exits without recording an explicit outcome."""
+# Why the lead process stopped, as classified by the lifecycle extension from the lead model's final error.
+# Only the cause and the provider's reset time are kept, never the provider's text.
+LEAD_STOP_CODES = {"model_quota": "MODEL_QUOTA_EXHAUSTED"}
+RETRY_AFTER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def settle(run_id: str, *, owner_id: str | None = None, repo_root: Path = ROOT,
+           stop_cause: str | None = None, retry_after: str | None = None) -> dict:
+    """Fail closed when the agent exits without recording an explicit outcome.
+
+    A blocker a phase recorded wins. Otherwise a classified lead stop (a quota or rate-limit error of the
+    lead model) gives its own code, and anything else stays ORCHESTRATION_OUTCOME_UNRECORDED. An unknown
+    cause or a malformed reset time is dropped, never allowed to keep the run open.
+    """
     record = provenance.get_run(repo_root, run_id)
     if record["outcome"] != "in_progress":
         return record
     phases = _parent(record)["phases"]
     observed = next((phase["blocker_code"] for phase in reversed(phases)
                      if phase["status"] == "blocked" and phase["blocker_code"]), None)
-    return finish(run_id, "BLOCKED", blocker_code=observed or "ORCHESTRATION_OUTCOME_UNRECORDED",
-                  owner_id=owner_id, repo_root=repo_root)
+    stop_code = LEAD_STOP_CODES.get(stop_cause) if isinstance(stop_cause, str) else None
+    lead_stop = None
+    if observed is None and stop_code is not None:
+        valid = isinstance(retry_after, str) and RETRY_AFTER_RE.fullmatch(retry_after)
+        lead_stop = {"cause": stop_cause, "retry_after": retry_after if valid else None}
+    return finish(run_id, "BLOCKED", blocker_code=observed or stop_code or "ORCHESTRATION_OUTCOME_UNRECORDED",
+                  owner_id=owner_id, repo_root=repo_root, lead_stop=lead_stop)
 
 
 def terminal_response(record: dict, *, repo_root: Path = ROOT) -> dict:
@@ -1775,6 +1923,8 @@ def main() -> int:
     p_settle = sub.add_parser("settle")
     p_settle.add_argument("run_id")
     p_settle.add_argument("--owner", required=True)
+    p_settle.add_argument("--stop-cause", choices=sorted(LEAD_STOP_CODES))
+    p_settle.add_argument("--retry-after")
     p_status = sub.add_parser("status")
     p_status.add_argument("run_id")
     p_status.add_argument("--worktree", type=Path)
@@ -1799,7 +1949,8 @@ def main() -> int:
         elif args.command == "status":
             result = status(args.run_id, worktree=args.worktree, explicit_repo=args.repo)
         else:
-            result = terminal_response(settle(args.run_id, owner_id=args.owner))
+            result = terminal_response(settle(args.run_id, owner_id=args.owner, stop_cause=args.stop_cause,
+                                              retry_after=args.retry_after))
         print(json.dumps(result, sort_keys=True))
         return 0
     except run_lease.LeaseError as exc:
@@ -1837,7 +1988,7 @@ def main() -> int:
                           "operation": args.command, "error_category": type(exc).__name__,
                           "error_code": error_code, "error": detail, "run_id": run_id,
                           "event_kind": event_kind if isinstance(event_kind, str) and
-                            event_kind in {"phase", "worker", "child", "mutation", "context", "usage", "wave", "concurrency", "failure", "retry_gate"} else None,
+                            event_kind in {"phase", "worker", "child", "mutation", "context", "usage", "wave", "concurrency", "failure", "retry_gate", "scope_check"} else None,
                           "lifecycle_state": lifecycle_state, "validation_path": validation_path,
                           "orchestrator_commit": revision, "orchestrator_root": str(ROOT),
                           "resource_path": str(ROOT / ("schemas/run-record.schema.json" if

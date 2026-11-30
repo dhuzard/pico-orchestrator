@@ -7,7 +7,10 @@ of reimplementing their gates. The viewer stays read-only without the flag.
 
 Security model, all fail closed:
 - every request must carry Host 127.0.0.1:<port> or localhost:<port>
-  (DNS-rebinding guard; applied to reads too);
+  (DNS-rebinding guard; applied to reads too), or, for `pico watch --approvals`
+  behind Tailscale Serve, an `--allowed-host` name; such a remote request needs an
+  allowed Tailscale login on every endpoint and a POST from https://<that host>
+  (check_remote_request);
 - an action is a same-origin JSON POST carrying the per-session token, which
   is generated at launch and printed only in the launch URL's fragment;
 - every mutating action is two-step: the first call returns a preview and a
@@ -176,8 +179,93 @@ def _safe_policy_location(path: Path) -> Path:
     return top
 
 
-def host_allowed(host: str | None, port: int) -> bool:
-    return host in {f"127.0.0.1:{port}", f"localhost:{port}"}
+LOGIN_HEADER = "Tailscale-User-Login"
+HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def normalize_allowed_host(name: str) -> str:
+    """A fully qualified HTTPS host name the operator allows in addition to loopback, or ValueError."""
+    value = str(name).strip().lower().rstrip(".")
+    if not HOSTNAME_RE.fullmatch(value):
+        raise ValueError(f"not a fully qualified host name: {name!r}")
+    return value
+
+
+def host_allowed(host: str | None, port: int, allowed_hosts=()) -> bool:
+    """Loopback Host for this port, or an allowed HTTPS name (as proxied by Tailscale Serve, default port 443)."""
+    if host in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+        return True
+    return remote_host(host, allowed_hosts) is not None
+
+
+def remote_host(host: str | None, allowed_hosts=()) -> str | None:
+    """The allowed HTTPS name a request was sent to (Tailscale Serve), or None for a loopback/unknown Host."""
+    if not host or not allowed_hosts:
+        return None
+    name = host.lower()
+    name = name[:-4] if name.endswith(":443") else name
+    return name if name in allowed_hosts else None
+
+
+def tailscale_login(headers, required_logins) -> str:
+    """Exactly one Tailscale-User-Login header naming an allowed login, or ControlError.
+
+    Tailscale Serve sets this header on the requests it proxies and replaces a
+    client-supplied copy, so it names the tailnet user of the requesting device."""
+    values = headers.get_all(LOGIN_HEADER) if hasattr(headers, "get_all") else [headers.get(LOGIN_HEADER)]
+    values = [value for value in values or [] if value is not None]
+    if not required_logins or len(values) != 1 or values[0] not in required_logins:
+        raise ControlError(403, "APPROVAL_IDENTITY_REJECTED",
+                           "this Garden needs a Tailscale login it allows; open it through Tailscale Serve")
+    return values[0]
+
+
+def check_remote_request(headers, method: str, allowed_hosts=(), required_logins=()) -> str | None:
+    """Gate for every request sent to an allowed remote Host (static files and reads included).
+
+    Returns the verified login for a remote request and None for a loopback one, whose
+    checks are unchanged. A remote request needs exactly one allowed Tailscale login, and
+    a remote POST must come from `https://<that same host>`: a loopback Origin is refused."""
+    name = remote_host(headers.get("Host"), allowed_hosts)
+    if name is None:
+        return None
+    login = tailscale_login(headers, required_logins)
+    if method != "GET" and headers.get("Origin") != f"https://{name}":
+        raise ControlError(403, "CONTROL_ORIGIN_REJECTED", "actions must come from this Garden page")
+    return login
+
+
+def origin_allowed(origin: str | None, port: int, allowed_hosts=()) -> bool:
+    return origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"} or \
+        (origin is not None and origin in {f"https://{name}" for name in allowed_hosts})
+
+
+def check_session_token(headers, token: str) -> None:
+    """Constant-time check of the session token sent as X-Pico-Token."""
+    supplied = headers.get("X-Pico-Token") or ""
+    if not hmac.compare_digest(supplied.encode(), token.encode()):
+        raise ControlError(403, "CONTROL_TOKEN_INVALID", "open the Garden from the URL printed at launch")
+
+
+def authorize_json(headers, body: bytes, *, port: int, token: str, allowed_hosts=()) -> dict:
+    """Same-origin, token-bearing, size-bounded JSON object, or ControlError.
+
+    `allowed_hosts` is empty for every existing control; only Garden approvals,
+    which also require a Tailscale identity, accept an HTTPS origin."""
+    if not origin_allowed(headers.get("Origin"), port, allowed_hosts):
+        raise ControlError(403, "CONTROL_ORIGIN_REJECTED", "actions must come from this Garden page")
+    check_session_token(headers, token)
+    if (headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+        raise ControlError(415, "CONTROL_BODY_INVALID", "actions take a JSON body")
+    if len(body) > MAX_BODY:
+        raise ControlError(413, "CONTROL_BODY_INVALID", "request body is too large")
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError as exc:
+        raise ControlError(400, "CONTROL_BODY_INVALID", "request body is not JSON") from exc
+    if not isinstance(data, dict):
+        raise ControlError(400, "CONTROL_BODY_INVALID", "request body must be an object")
+    return data
 
 
 class Controls:
@@ -196,27 +284,10 @@ class Controls:
 
     # -- request checks ----------------------------------------------------
     def check_token(self, headers) -> None:
-        """Constant-time check of the session token sent as X-Pico-Token."""
-        supplied = headers.get("X-Pico-Token") or ""
-        if not hmac.compare_digest(supplied.encode(), self.token.encode()):
-            raise ControlError(403, "CONTROL_TOKEN_INVALID", "open the Garden from the URL printed at launch")
+        check_session_token(headers, self.token)
 
     def authorize(self, headers, body: bytes) -> dict:
-        origin = headers.get("Origin")
-        if origin not in {f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"}:
-            raise ControlError(403, "CONTROL_ORIGIN_REJECTED", "actions must come from this Garden page")
-        self.check_token(headers)
-        if (headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
-            raise ControlError(415, "CONTROL_BODY_INVALID", "actions take a JSON body")
-        if len(body) > MAX_BODY:
-            raise ControlError(413, "CONTROL_BODY_INVALID", "request body is too large")
-        try:
-            data = json.loads(body or b"{}")
-        except ValueError as exc:
-            raise ControlError(400, "CONTROL_BODY_INVALID", "request body is not JSON") from exc
-        if not isinstance(data, dict):
-            raise ControlError(400, "CONTROL_BODY_INVALID", "request body must be an object")
-        return data
+        return authorize_json(headers, body, port=self.port, token=self.token)
 
     # -- read-only panels --------------------------------------------------
     def _record_path(self, workspace_id: str) -> Path:

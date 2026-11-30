@@ -699,20 +699,24 @@ function renderWorkspaceSessions(data) {
 }
 function renderWorkspace(data) { renderWorkspaceOverview(data); renderWorkspaceBoard(data); renderWorkspaceAttention(data); renderWorkspaceTokens(data); renderWorkspaceSessions(data); renderControls(); setStatus(); }
 // Controls (pico watch --controls): every action previews first and runs only after confirmation.
-// The session token arrives in the launch URL's fragment and is kept in memory only.
-const controlState = { token: null, enabled: false, panels: null, fetchedAt: 0 };
+// The session token arrives in the launch URL's fragment; token.js strips it from the address bar
+// and remembers it in this browser, so a tokenless link to the Garden works later.
+const controlState = { token: globalThis.PicoToken.load(), enabled: false, panels: null, fetchedAt: 0 };
 // With controls on, the server also requires the token to read panels and branches.
 const tokenHeaders = () => controlState.token ? { "X-Pico-Token": controlState.token } : {};
-(() => {
-  const match = /(?:^#|&)token=([A-Za-z0-9_-]{20,})/.exec(location.hash);
-  if (match) { controlState.token = match[1]; history.replaceState(null, "", location.pathname); }
-})();
+// A refused token is forgotten here and in storage; the panels then ask for the URL printed at launch.
+function checkToken(data) {
+  if (globalThis.PicoToken.rejected(data) && controlState.token) {
+    globalThis.PicoToken.forget(); controlState.token = null; controlState.enabled = false;
+  }
+  return data;
+}
 async function refreshControls(force = false) {
   if (!force && Date.now() - controlState.fetchedAt < 10000) return;
   controlState.fetchedAt = Date.now();
   try {
     const response = await fetch("/api/controls", { cache: "no-store", headers: tokenHeaders() });
-    const data = await response.json();
+    const data = checkToken(await response.json());
     controlState.panels = data.ok ? data : null;
     controlState.enabled = Boolean(data.ok && data.enabled && controlState.token);
   } catch { controlState.panels = null; controlState.enabled = false; }
@@ -1020,13 +1024,149 @@ async function previewThenRun(action, body) {
   showPreview(action, first, async () => showResult(await postAction({ ...body, confirm: first.confirm })));
 }
 $("action-cancel").addEventListener("click", () => $("action-dialog").close());
-$("action-dialog").addEventListener("close", () => { state.paused = false; refresh(); });
+$("action-dialog").addEventListener("close", () => { state.paused = false; refresh(); refreshApprovals(true); });
 $("workspace-mode").addEventListener("click", () => { history.replaceState(null, "", location.pathname); applyMode(); });
 $("runs-mode").addEventListener("click", () => { location.hash = "runs"; });
 window.addEventListener("hashchange", () => { applyMode(); render(state.label); window.scrollTo({ top: 0 }); });
 
 // Issues change slowly and the server caches gh for a minute, so they are polled every 30 seconds.
 const issueState = { fetchedAt: 0 };
+const deliveryState = { fetchedAt: 0, data: { ok: true, deliveries: [] }, filter: "attention" };
+// pico watch --feedback: a card can send a PR comment or change request; the server previews and binds it first.
+async function sendDeliveryFeedback(payload) {
+  const response = await fetch("/api/delivery-feedback", { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json", ...tokenHeaders() }, body: JSON.stringify(payload) });
+  try { return await response.json(); } catch { return { ok: false, error: "The Garden returned no answer." }; }
+}
+const deliveryFeedback = { send: sendDeliveryFeedback, rerender: () => renderDeliveries() };
+function renderDeliveries() {
+  const data = deliveryState.data;
+  const feedback = Boolean(data.feedback && controlState.token);
+  $("delivery-panel").hidden = state.workspaceMode || (data.ok && !data.deliveries?.length);
+  $("delivery-connection").textContent = data.tokenMissing ? "Session token missing" : !data.ok ? "Connection lost · evidence may be stale" : feedback ? "Observed state · feedback on" : "Observed state · read-only";
+  globalThis.PicoDeliveries.render($("delivery-list"), data, { filter: deliveryState.filter, feedback: feedback ? deliveryFeedback : null });
+}
+document.querySelectorAll("[data-delivery-filter]").forEach(button => {
+  button.addEventListener("click", () => {
+    deliveryState.filter = button.dataset.deliveryFilter;
+    document.querySelectorAll("[data-delivery-filter]").forEach(item => {
+      const selected = item === button;
+      item.classList.toggle("selected", selected); item.setAttribute("aria-pressed", String(selected));
+    });
+    renderDeliveries();
+  });
+});
+async function refreshDeliveries() {
+  if (Date.now() - deliveryState.fetchedAt < 10000) return;
+  deliveryState.fetchedAt = Date.now();
+  try {
+    const response = await fetch("/api/deliveries", { cache: "no-store", headers: tokenHeaders() });
+    if (response.status === 403) {
+      // Started with --feedback (or --controls): reads need the session token from the launch URL.
+      checkToken(await response.json().catch(() => null));
+      deliveryState.data = { ok: false, tokenMissing: true, deliveries: [] };
+    } else {
+      if (!response.ok) throw new Error("Delivery observations unavailable");
+      deliveryState.data = await response.json();
+    }
+  } catch {
+    deliveryState.data = { ...deliveryState.data, ok: false };
+  }
+  // Do not re-render under someone typing feedback: the next poll shows the new data.
+  const active = document.activeElement;
+  if (active && $("delivery-list").contains(active) && (active.tagName === "TEXTAREA" || active.tagName === "SELECT")) return;
+  renderDeliveries();
+}
+// pico watch --approvals: approve dispatcher queue issues. The server previews each approval
+// (exact digest, target, mode, actor) and records it only after the confirmation in the dialog.
+const approvalState = { fetchedAt: 0, data: null, enabled: true };
+async function refreshApprovals(force = false) {
+  if (!approvalState.enabled || (!force && Date.now() - approvalState.fetchedAt < 30000)) return;
+  approvalState.fetchedAt = Date.now();
+  let data;
+  try {
+    const response = await fetch("/api/approvals", { cache: "no-store", headers: tokenHeaders() });
+    data = checkToken(await response.json().catch(() => ({ ok: false, error: "The Garden returned no answer." })));
+    if (response.status === 404 && data.error_code === "APPROVALS_OFF") { approvalState.enabled = false; $("approvals-panel").hidden = true; return; }
+    if (data.error_code === "CONTROL_TOKEN_INVALID") data = { ok: false, tokenMissing: true };
+    else if (data.error_code === "APPROVAL_IDENTITY_REJECTED") data = { ok: false, identityRejected: true, error: data.error };
+  } catch { data = { ok: false, error: "The Garden server did not answer." }; }
+  approvalState.data = data;
+  renderApprovals();
+}
+function renderApprovals() {
+  const data = approvalState.data;
+  if (!data) return;
+  $("approvals-panel").hidden = false;
+  $("approvals-meta").textContent = data.ok ? `Queue ${data.queue} · approving as ${data.actor} · ${data.issues.length} queued` : "";
+  globalThis.PicoApprovals.render($("approvals-list"), data, { onApprove: startApproval });
+}
+async function postApproval(body) {
+  try {
+    const response = await fetch("/api/approvals", { method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json", ...tokenHeaders() }, body: JSON.stringify(body) });
+    return await response.json().catch(() => ({ ok: false, error_code: `HTTP_${response.status}`, error: "No answer from the Garden." }));
+  } catch { return { ok: false, error_code: "CONNECTION_LOST", error: "The Garden server did not answer; nothing was approved." }; }
+}
+function approvalFailure(content, result) {
+  const stale = result.error_code === "CONTROL_PREVIEW_STALE";
+  content.append(el("p", "action-result fail", stale ? "Issue changed, reload." : `Not approved · ${result.error_code || "UNKNOWN"}`));
+  content.append(el("p", "action-note", stale ? "The issue, its target or the mode changed since the preview. Close this dialog, reload the queue and review it again." : (result.error || "")));
+  $("action-confirm").hidden = true;
+}
+async function startApproval(item, mode) {
+  state.paused = true;
+  const content = $("action-content");
+  const confirm = $("action-confirm");
+  $("action-eyebrow").textContent = `APPROVE · QUEUE #${item.number}`;
+  $("action-title").textContent = mode === "local-mutation" ? "Approve with code changes" : "Approve read-only";
+  content.replaceChildren(el("p", "action-note", "Re-reading the issue for a preview…"));
+  confirm.hidden = true; confirm.disabled = false;
+  $("action-dialog").showModal();
+  const first = await postApproval({ issue: item.number, mode });
+  content.replaceChildren();
+  if (!(first.ok && first.stage === "preview")) { approvalFailure(content, first); return; }
+  const p = first.preview;
+  const modeLine = el("p", "approval-mode");
+  modeLine.append(el("span", "", "Mode: "), el("strong", "", p.mode_label));
+  const digestLine = el("p", "approval-digest");
+  digestLine.append(el("span", "", "Digest: "), el("strong", "", p.digest_short), el("span", "", p.digest.slice(12)));
+  content.append(modeLine, digestLine, factList([["Queue issue", `${p.queue} #${p.issue}`], ["Title", p.title], ["Target", p.target],
+    ["Checkout", p.checkout], ["Approved by", p.actor], ["Current state", globalThis.PicoApprovals.stateLabel(p.current_state)]]));
+  content.append(el("p", "action-note", "Objective"), el("pre", "action-pre", p.objective), el("p", "action-note", "Acceptance criteria"), el("pre", "action-pre", p.criteria));
+  if (p.note) content.append(el("p", "action-note", p.note));
+  confirm.textContent = `Approve #${p.issue} ${globalThis.PicoApprovals.MODES[mode]}`;
+  confirm.hidden = false;
+  confirm.onclick = async () => {
+    confirm.disabled = true;
+    content.append(el("p", "action-note", "Recording the approval…"));
+    const result = await postApproval({ issue: item.number, mode, confirm: first.confirm, digest: p.digest });
+    content.replaceChildren();
+    if (result.ok && result.stage === "done") {
+      content.append(el("p", "action-result ok", `Approved #${result.issue} ${globalThis.PicoApprovals.MODES[result.mode]}.`),
+        el("p", "action-note", `Digest ${result.digest_short}, by ${result.actor}. The dispatcher re-reads the issue and starts it on its next poll.`));
+      confirm.hidden = true;
+    } else approvalFailure(content, result);
+    approvalState.fetchedAt = 0;
+  };
+}
+$("approvals-reload").addEventListener("click", () => refreshApprovals(true));
+// pico watch --approvals: recent dispatcher activity (approvals, runs, audits, merges, deploys).
+const feedState = { fetchedAt: 0, enabled: true };
+async function refreshActivity(force = false) {
+  if (!feedState.enabled || (!force && Date.now() - feedState.fetchedAt < 30000)) return;
+  feedState.fetchedAt = Date.now();
+  let data;
+  try {
+    const response = await fetch("/api/activity", { cache: "no-store", headers: tokenHeaders() });
+    data = checkToken(await response.json().catch(() => ({ ok: false, error_code: `HTTP_${response.status}` })));
+    if (response.status === 404 && data.error_code === "ACTIVITY_OFF") { feedState.enabled = false; $("activity-panel").hidden = true; return; }
+    if (data.error_code === "CONTROL_TOKEN_INVALID") data = { ok: false, tokenMissing: true };
+  } catch { data = { ok: false, error: "The Garden server did not answer." }; }
+  $("activity-panel").hidden = false;
+  globalThis.PicoActivity.render($("feed-list"), data);
+}
+$("feed-reload").addEventListener("click", () => refreshActivity(true));
 async function refreshIssues(force = false) {
   if (!force && Date.now() - issueState.fetchedAt < 30000) return;
   issueState.fetchedAt = Date.now();
@@ -1047,12 +1187,16 @@ async function refresh() {
     const response = await fetch("/api/runs", { cache: "no-store", headers: tokenHeaders() });
     // With controls on, every data endpoint needs the session token from the launch URL.
     state.tokenRequired = response.status === 403;
+    if (state.tokenRequired) checkToken(await response.json().catch(() => null));
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     state.runs = data.runs || []; state.healthy = true;
     state.workspaceMode = Boolean(data.workspace_mode); state.workspaceId = data.workspace || null;
     if (state.workspaceMode) { await refreshWorkspace(); await refreshControls(); }
     refreshIssues();  // not awaited: a slow gh call must not hold up the live run view
+    refreshDeliveries();
+    refreshApprovals();
+    refreshActivity();
     applyMode();
     state.label = state.workspaceMode ? `Child runs of workspace ${state.workspaceId || ""}` : data.repository;
     render(state.label);

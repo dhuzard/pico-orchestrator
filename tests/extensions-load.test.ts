@@ -15,14 +15,16 @@ import workflowCommands from "../extensions/workflow-commands.ts";
 const ROOT = join(import.meta.dirname, "..");
 const EXTENSIONS_DIR = join(ROOT, "extensions");
 /** Helper modules imported by extensions; never passed to `pi -e`. */
-const LIBRARY_MODULES = new Set(["claude-backend-adapter.ts", "claude-worker.ts", "context-budget.ts"]);
+const LIBRARY_MODULES = new Set(["batch-commands.ts", "claude-backend-adapter.ts", "claude-worker.ts", "context-budget.ts"]);
 const LAUNCHERS = ["scripts/use-latest.sh", "scripts/run-local.sh"];
+const OPTIONAL_EXTENSIONS = new Set(["provider-budget-guard.ts"]);
 
 const EXPECTED_REGISTRATIONS: Record<string, { tools: string[]; commands: string[]; events: string[] }> = {
   "model-router.ts": { tools: ["route_task"], commands: [], events: [] },
-  "workflow-commands.ts": { tools: [], commands: [...WORKFLOW_COMMANDS], events: [] },
+  "provider-budget-guard.ts": { tools: [], commands: [], events: ["tool_call"] },
+  "workflow-commands.ts": { tools: [], commands: [...WORKFLOW_COMMANDS], events: ["tool_call"] },
   "mission-controller.ts": { tools: [],
-    commands: ["deliver", "deliver-status", "deliver-link", "deliver-pause", "deliver-resume", "deliver-cancel"], events: [] },
+    commands: ["deliver", "deliver-status", "deliver-brief", "deliver-link", "deliver-pause", "deliver-resume", "deliver-cancel"], events: [] },
   "orchestration-lifecycle.ts": { tools: ["ClaudeWorker", "orchestration_record"], commands: [],
     events: ["before_agent_start", "tool_call", "tool_result", "turn_end",
       "session_compact", "session_compact_failed", "agent_before_settle", "session_start", "session_shutdown"] },
@@ -94,13 +96,15 @@ test("canonical launchers load exactly the first-party extension set", () => {
   for (const launcher of LAUNCHERS) {
     const text = readFileSync(join(ROOT, launcher), "utf8");
     const loaded = [...text.matchAll(/-e "\$(?:ORCH_REPO|RUNTIME)\/extensions\/([^"]+)"/g)].map((match) => match[1]).sort();
-    assert.deepEqual(loaded, extensionModules(), `${launcher} must load every extension exactly once`);
+    assert.deepEqual(loaded, extensionModules().filter((name) => !OPTIONAL_EXTENSIONS.has(name)),
+      `${launcher} must load every default extension exactly once`);
     assert.match(text, /PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY/, `${launcher} must pin the Claude backend`);
   }
 });
 
 test("workflow commands never throw and use safe default objectives", async () => {
-  for (const command of WORKFLOW_COMMANDS.filter((name) => name !== "initialize" && name !== "lookup")) {
+  // /batch has its own handler and usage (tests/batch-commands.test.ts).
+  for (const command of WORKFLOW_COMMANDS.filter((name) => name !== "initialize" && name !== "lookup" && name !== "batch")) {
     for (const args of ["", "   ", undefined]) {
       const { pi, recorded } = fakePi();
       workflowCommands(pi);
@@ -140,10 +144,19 @@ test("workflow prompt loads a compact core and points to detailed protocol", () 
   assert.ok(built.ok);
   if (!built.ok) return;
   const full = readFileSync(join(ROOT, "prompts", "orchestrate.md"), "utf8");
+  assert.ok(Buffer.byteLength(built.prompt, "utf8") <= 12_000,
+    "the repeated lead prompt must stay within its context budget");
   assert.ok(built.prompt.length < full.length / 2);
   assert.match(built.prompt, /prompts\/orchestrate\.md/);
   assert.match(built.prompt, /route_task/);
   assert.match(built.prompt, /## Completion/);
+  assert.match(built.prompt, /Pass that worktree's absolute path to `integrate_begin`/);
+  assert.ok(built.prompt.includes('"path":"/absolute/integration-worktree"'));
+  for (const invariant of ["PARENT_ROUTE_RECHECK_REQUIRED", "MUTATION_AUTHORIZATION_REQUIRED",
+    "fresh_context:true", "independent reviewer", "integrate_begin", "--parent-run-id",
+    "BLOCKER, CORRECTNESS, REGRESSION", "orchestration_record"]) {
+    assert.ok(built.prompt.includes(invariant), `missing core orchestration invariant: ${invariant}`);
+  }
 });
 
 test("workflow command failures are reported, not thrown into Pi", async () => {

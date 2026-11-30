@@ -38,6 +38,10 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/setup.js": ("setup.js", "text/javascript; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/issues.js": ("issues.js", "text/javascript; charset=utf-8"),
+          "/deliveries.js": ("deliveries.js", "text/javascript; charset=utf-8"),
+          "/approvals.js": ("approvals.js", "text/javascript; charset=utf-8"),
+          "/activity.js": ("activity.js", "text/javascript; charset=utf-8"),
+          "/token.js": ("token.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8")}
 
 
@@ -515,12 +519,21 @@ class WorkspaceSource:
 
 # With --controls on, every data endpoint needs the session token; the static
 # page, script and stylesheet do not (the token arrives in the URL fragment).
-TOKEN_ENDPOINTS = frozenset({"/api/controls", "/api/branches", "/api/runs", "/api/workspace", "/api/issues"})
+TOKEN_ENDPOINTS = frozenset({"/api/controls", "/api/branches", "/api/runs", "/api/workspace", "/api/issues", "/api/deliveries",
+                             "/api/activity"})
 
 
 def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSource | None = None,
                  controls=None, port: int | None = None, issues: garden_issues.IssuesSource | None = None,
-                 setup: workspace_setup.SetupControls | None = None):
+                 setup: workspace_setup.SetupControls | None = None, dispatcher_state: Path | None = None,
+                 feedback=None, approvals=None, allowed_hosts=(), required_logins=None, activity_path: Path | None = None):
+    if required_logins is None:
+        required_logins = approvals.required_logins if approvals is not None else ()
+    required_logins = frozenset(required_logins)
+    if allowed_hosts and not required_logins:
+        # A remote Host is only ever served to an allowed Tailscale login.
+        raise ValueError("--allowed-host needs --require-tailscale-login")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             if not self.path.startswith("/api/"):
@@ -532,16 +545,23 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
             self.send_header("Cache-Control", "no-store")
             return json.dumps(body).encode()
 
-        def _host_ok(self) -> bool:
-            # DNS-rebinding guard: only this server's own loopback names are served.
+        def _host_ok(self, method: str) -> bool:
+            # DNS-rebinding guard: only this server's own loopback names, and the allowed remote names, are served.
             bound = port if port is not None else self.server.server_address[1]
-            if garden_controls.host_allowed(self.headers.get("Host"), bound):
-                return True
-            payload = self._json(421, {"ok": False, "error_code": "HOST_REJECTED", "error": "unexpected Host header"})
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-            return False
+            if not garden_controls.host_allowed(self.headers.get("Host"), bound, allowed_hosts):
+                payload = self._json(421, {"ok": False, "error_code": "HOST_REJECTED", "error": "unexpected Host header"})
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return False
+            # A remote Host (Tailscale Serve) needs an allowed Tailscale login on EVERY endpoint, static
+            # files and reads included, and a POST from that same https origin; loopback is unchanged.
+            try:
+                garden_controls.check_remote_request(self.headers, method, allowed_hosts, required_logins)
+            except garden_controls.ControlError as exc:
+                self._send(self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail}))
+                return False
+            return True
 
         def _send(self, payload: bytes) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -550,7 +570,7 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
             self.wfile.write(payload)
 
         def do_POST(self):
-            if not self._host_ok():
+            if not self._host_ok("POST"):
                 return
             path = urlsplit(self.path).path
             if path == "/api/setup" and setup is not None:
@@ -568,6 +588,44 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
                 except garden_controls.ControlError as exc:
                     payload = self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail})
                 self._send(payload)
+                return
+            if path == "/api/approvals":
+                if approvals is None:
+                    self._send(self._json(404, {"ok": False, "error_code": "APPROVALS_OFF",
+                                                "error": "start pico watch with --approvals --dispatcher-config <file>"}))
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self._send(self._json(400, {"ok": False, "error_code": "CONTROL_BODY_INVALID"}))
+                    return
+                body = self.rfile.read(min(length, garden_controls.MAX_BODY + 1)) if length else b""
+                try:
+                    payload = self._json(200, approvals.act(*approvals.authorize(self.headers, body)))
+                except garden_controls.ControlError as exc:
+                    payload = self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail})
+                self._send(payload)
+                return
+            if path == "/api/delivery-feedback" and feedback is not None:
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self._send(self._json(400, {"ok": False, "error_code": "CONTROL_BODY_INVALID"}))
+                    return
+                body = self.rfile.read(min(length, garden_controls.MAX_BODY + 1)) if length else b""
+                try:
+                    payload = self._json(200, feedback.act(feedback.authorize(self.headers, body)))
+                except garden_controls.ControlError as exc:
+                    payload = self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail})
+                self._send(payload)
+                return
+            if path == "/api/delivery-feedback":
+                self._send(self._json(404, {"ok": False, "error_code": "FEEDBACK_OFF",
+                                            "error": "start pico watch with --feedback (not with --workspace)"}))
                 return
             if path != "/api/action" or controls is None:
                 self._send(self._json(404, {"ok": False, "error_code": "CONTROLS_OFF",
@@ -594,7 +652,7 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
 
         def _token_ok(self) -> bool:
             # With controls on, every data endpoint needs the session token too (TOKEN_ENDPOINTS).
-            auth = controls or setup
+            auth = controls or setup or feedback or approvals
             if auth is None:
                 return True
             try:
@@ -605,7 +663,7 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
                 return False
 
         def do_GET(self):
-            if not self._host_ok():
+            if not self._host_ok("GET"):
                 return
             parts = urlsplit(self.path)
             path = parts.path
@@ -622,7 +680,31 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
                     payload = self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail})
                 self._send(payload)
                 return
+            if path == "/api/approvals":
+                if approvals is None:
+                    payload = self._json(404, {"ok": False, "error_code": "APPROVALS_OFF",
+                                               "error": "start pico watch with --approvals --dispatcher-config <file>"})
+                else:
+                    try:
+                        payload = self._json(200, approvals.listing(approvals.authorize_read(self.headers)))
+                    except garden_controls.ControlError as exc:
+                        payload = self._json(exc.status, {"ok": False, "error_code": exc.code, "error": exc.detail})
+                self._send(payload)
+                return
+            if path == "/api/activity" and activity_path is None:
+                self._send(self._json(404, {"ok": False, "error_code": "ACTIVITY_OFF",
+                                            "error": "start pico watch with --approvals --dispatcher-config <file>"}))
+                return
             if path in TOKEN_ENDPOINTS and not self._token_ok():
+                return
+            if path == "/api/activity":
+                import activity
+                try:
+                    payload = self._json(200, {"ok": True, "events": activity.recent(activity_path, 50)})
+                except OSError:
+                    payload = self._json(503, {"ok": False, "error_code": "ACTIVITY_UNAVAILABLE",
+                                               "error": "The activity log cannot be read."})
+                self._send(payload)
                 return
             if path == "/api/controls":
                 if workspace is None or workspace.manifest is None:
@@ -652,7 +734,23 @@ def make_handler(directory: Path, repository: str | None, workspace: WorkspaceSo
                         payload = self._json(422, {"ok": False, "error_code": exc.code, "error": "branches unavailable"})
                 self._send(payload)
                 return
-            if path == "/api/runs":
+            if path == "/api/deliveries":
+                import delivery_store
+                try:
+                    rows = delivery_store.list_deliveries(dispatcher_state or directory.parent / "issue-dispatcher.sqlite3")
+                    if repository is not None:
+                        rows = [row for row in rows if str(row.get("repository", "")).casefold() == repository.casefold()]
+                    if workspace is not None:
+                        # Dispatcher deliveries are not workspace-manifest task records.
+                        rows = []
+                    body = {"ok": True, "deliveries": rows}
+                    if feedback is not None and workspace is None:
+                        body["feedback"] = True
+                    payload = self._json(200, body)
+                except (OSError, ValueError):
+                    payload = self._json(503, {"ok": False, "error_code": "DELIVERY_STATE_UNAVAILABLE",
+                                               "error": "Delivery observations are unavailable."})
+            elif path == "/api/runs":
                 if workspace is None:
                     body = {"repository": repository, "workspace_mode": False, "workspace": None,
                             "runs": load_runs(directory, repository)}
@@ -704,17 +802,52 @@ def main() -> None:
     parser.add_argument("--workspace", metavar="ID_OR_MANIFEST",
                         help="Show one workspace across its repositories (workspace id or manifest path)")
     parser.add_argument("--state-dir", type=Path, default=None)
+    parser.add_argument("--dispatcher-state", type=Path, default=None,
+                        help="Read-only dispatcher database for delivery attention (default: state-dir/issue-dispatcher.sqlite3)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--controls", action="store_true",
                         help="with --workspace <manifest>: enable validate, request PR, CI and promote actions")
     parser.add_argument("--setup-root", type=Path, help="Open the workspace setup page for this directory")
+    parser.add_argument("--feedback", action="store_true",
+                        help="let this browser session send PR comments or change requests on observed deliveries, "
+                             "as the account gh is logged in as (not with --workspace)")
+    parser.add_argument("--approvals", action="store_true",
+                        help="let this browser session approve dispatcher queue issues, as "
+                             "`issue_dispatcher.py approve` does (needs --dispatcher-config; not with --workspace)")
+    parser.add_argument("--dispatcher-config", type=Path, metavar="DISPATCHER_JSON",
+                        help="dispatcher configuration read by --approvals (queue, allowlist, state database)")
+    parser.add_argument("--allowed-host", action="append", default=[], metavar="FQDN",
+                        help="also accept this HTTPS host name (for example the Tailscale Serve name) for Host "
+                             "and Origin; repeatable; needs --approvals and --require-tailscale-login")
+    parser.add_argument("--require-tailscale-login", action="append", default=[], metavar="LOGIN",
+                        help="approvals need the Tailscale-User-Login header set by Tailscale Serve to equal "
+                             "this login; repeatable")
+    parser.add_argument("--token-file", type=Path, metavar="PATH",
+                        help="persistent session token (0600 file owned by you, created if missing, inside the "
+                             "PICO state directory so workers cannot read it) instead of a new token per start")
     args = parser.parse_args()
     if args.all and args.repo:
         parser.error("--all and --repo cannot be combined")
     if args.workspace and (args.all or args.repo):
         parser.error("--workspace cannot be combined with --all or --repo")
-    if args.setup_root and (args.workspace or args.all or args.repo or args.controls):
+    if args.setup_root and (args.workspace or args.all or args.repo or args.controls or args.feedback):
         parser.error("--setup-root cannot be combined with workspace, repository or control options")
+    if args.feedback and args.workspace:
+        parser.error("--feedback works on dispatcher deliveries, which are not shown with --workspace")
+    if args.approvals and (args.workspace or args.setup_root):
+        parser.error("--approvals cannot be combined with --workspace or --setup-root")
+    if args.approvals != (args.dispatcher_config is not None):
+        parser.error("--approvals and --dispatcher-config go together")
+    if (args.allowed_host or args.require_tailscale_login) and not args.approvals:
+        parser.error("--allowed-host and --require-tailscale-login only apply to --approvals")
+    if args.allowed_host and not args.require_tailscale_login:
+        parser.error("--allowed-host exposes approvals beyond loopback: add --require-tailscale-login <login>")
+    if args.token_file and not (args.approvals or args.feedback or args.controls):
+        parser.error("--token-file needs --approvals, --feedback or --controls")
+    try:
+        allowed_hosts = tuple(garden_controls.normalize_allowed_host(name) for name in args.allowed_host)
+    except ValueError as exc:
+        parser.error(f"--allowed-host: {exc}")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     default_state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pi-coding-orchestrator"
@@ -752,14 +885,50 @@ def main() -> None:
         os.environ["PI_ORCHESTRATOR_STATE_DIR"] = str(state)
     if args.setup_root and not args.setup_root.is_dir():
         parser.error("--setup-root must be an existing directory")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(directory, repository, workspace, issues=issues))
+    token = None
+    if args.token_file:
+        import garden_approvals
+        try:
+            token = garden_approvals.load_or_create_token(args.token_file, state_dir=state)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--token-file: {exc}")
+    # Always loopback: remote access, if any, is a proxy such as Tailscale Serve in front of this port.
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(
+        directory, repository, workspace, issues=issues, dispatcher_state=args.dispatcher_state))
     setup = workspace_setup.SetupControls(args.setup_root, server.server_port, state=state) if args.setup_root else None
     if setup:
-        server.RequestHandlerClass = make_handler(directory, repository, port=server.server_port, setup=setup)
+        server.RequestHandlerClass = make_handler(directory, repository, port=server.server_port, setup=setup,
+                                                  dispatcher_state=args.dispatcher_state)
+    approvals = None
+    if args.approvals:
+        import garden_approvals
+        import issue_dispatcher
+        try:
+            approvals = garden_approvals.GardenApprovals(
+                server.server_port, args.dispatcher_config, token=token, allowed_hosts=allowed_hosts,
+                required_logins=args.require_tailscale_login, audit_path=state / "garden-approvals.jsonl")
+        except (OSError, ValueError, issue_dispatcher.DispatcherError) as exc:
+            server.server_close()
+            parser.error(f"--approvals: {exc}")
+        token = approvals.token
+    feedback = None
+    if args.feedback:
+        import delivery_feedback
+        feedback = delivery_feedback.DeliveryFeedback(
+            server.server_port, args.dispatcher_state or state / "issue-dispatcher.sqlite3",
+            repository=repository, audit_path=state / "garden-feedback.jsonl", token=token,
+            allowed_hosts=allowed_hosts, required_logins=approvals.required_logins if approvals else ())
+        token = feedback.token
+    if feedback or approvals:
+        server.RequestHandlerClass = make_handler(directory, repository, port=server.server_port, issues=issues,
+                                                  dispatcher_state=args.dispatcher_state, feedback=feedback,
+                                                  approvals=approvals, allowed_hosts=allowed_hosts,
+                                                  activity_path=(Path(approvals.cfg["state"]).parent / "activity.jsonl"
+                                                                 if approvals else None))
     if args.controls:
-        controls = garden_controls.Controls(workspace.manifest, server.server_port, state_dir=state)
+        controls = garden_controls.Controls(workspace.manifest, server.server_port, state_dir=state, token=token)
         server.RequestHandlerClass = make_handler(directory, repository, workspace, controls, server.server_port,
-                                                  issues=issues)
+                                                  issues=issues, dispatcher_state=args.dispatcher_state)
     label = f"workspace {workspace.workspace_id}" if workspace else repository or "all repositories"
     if setup:
         print(f"Pico setup: http://127.0.0.1:{server.server_port}/setup#token={setup.token}  (root {setup.root})", flush=True)
@@ -767,6 +936,20 @@ def main() -> None:
     elif controls:
         print(f"Pico watch: http://127.0.0.1:{server.server_port}/#token={controls.token}  ({label}, controls on)", flush=True)
         print("Keep this URL private: it authorizes actions for this session only.", flush=True)
+    elif feedback or approvals:
+        modes = ", ".join(name for name, on in (("feedback", feedback), ("approvals", approvals)) if on)
+        # A persistent token stays out of logs (a service journal): it is read from its file instead.
+        fragment = "#token=<contents of --token-file>" if args.token_file else f"#token={token}"
+        print(f"Pico watch: http://127.0.0.1:{server.server_port}/{fragment}  ({label}, {modes} on)", flush=True)
+        for name in allowed_hosts:
+            print(f"Remote (through Tailscale Serve): https://{name}/{fragment}", flush=True)
+        if approvals:
+            who = ", ".join(sorted(approvals.required_logins)) or "the local token holder"
+            print(f"Approvals of {approvals.cfg['queue']} queue issues are allowed for: {who}", flush=True)
+        print("Keep this URL private: it lets this session "
+              + ("post to GitHub as your gh account" if feedback else "")
+              + (" and " if feedback and approvals else "")
+              + ("approve queue issues for dispatch" if approvals else "") + ".", flush=True)
     else:
         print(f"Pico watch: http://127.0.0.1:{server.server_port}  ({label})", flush=True)
     print(f"Reading: {state / 'workspaces' if workspace else directory}", flush=True)

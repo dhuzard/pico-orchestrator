@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import { createOrchestrationLifecycle, leaseOwner, leaseProcessState, runJson, scopesOverlap } from "../extensions/orchestration-lifecycle.ts";
+import { classifyLeadStop, createOrchestrationLifecycle, DEFAULT_SNAPSHOT_TIMEOUT_MS, leaseOwner, leaseProcessState, runJson, scopesOverlap,
+  snapshotHelperDeadlineMs, snapshotTimeoutMs } from "../extensions/orchestration-lifecycle.ts";
 import { hostname } from "node:os";
 import { classifyClaudeInvocationError, resolveClaudeBackendModel } from "../extensions/claude-backend-adapter.ts";
 import { buildWorkerEnv, BWRAP_PROBE_ARGS, claudeWorkerArgs, describeDenials, detectWorkerSandbox, inGitDirectory, parseClaudeResult,
@@ -15,6 +17,7 @@ import { buildWorkerEnv, BWRAP_PROBE_ARGS, claudeWorkerArgs, describeDenials, de
 import type { SandboxProbe } from "../extensions/claude-worker.ts";
 
 type Handler = (event: any, context?: any) => Promise<any> | any;
+const labelDigest = (label: string) => createHash("sha256").update(label).digest("hex");
 
 function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk = true,
                  options: { scopeOk?: boolean; worktreeOk?: boolean; worktreeBlocker?: string; entries?: any[];
@@ -30,7 +33,11 @@ function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk
                    diffFloors?: (input: Record<string, unknown>) => Record<string, unknown>;
                    boundPhases?: string[];
                    eventRefusal?: (input: Record<string, unknown>) => Record<string, unknown> | null;
-                   gateRefusal?: (input: Record<string, unknown>) => Record<string, unknown> | null } = {}) {
+                   gateRefusal?: (input: Record<string, unknown>) => Record<string, unknown> | null;
+                   // Snapshot and head operations run for real: runJson -> tools/session_scope.py -> Git.
+                   realScope?: boolean; snapshotTimeoutMs?: number;
+                   // Only to exercise the outer (runJson) timeout: the timeout runJson really gets.
+                   outerTimeoutMs?: number } = {}) {
   const handlers = new Map<string, Handler>();
   const tools = new Map<string, any>();
   const calls: { script: string; args: string[]; input?: Record<string, unknown> }[] = [];
@@ -38,12 +45,16 @@ function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk
   const checkout = { digest: "clean", status: [] as string[], head: "a".repeat(40), heads: {} as Record<string, string> };
   let escalated = false;
   const messages: { message: any; options?: any }[] = [];
-  const command = async (script: string, args: string[], input?: Record<string, unknown>) => {
+  const command = async (script: string, args: string[], input?: Record<string, unknown>, timeoutMs?: number) => {
     calls.push({ script, args, input });
     if (script.endsWith("run_lease.py")) return options.heartbeatResult ?? { ok: true, state: "live" };
+    if (script.endsWith("session_scope.py") && options.realScope && (input?.operation === "snapshot" || input?.operation === "head")) {
+      return runJson(script, args, input, options.outerTimeoutMs ?? timeoutMs);
+    }
     if (script.endsWith("session_scope.py")) {
       if (input?.operation === "head") return { ok: true, head: checkout.heads[String(input.path)] ?? checkout.head };
-      if (input?.operation === "snapshot") return { ok: true, digest: checkout.digest, status: [...checkout.status] };
+      // The real helper returns a complete SHA-256 digest; the fake derives one from the checkout label.
+      if (input?.operation === "snapshot") return { ok: true, digest: labelDigest(checkout.digest), status: [...checkout.status] };
       if (input?.operation === "worktree") return options.worktreeOk === false
         ? { ok: false, blocker_code: options.worktreeBlocker ?? "WORKER_WORKSPACE_INVALID" }
         : { ok: true, blocker_code: null, path: input.path };
@@ -116,7 +127,8 @@ function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk
   } as unknown as ExtensionAPI;
   // The host's real sandbox prerequisites never decide a test: the probe is the fake's (available unless overridden).
   createOrchestrationLifecycle(command, options.clock,
-    options.sandboxProbe ?? (() => ({ available: true, detail: "test probe" })))(pi);
+    options.sandboxProbe ?? (() => ({ available: true, detail: "test probe" })),
+    { snapshotTimeoutMs: options.snapshotTimeoutMs })(pi);
   const parentCalls = (operation: string) =>
     calls.filter((call) => call.script.endsWith("parent_orchestration.py") && call.args[0] === operation);
   const leaseCalls = (operation: string) =>
@@ -654,7 +666,7 @@ test("workers of different tasks overlap only inside a declared wave; integratio
   h.checkout.status = [];
   const ended = await record.execute("e", { action: "integrate_end", wave_id: "w1" });
   assert.equal(ended.details.ok, true);
-  assert.equal(ended.details.result.digest, "merged");
+  assert.equal(ended.details.result.digest, labelDigest("merged"));
   assert.ok(h.calls.some((call) => call.input?.kind === "wave" && call.input.status === "integrated"));
   // Snapshot re-based: the parent's own merge does not latch a scope violation.
   assert.equal(await h.handlers.get("tool_call")!(spawn("a4", "A:codex_reviewer")), undefined);
@@ -1734,10 +1746,10 @@ async function twoTaskRun(mode: "legacy" | "lean") {
       if (task === "A") await interaction("decision", "A", "codex_reviewer", "Review passed; start the next task");
       await lead({ action: "event", event: { kind: "worker", phase: task, step_id: "codex_reviewer",
         status: "completed", model: CODEX_HIGH } });
-      await lead({ action: "event", event: { kind: "phase", phase: task, status: "completed", route: "CODEX_CLAUDE_CODEX" } });
       const wave = mode === "legacy" ? `wave-${task}` : "auto";
       await lead({ action: "integrate_begin", wave_id: wave });
       await lead({ action: "integrate_end", wave_id: wave });
+      await lead({ action: "event", event: { kind: "phase", phase: task, status: "completed", route: "CODEX_CLAUDE_CODEX" } });
     }
     await lead({ action: "finish", status: "COMPLETED" });
     return { h, leadRecordCalls, replayed: replay(eventsOf(h), "COMPLETED") };
@@ -1864,7 +1876,10 @@ const UNDERRATED = { ok: true, blocked: true, blocker_code: "CLASSIFICATION_UNDE
   head: "b".repeat(40), changed_paths: [".github/workflows/release.yml"] };
 const PASSED = { ok: true, blocked: false, blocker_code: null, diff_path_floor_matches: [], changed_paths: ["a/x"] };
 function floorVerdicts(input: Record<string, unknown>): Record<string, unknown> {
-  if (input.operation === "parent") return { ok: true, blocked: false, blocker_code: null, verdicts: [] };
+  if (input.operation === "parent") return { ok: true, blocked: false, blocker_code: null,
+    head: "b".repeat(40), changed_path_count: 1,
+    verdicts: ((input.members ?? []) as { task_id: string }[]).map((member) => ({ task_id: member.task_id,
+      path_digests: [createHash("sha256").update("a/x").digest("hex")] })) };
   const declared = ((input.route_task_result as any)?.classification?.base?.files_or_areas ?? []) as string[];
   if (String(input.worktree) === "/tmp/wt-A" && !declared.includes(".github/workflows/release.yml")) return UNDERRATED;
   return { ...PASSED, ...(String(input.worktree) === "/tmp/wt-A" ? { diff_path_floor_matches: [FLOOR_MATCH] } : {}) };
@@ -1882,6 +1897,68 @@ async function floorRun(options: Record<string, unknown> = {}) {
 }
 const diffChecks = (h: ReturnType<typeof harness>) => h.calls.filter((call) => call.script.endsWith("diff_floor_check.py"));
 const waveStatuses = (h: ReturnType<typeof harness>) => eventsOf(h).filter((item: any) => item.kind === "wave").map((item: any) => item.status);
+
+test("integration checks the selected external checkout and refuses an unchanged head", async () => {
+  let merged = false;
+  const h = await floorRun({ diffFloors: (input: Record<string, unknown>) => input.operation === "parent"
+    ? { ok: true, blocked: false, head: (merged ? "b" : "a").repeat(40), changed_path_count: merged ? 1 : 0,
+        verdicts: [{ task_id: "A", path_digests: ["1653a06856ec14bc20b4e1dcc951d601eda9f17d7af17cfd4a433cfe93a29b04"] }] }
+    : PASSED });
+  const record = h.tools.get("orchestration_record");
+  await routeMutating(h, ["A"]);
+  await record.execute("w", { action: "declare_wave", wave_id: "w1", tasks: [{ task_id: "A", write_scope: ["a/**"] }] });
+  h.checkout.status.push("?? .pi/unrelated");
+  assert.match((await record.execute("dirty", { action: "integrate_begin", wave_id: "w1", path: "/tmp/integration" })).content[0].text, /INTEGRATION_CHECKOUT_DIRTY/);
+  h.checkout.status.length = 0;
+  assert.equal((await record.execute("i", { action: "integrate_begin", wave_id: "w1", path: "/tmp/integration" })).details.ok, true);
+  assert.equal(diffChecks(h).at(-1)!.input?.parent_checkout, "/tmp/integration");
+  h.checkout.digest = "parent-changed";
+  assert.match((await record.execute("changed", { action: "integrate_end", wave_id: "w1" })).content[0].text, /INTEGRATION_PARENT_CHANGED/);
+  h.checkout.digest = "clean";
+  assert.match((await record.execute("e", { action: "integrate_end", wave_id: "w1" })).content[0].text, /INTEGRATION_COMMIT_REQUIRED/);
+  merged = true;
+  assert.equal((await record.execute("e2", { action: "integrate_end", wave_id: "w1" })).details.ok, true);
+  assert.equal(diffChecks(h).at(-1)!.input?.parent_checkout, "/tmp/integration");
+  assert.equal((eventsOf(h).find((e: any) => e.kind === "wave" && e.status === "integrating") as any).integration_path, "/tmp/integration");
+  assert.equal(h.checkout.head, "a".repeat(40));
+});
+
+test("integration refuses to complete worker changes against an unchanged parent checkout", async () => {
+  let committed = false;
+  let included = false;
+  const digest = createHash("sha256").update("a/x").digest("hex");
+  const h = await floorRun({ diffFloors: (input: Record<string, unknown>) => input.operation === "parent"
+    ? { ok: true, blocked: false, head: (committed ? "b" : "a").repeat(40),
+        changed_path_count: committed ? 1 : 0,
+        verdicts: [{ task_id: "A", path_digests: included ? [digest] : [] }] }
+    : PASSED });
+  const record = h.tools.get("orchestration_record");
+  await routeMutating(h, ["A"]);
+  await record.execute("w", { action: "declare_wave", wave_id: "w1", tasks: [{ task_id: "A", write_scope: ["a/**"] }] });
+  assert.equal((await record.execute("b", { action: "integrate_begin", wave_id: "w1" })).details.ok, true);
+  const refused = await record.execute("e", { action: "integrate_end", wave_id: "w1" });
+  assert.equal(refused.details.ok, false);
+  assert.match(refused.content[0].text, /INTEGRATION_COMMIT_REQUIRED/);
+  assert.equal(waveStatuses(h).includes("integrated"), false);
+  committed = true;
+  const incomplete = await record.execute("e2", { action: "integrate_end", wave_id: "w1" });
+  assert.equal(incomplete.details.ok, false);
+  assert.match(incomplete.content[0].text, /INTEGRATION_CHANGES_MISSING/);
+  included = true;
+  assert.equal((await record.execute("e3", { action: "integrate_end", wave_id: "w1" })).details.ok, true);
+  assert.equal((eventsOf(h).filter((e: any) => e.kind === "diff_floors" && e.operation === "parent").at(-1) as any).head,
+    "b".repeat(40));
+});
+
+test("premature phase completion is a recoverable refusal", async () => {
+  const h = await floorRun({ eventRefusal: (event: Record<string, unknown>) =>
+    event.kind === "phase" && event.status === "completed"
+      ? { ok: false, error_code: "PARENT_PHASE_INTEGRATION_REQUIRED" } : null });
+  const record = h.tools.get("orchestration_record");
+  const early = await record.execute("p", { action: "event", event: { kind: "phase", phase: "A", status: "completed" } });
+  assert.match(early.content[0].text, /PARENT_PHASE_INTEGRATION_REQUIRED.*run remains active/);
+  assert.equal((await record.execute("s", { action: "status" })).details.ok, true);
+});
 
 test("integrate_begin checks each bound worktree's diff against path floors and re-routes an underrated task", async () => {
   const h = await floorRun();
@@ -2255,7 +2332,7 @@ test("an unintegrated wave of a mutating task refuses COMPLETED; the contract go
     }
     await record.execute("p", { action: "event", event: { kind: "phase", phase: "A", status: "completed", route: "CODEX_CLAUDE_CODEX" } });
     const refused = replay(eventsOf(h), "COMPLETED");
-    assert.deepEqual(refused.errors.map((error) => error[1]), ["PARENT_WAVE_NOT_INTEGRATED"]);
+    assert.deepEqual(refused.errors.map((error) => error[1]), ["PARENT_PHASE_INTEGRATION_REQUIRED", "PARENT_COMPLETION_INCOMPLETE"]);
     const started = replay(eventsOf(h), null).parent.activity.find((entry: any) => entry.status === "started");
     assert.equal(started.goal, "Find the race in the save path.");
     assert.match(started.prompt_excerpt, /^Context: boilerplate/);
@@ -2264,7 +2341,8 @@ test("an unintegrated wave of a mutating task refuses COMPLETED; the contract go
     // Integrated, it completes.
     await record.execute("i", { action: "integrate_begin", wave_id: "auto" });
     await record.execute("i", { action: "integrate_end", wave_id: "auto" });
-    assert.deepEqual(replay(eventsOf(h), "COMPLETED").errors, []);
+    await record.execute("p2", { action: "event", event: { kind: "phase", phase: "A", status: "completed", route: "CODEX_CLAUDE_CODEX" } });
+    assert.deepEqual(replay(eventsOf(h), "COMPLETED").errors.map((error) => error[1]), ["PARENT_PHASE_INTEGRATION_REQUIRED"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -2426,7 +2504,7 @@ test("work after an integration with its wave write refused still refuses COMPLE
     }
     events.push({ kind: "phase", phase: "A", status: "completed", route: "CODEX_CLAUDE_CODEX" });
     const refused = replay(events, "COMPLETED");
-    assert.deepEqual(refused.errors.map((error) => error[1]), ["PARENT_WAVE_NOT_INTEGRATED"]);
+    assert.deepEqual(refused.errors.map((error) => error[1]), ["PARENT_PHASE_INTEGRATION_REQUIRED", "PARENT_COMPLETION_INCOMPLETE"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -3039,12 +3117,12 @@ test("a sandboxed worker may write only its worktree and declared caches, and re
   for (const path of sandbox.filesystem.allowWrite) assert.ok(!path.startsWith("/state/pico") && !path.startsWith(SANDBOX_CWD));
   assert.deepEqual(sandbox.filesystem.denyWrite, ["/home/u/.cache/pi-coding-orchestrator", "/home/u/.config/pi-coding-orchestrator"]);
   // Reads: the PICO state directory (Garden/lease/provenance), the default state root, the gh config and the rest.
-  for (const path of ["/state/pico", "/home/u/.local/state/pi-coding-orchestrator", "/home/u/.config/gh", "/home/u/.ssh",
-    "/home/u/.git-credentials", "/home/u/.aws", "/home/u/.claude/.credentials.json"]) {
+  for (const path of ["/state/pico", "/home/u/.local/state/pi-coding-orchestrator", "/home/u/.config/pi-coding-orchestrator",
+    "/home/u/.config/gh", "/home/u/.ssh", "/home/u/.git-credentials", "/home/u/.aws", "/home/u/.claude/.credentials.json"]) {
     assert.ok(sandbox.filesystem.denyRead.includes(path), path);
   }
-  assert.equal(sandbox.filesystem.denyRead.length, 2 + SANDBOX_CREDENTIAL_PATHS.length,
-    "the state dir and the XDG state root (no provenance fallback when the state dir is set), then credentials");
+  assert.equal(sandbox.filesystem.denyRead.length, 3 + SANDBOX_CREDENTIAL_PATHS.length,
+    "the state dir, the XDG state root (no provenance fallback when the state dir is set) and the PICO config dir, then credentials");
   for (const path of sandbox.filesystem.denyRead) assert.ok(!SANDBOX_CWD.startsWith(path), path);
   // Network: only the allowlist, denied deterministically instead of a prompt a headless worker cannot answer.
   assert.deepEqual(sandbox.network, { allowedDomains: ["registry.npmjs.org", "*.pythonhosted.org"], strictAllowlist: true });
@@ -3061,7 +3139,11 @@ test("a sandboxed worker may write only its worktree and declared caches, and re
       PI_DISPATCHER_QUEUE_CREDENTIAL_PATH: "/queue/token" } }) as any;
   assert.deepEqual(moved.sandbox.filesystem.allowWrite, ["/xc/pip"]);
   assert.deepEqual(moved.sandbox.filesystem.denyWrite, ["/pico-cache", "/xg/pi-coding-orchestrator"]);
-  for (const path of ["/xs/pi-coding-orchestrator", "/xg/gh", "/ghc", "/queue/token"]) assert.ok(moved.sandbox.filesystem.denyRead.includes(path), path);
+  for (const path of ["/xs/pi-coding-orchestrator", "/xg/pi-coding-orchestrator", "/xg/gh", "/ghc", "/queue/token"]) {
+    assert.ok(moved.sandbox.filesystem.denyRead.includes(path), path);
+  }
+  assert.ok(!moved.sandbox.filesystem.denyRead.includes("/home/u/.config/pi-coding-orchestrator"), "XDG_CONFIG_HOME is honored");
+  assert.ok(moved.permissions.deny.includes("Read(//xg/pi-coding-orchestrator/**)"), "dispatcher.json, provider-api.env, queue token");
   assert.ok(moved.permissions.deny.includes("Read(//queue/token)"));
   assert.ok(moved.permissions.deny.includes("Read(//queue/token/**)"));
   // Without PI_ORCHESTRATOR_STATE_DIR, the state directory is this orchestrator checkout's provenance/.
@@ -3149,19 +3231,28 @@ test("sandbox prerequisites are detected per platform, and an unusable bwrap is 
   const env = { PATH: "/usr/bin:relative:/opt/bin" };
   const probes: { file: string; args: string[]; env: Record<string, string> }[] = [];
   const works = (file: string, args: string[], probeEnv: Record<string, string>) => { probes.push({ file, args, env: probeEnv }); return true; };
-  assert.deepEqual(detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat"]), works),
-    { available: true, detail: "bubblewrap (namespaces probed) and socat" });
+  assert.deepEqual(detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat", "/usr/bin/unshare"]), works),
+    { available: true, detail: "bubblewrap (outer and nested namespaces probed), unshare and socat" });
   // The probe runs the bwrap found on the worker PATH, with only that PATH, and needs the namespaces Claude Code uses.
-  assert.deepEqual(probes, [{ file: "/usr/bin/bwrap", args: [...BWRAP_PROBE_ARGS], env: { PATH: env.PATH } }]);
+  assert.deepEqual(probes, [
+    { file: "/usr/bin/bwrap", args: [...BWRAP_PROBE_ARGS], env: { PATH: env.PATH } },
+    { file: "/usr/bin/bwrap", args: [...BWRAP_PROBE_ARGS.slice(0, -1), "/usr/bin/unshare", "--user", "--map-root-user", "true"], env: { PATH: env.PATH } },
+  ]);
+  let probeCount = 0;
+  const nestedBlocked = detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat", "/usr/bin/unshare"]), () => ++probeCount === 1);
+  assert.equal(nestedBlocked.available, false);
+  assert.match(nestedBlocked.detail, /cannot create and map a nested user namespace/);
+  assert.equal(probeCount, 2);
+  assert.match(detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat"]), works).detail, /^unshare not found/);
   for (const flag of ["--unshare-user", "--unshare-pid", "--unshare-net", "--proc"]) assert.ok(BWRAP_PROBE_ARGS.includes(flag), flag);
   // bwrap installed but blocked (AppArmor user-namespace restriction, a locked-down container): unavailable.
-  const blocked = detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat"]), () => false);
+  const blocked = detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "/opt/bin/socat", "/usr/bin/unshare"]), () => false);
   assert.equal(blocked.available, false);
   assert.match(blocked.detail, /^\/usr\/bin\/bwrap cannot create the sandbox namespaces/);
-  const noSocat = detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "relative/socat"]), works);
+  const noSocat = detectWorkerSandbox(env, "linux", present(["/usr/bin/bwrap", "relative/socat", "/usr/bin/unshare"]), works);
   assert.equal(noSocat.available, false);
   assert.match(noSocat.detail, /^socat not found on the worker PATH/);
-  assert.match(detectWorkerSandbox({}, "linux", present(["/usr/bin/bwrap"]), works).detail, /^bwrap and socat not found/);
+  assert.match(detectWorkerSandbox({}, "linux", present(["/usr/bin/bwrap"]), works).detail, /^bwrap and socat and unshare not found/);
   assert.equal(detectWorkerSandbox({}, "darwin", present(["/usr/bin/sandbox-exec"])).available, true);
   assert.equal(detectWorkerSandbox({}, "darwin", present([])).available, false);
   assert.deepEqual(detectWorkerSandbox(env, "win32", present(["/usr/bin/bwrap", "/opt/bin/socat"]), works),
@@ -3349,4 +3440,387 @@ test("the real Claude Code refuses to start without its sandbox (opt-in: PICO_RE
     assert.equal(outcome.exitCode, 1);
     assert.deepEqual([outcome.usage.input_tokens, outcome.usage.output_tokens], [null, null], "no model call");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("lead quota errors are classified with a plausible reset time and no provider text (#110)", () => {
+  const now = Date.parse("2026-11-18T09:46:00Z");
+  assert.deepEqual(classifyLeadStop("Claude AI usage limit reached|1795017600", now),
+    { cause: "model_quota", retryAfter: "2026-11-18T16:00:00Z" });
+  assert.deepEqual(classifyLeadStop('429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}', now),
+    { cause: "model_quota", retryAfter: null });
+  assert.deepEqual(classifyLeadStop("You exceeded your current quota (insufficient_quota). Try again in 2 hours.", now),
+    { cause: "model_quota", retryAfter: "2026-11-18T11:46:00Z" });
+  assert.deepEqual(classifyLeadStop("Usage limit reached; resets at 2026-11-18T14:46:00+01:00", now),
+    { cause: "model_quota", retryAfter: "2026-11-18T13:46:00Z" });
+  // A reset time in the past or implausibly far ahead is dropped, not trusted.
+  assert.deepEqual(classifyLeadStop("usage limit reached|1700000000", now), { cause: "model_quota", retryAfter: null });
+  assert.deepEqual(classifyLeadStop("quota exceeded, resets at 2027-06-01T00:00:00Z", now), { cause: "model_quota", retryAfter: null });
+  assert.equal(classifyLeadStop("529 overloaded_error: Overloaded", now), null);
+  assert.equal(classifyLeadStop("socket hang up", now), null);
+  assert.equal(classifyLeadStop(undefined, now), null);
+});
+
+test("a lead quota error settles the run as a quota stop; a silent exit does not (#110)", async () => {
+  const now = Date.parse("2026-11-18T09:46:00Z");
+  const quota = { role: "assistant", provider: "anthropic", model: "claude-opus-5-5", timestamp: 1,
+    stopReason: "error", errorMessage: "Claude AI usage limit reached|1795017600", usage: {} };
+  const ok = { ...quota, timestamp: 2, stopReason: "stop", errorMessage: undefined };
+
+  const stopped = harness({ ok: true, status: "READY" }, false, true, { clock: () => now });
+  await startRun(stopped, "/tmp/target");
+  await stopped.handlers.get("message_end")!({ message: quota });
+  await stopped.handlers.get("session_shutdown")!({ reason: "quit" });
+  const settled = stopped.parentCalls("settle");
+  assert.equal(settled.length, 1);
+  assert.deepEqual(settled[0].args.slice(-4), ["--stop-cause", "model_quota", "--retry-after", "2026-11-18T16:00:00Z"]);
+  assert.equal(JSON.stringify(settled[0].args).includes("usage limit"), false);
+
+  const silent = harness({ ok: true, status: "READY" }, false, true, { clock: () => now });
+  await startRun(silent, "/tmp/target");
+  await silent.handlers.get("session_shutdown")!({ reason: "quit" });
+  assert.equal(silent.parentCalls("settle")[0].args.includes("--stop-cause"), false);
+
+  // pi retried and a later call succeeded: the earlier error is not the run's stop cause.
+  const recovered = harness({ ok: true, status: "READY" }, false, true, { clock: () => now });
+  await startRun(recovered, "/tmp/target");
+  await recovered.handlers.get("message_end")!({ message: quota });
+  await recovered.handlers.get("message_end")!({ message: ok });
+  await recovered.handlers.get("session_shutdown")!({ reason: "quit" });
+  assert.equal(recovered.parentCalls("settle")[0].args.includes("--stop-cause"), false);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Parent-checkout snapshot guard, end to end: lifecycle tool_call/tool_result -> real runJson -> tools/session_scope.py
+// -> real Git on a disposable repository. A PATH shim may only delay or fail selected Git subcommands.
+// ---------------------------------------------------------------------------------------------------------------
+const REAL_GIT = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+const GIT_SHIM = `#!/usr/bin/env bash
+args=("$@"); i=0
+while [ $i -lt \${#args[@]} ]; do case "\${args[$i]}" in -C|-c) i=$((i+2));; -*) i=$((i+1));; *) break;; esac; done
+sub="\${args[$i]:-}"
+if [ -n "\${PICO_GIT_SHIM_CONTROL:-}" ] && [ -f "$PICO_GIT_SHIM_CONTROL" ]; then
+  while read -r action name value; do
+    [ "$name" = "$sub" ] || continue
+    case "$action" in delay) sleep "$value";; fail) exit "$value";; esac
+  done < "$PICO_GIT_SHIM_CONTROL"
+fi
+exec "${REAL_GIT}" "$@"
+`;
+
+async function withGitFixture(body: (fx: { repo: string; git: (...args: string[]) => string; shim: (...lines: string[]) => void;
+                                           clear: () => void }) => Promise<void>) {
+  const base = mkdtempSync(join(tmpdir(), "pico-snapshot-guard-"));
+  const repo = join(base, "repo");
+  const shimDir = join(base, "shim");
+  const control = join(base, "control");
+  mkdirSync(repo);
+  mkdirSync(shimDir);
+  writeFileSync(join(shimDir, "git"), GIT_SHIM, { mode: 0o755 });
+  const git = (...args: string[]) => {
+    const result = spawnSync(REAL_GIT, ["-C", repo, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, `git ${args.join(" ")}`);
+    return result.stdout;
+  };
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "tracked.txt"), "base\n");
+  git("add", "tracked.txt");
+  git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base");
+  const saved = { PATH: process.env.PATH, control: process.env.PICO_GIT_SHIM_CONTROL };
+  process.env.PATH = `${shimDir}:${process.env.PATH}`;
+  process.env.PICO_GIT_SHIM_CONTROL = control;
+  try {
+    await body({ repo, git, shim: (...lines) => writeFileSync(control, lines.join("\n") + "\n"),
+      clear: () => rmSync(control, { force: true }) });
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.control === undefined) delete process.env.PICO_GIT_SHIM_CONTROL; else process.env.PICO_GIT_SHIM_CONTROL = saved.control;
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+const workerCall = (id: string) => ({ toolName: "spawn_subagent", toolCallId: id, input: { task: "review" } });
+const workerResult = (id: string) => ({ toolName: "spawn_subagent", toolCallId: id, input: {},
+  content: [{ type: "text", text: "done" }], details: { subagent_id: `sub-${id}` } });
+const scopeChecks = (h: ReturnType<typeof harness>) =>
+  h.parentCalls("event").map((call) => call.input as any).filter((input) => input?.kind === "scope_check");
+const scopePhaseBlocks = (h: ReturnType<typeof harness>) =>
+  h.parentCalls("event").map((call) => call.input as any).filter((input) => input?.kind === "phase" && input.status === "blocked")
+    .map((input) => input.blocker_code);
+
+/** After a latch: no worker, no worktree, no integration, no COMPLETED; PARTIAL still finishes. */
+async function assertLatched(h: ReturnType<typeof harness>, code: string) {
+  const next = await h.handlers.get("tool_call")!(workerCall("after-latch"));
+  assert.equal(next.block, true);
+  assert.match(next.reason, new RegExp(`^${code}:`));
+  assert.equal((await h.handlers.get("tool_call")!({ toolName: "bash", toolCallId: "g", input: { command: "git worktree add ../x" } })).block, true);
+  const record = h.tools.get("orchestration_record");
+  for (const action of ["integrate_begin", "integrate_end"]) {
+    const refused = await record.execute("i", { action, wave_id: "auto" });
+    assert.equal(refused.details.ok, false);
+    assert.match(refused.content[0].text, new RegExp(`^BLOCKED: ${code}:`));
+  }
+  const completed = await record.execute("f", { action: "finish", status: "COMPLETED" });
+  assert.equal(completed.details.ok, false);
+  assert.match(completed.content[0].text, new RegExp(`^BLOCKED: ${code}:`));
+  assert.equal(h.parentCalls("finish").length, 0, "COMPLETED never reaches the recorder");
+  assert.equal((await record.execute("p", { action: "finish", status: "PARTIAL" })).details.ok, true);
+}
+
+function assertMetadataOnly(check: any) {
+  // Closed record: digests, counts, operation names and numbers; never paths or Git text.
+  assert.deepEqual(Object.keys(check).sort(), ["after_digest", "before_digest", "changed_count", "deadline_ms", "elapsed_ms",
+    "error_kind", "exit_code", "kind", "latched", "operation", "phase", "signal", "stage", "step_id", "suboperation",
+    "task_id", "timeout_ms", "tool", "verdict"]);
+  assert.equal(JSON.stringify(check).includes("tracked.txt"), false);
+}
+
+test("snapshot guard: an unchanged but slow parent checkout within the budget passes", async () => {
+  await withGitFixture(async (fx) => {
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 6000 });
+    await startRun(h, fx.repo);
+    fx.shim("delay status 1");
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+    const result = await h.handlers.get("tool_result")!(workerResult("w1"));
+    assert.equal(result, undefined, "no blocker appended");
+    assert.deepEqual(scopeChecks(h), []);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w2")))?.block, true);
+  });
+});
+
+test("snapshot guard: tracked, untracked, staged and index-only changes are drift, without claiming the worker did it", async () => {
+  const cases: [string, (fx: any) => void, ((fx: any) => void)?][] = [
+    ["tracked edit", (fx) => writeFileSync(join(fx.repo, "tracked.txt"), "edit\n")],
+    ["untracked file", (fx) => writeFileSync(join(fx.repo, "new.txt"), "x\n")],
+    ["edit behind an unchanged status line", (fx) => writeFileSync(join(fx.repo, "tracked.txt"), "two\n"),
+      (fx) => writeFileSync(join(fx.repo, "tracked.txt"), "one\n")],
+    ["staged-only change", (fx) => { writeFileSync(join(fx.repo, "tracked.txt"), "two\n"); fx.git("add", "tracked.txt"); },
+      (fx) => { writeFileSync(join(fx.repo, "tracked.txt"), "one\n"); fx.git("add", "tracked.txt"); }],
+    ["index-only flag", (fx) => fx.git("update-index", "--assume-unchanged", "tracked.txt")],
+  ];
+  for (const [name, change, setup] of cases) {
+    await withGitFixture(async (fx) => {
+      setup?.(fx);
+      const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 10_000 });
+      await startRun(h, fx.repo);
+      assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true, name);
+      change(fx);
+      const result = await h.handlers.get("tool_result")!(workerResult("w1"));
+      const text = result.content.at(-1).text;
+      assert.match(text, /^Orchestration blocker: WORKER_SCOPE_VIOLATION\. The parent checkout changed while this worker call was in flight/, name);
+      assert.match(text, /is not established/, name);
+      const [check] = scopeChecks(h);
+      assertMetadataOnly(check);
+      assert.equal(check.verdict, "drift", name);
+      assert.equal(check.latched, true);
+      assert.match(check.before_digest, /^[0-9a-f]{64}$/);
+      assert.match(check.after_digest, /^[0-9a-f]{64}$/);
+      assert.notEqual(check.before_digest, check.after_digest);
+      assert.equal(check.error_kind, null);
+      assert.deepEqual(scopePhaseBlocks(h), ["WORKER_SCOPE_VIOLATION"]);
+      await assertLatched(h, "WORKER_SCOPE_VIOLATION");
+    });
+  }
+});
+
+test("snapshot guard: a post-call snapshot past the helper deadline is unverifiable, with the before digest", async () => {
+  await withGitFixture(async (fx) => {
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 2000 });
+    await startRun(h, fx.repo);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+    fx.shim("delay status 5");
+    const started = performance.now();
+    const result = await h.handlers.get("tool_result")!(workerResult("w1"));
+    assert.ok(performance.now() - started < 4000, "bounded by the snapshot budget, not by the delayed Git");
+    const text = result.content.at(-1).text;
+    assert.match(text, /^Orchestration blocker: WORKER_SCOPE_UNVERIFIABLE\. The parent checkout could not be verified/);
+    assert.match(text, /snapshot\/status Timeout after \d+ ms \(snapshot budget 2000 ms, helper deadline 1600 ms\)/);
+    assert.match(text, /No change is claimed/);
+    assert.doesNotMatch(text, /WORKER_SCOPE_VIOLATION/);
+    const [check] = scopeChecks(h);
+    assertMetadataOnly(check);
+    assert.deepEqual({ verdict: check.verdict, stage: check.stage, latched: check.latched, after: check.after_digest,
+      operation: check.operation, suboperation: check.suboperation, error_kind: check.error_kind,
+      deadline: check.deadline_ms, timeout: check.timeout_ms },
+    { verdict: "unverifiable", stage: "after", latched: true, after: null, operation: "snapshot", suboperation: "status",
+      error_kind: "Timeout", deadline: 1600, timeout: 2000 });
+    assert.match(check.before_digest, /^[0-9a-f]{64}$/);
+    assert.ok(check.elapsed_ms >= 1500 && check.elapsed_ms < 2000, `elapsed ${check.elapsed_ms}`);
+    assert.deepEqual(scopePhaseBlocks(h), ["WORKER_SCOPE_UNVERIFIABLE"]);
+    fx.clear();
+    await assertLatched(h, "WORKER_SCOPE_UNVERIFIABLE");
+  });
+});
+
+test("snapshot guard: failed or malformed Git output blocks as unverifiable and never yields a digest", async () => {
+  for (const [control, suboperation, kind, exit] of [["fail ls-files 128", "index", "NonzeroExit", 128],
+    ["fail status 141", "status", "NonzeroExit", 141], ["fail rev-parse 0", "repository", "MalformedOutput", null]] as const) {
+    await withGitFixture(async (fx) => {
+      const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 10_000 });
+      await startRun(h, fx.repo);
+      assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+      fx.shim(control);
+      const result = await h.handlers.get("tool_result")!(workerResult("w1"));
+      assert.match(result.content.at(-1).text, /^Orchestration blocker: WORKER_SCOPE_UNVERIFIABLE\./, control);
+      const [check] = scopeChecks(h);
+      assertMetadataOnly(check);
+      assert.deepEqual([check.verdict, check.after_digest, check.suboperation, check.error_kind, check.exit_code],
+        ["unverifiable", null, suboperation, kind, exit], control);
+      fx.clear();
+      await assertLatched(h, "WORKER_SCOPE_UNVERIFIABLE");
+    });
+  }
+});
+
+test("snapshot guard: an outer helper timeout is unverifiable, and a later successful check never clears the latch", async () => {
+  await withGitFixture(async (fx) => {
+    // The lifecycle gives the helper a 4 s deadline; runJson really gets 800 ms, so the outer timeout fires first.
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 5000 });
+    await startRun(h, fx.repo);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w2")))?.block, true);
+    const outer = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 5000, outerTimeoutMs: 800 });
+    await startRun(outer, fx.repo);
+    assert.notEqual((await outer.handlers.get("tool_call")!(workerCall("o1")))?.block, true);
+    assert.notEqual((await outer.handlers.get("tool_call")!(workerCall("o2")))?.block, true);
+    fx.shim("delay status 3");
+    const late = await outer.handlers.get("tool_result")!(workerResult("o1"));
+    assert.match(late.content.at(-1).text, /^Orchestration blocker: WORKER_SCOPE_UNVERIFIABLE\..*snapshot\/subprocess Timeout/);
+    const [check] = scopeChecks(outer);
+    assert.deepEqual([check.suboperation, check.error_kind, check.after_digest], ["subprocess", "Timeout", null]);
+    // The killed helper's Git would have finished by now; nothing it could print reaches the lifecycle.
+    fx.clear();
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    assert.equal(await outer.handlers.get("tool_result")!(workerResult("o2")), undefined, "the concurrent worker's own check passes");
+    assert.equal(scopeChecks(outer).length, 1);
+    await assertLatched(outer, "WORKER_SCOPE_UNVERIFIABLE");
+    // Same repository, same moment, normal budget: the checkout itself is unchanged.
+    assert.equal(await h.handlers.get("tool_result")!(workerResult("w1")), undefined);
+    assert.equal(await h.handlers.get("tool_result")!(workerResult("w2")), undefined);
+  });
+});
+
+test("snapshot guard: the original 30 s budget with a 31 s post-call snapshot is unverifiable, not a violation", async () => {
+  // Pinned c5ed3e1/8df57a1: runJson's generic 30 s timeout labelled this `preflight` Timeout, snapshot() discarded it,
+  // and the post comparison reported WORKER_SCOPE_VIOLATION (unattributed changes) for an unchanged checkout.
+  await withGitFixture(async (fx) => {
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 30_000 });
+    await startRun(h, fx.repo);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+    fx.shim("delay status 31");
+    const result = await h.handlers.get("tool_result")!(workerResult("w1"));
+    const text = result.content.at(-1).text;
+    assert.match(text, /^Orchestration blocker: WORKER_SCOPE_UNVERIFIABLE\./);
+    assert.doesNotMatch(text, /unattributed changes|WORKER_SCOPE_VIOLATION/);
+    const [check] = scopeChecks(h);
+    assert.deepEqual([check.verdict, check.suboperation, check.error_kind, check.timeout_ms, check.deadline_ms],
+      ["unverifiable", "status", "Timeout", 30_000, 24_000]);
+    assert.ok(check.elapsed_ms >= 23_500 && check.elapsed_ms < 30_000, `elapsed ${check.elapsed_ms}`);
+  });
+});
+
+test("snapshot guard: a failed pre-call snapshot refuses only that call and does not latch", async () => {
+  await withGitFixture(async (fx) => {
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 10_000 });
+    await startRun(h, fx.repo);
+    fx.shim("fail status 128");
+    const refused = await h.handlers.get("tool_call")!(workerCall("w1"));
+    assert.equal(refused.block, true);
+    assert.match(refused.reason, /^WORKER_SCOPE_UNVERIFIABLE: could not snapshot the parent checkout before the worker call \(snapshot\/status NonzeroExit exit 128 .*the worker was not started/);
+    const [check] = scopeChecks(h);
+    assert.deepEqual([check.stage, check.latched, check.before_digest], ["before", false, null]);
+    assert.deepEqual(scopePhaseBlocks(h), []);
+    fx.clear();
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w2")))?.block, true);
+  });
+});
+
+test("snapshot guard: a worker call that never reports a result is still checked at turn end", async () => {
+  await withGitFixture(async (fx) => {
+    const h = harness({ ok: true, status: "READY" }, false, true, { realScope: true, snapshotTimeoutMs: 10_000 });
+    await startRun(h, fx.repo);
+    assert.notEqual((await h.handlers.get("tool_call")!(workerCall("w1")))?.block, true);
+    writeFileSync(join(fx.repo, "tracked.txt"), "edit\n");
+    await h.handlers.get("turn_end")!({}, { cwd: fx.repo, ui: { notify() {} }, getContextUsage: () => undefined });
+    assert.equal(scopeChecks(h)[0]?.verdict, "drift");
+    await assertLatched(h, "WORKER_SCOPE_VIOLATION");
+  });
+});
+
+test("snapshot guard: a resumed run keeps a recorded latch", async () => {
+  const cwd = process.cwd();
+  const entries: any[] = [{ type: "custom", customType: "pi-orchestration-parent-v1",
+    data: { run_id: "parent-test", session_id: "session-a", target_cwd: cwd, active: true } }];
+  const h = harness({ ok: true, status: "READY" }, false, true, { entries,
+    resumeResult: { run_id: "parent-test", status: "IN_PROGRESS", reroute_phases: [], bound_phases: [],
+      scope_latch: "WORKER_SCOPE_UNVERIFIABLE" } });
+  await h.handlers.get("session_start")!({ reason: "startup" }, { cwd,
+    sessionManager: { getSessionId: () => "session-a", getBranch: () => entries } });
+  const refused = await h.handlers.get("tool_call")!(workerCall("w1"));
+  assert.match(refused.reason, /^WORKER_SCOPE_UNVERIFIABLE: .*recorded in this run before it was resumed/);
+  const completed = await h.tools.get("orchestration_record").execute("f", { action: "finish", status: "COMPLETED" });
+  assert.match(completed.content[0].text, /^BLOCKED: WORKER_SCOPE_UNVERIFIABLE:/);
+});
+
+test("runJson: a timeout kills the helper's process group, and a late completion is ignored", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pico-runjson-"));
+  try {
+    const script = join(dir, "late.py");
+    const pidFile = join(dir, "child.pid");
+    writeFileSync(script, [
+      "import json, subprocess, sys, time",
+      "child = subprocess.Popen(['sleep', '30'])",
+      `open(${JSON.stringify(pidFile)}, 'w').write(str(child.pid))`,
+      "sys.stderr.write('x' * (1 << 20)); sys.stderr.flush()",
+      "time.sleep(1.5)",
+      "print(json.dumps({'ok': True, 'late': True}))",
+    ].join("\n"));
+    const result = await runJson(script, [], { operation: "snapshot", path: dir }, 500);
+    assert.deepEqual([result.ok, result.operation, result.error_category, result.timeout_ms],
+      [false, "snapshot", "Timeout", 500], "the operation comes from stdin when there are no arguments");
+    assert.ok(typeof result.elapsed_ms === "number" && (result.elapsed_ms as number) >= 500);
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    let state = "gone";
+    try { state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ")[0]; } catch { /* gone */ }
+    assert.ok(state === "gone" || state === "Z", `descendant state ${state}`);
+    assert.equal(result.late, undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("runJson: malformed output, nonzero exit, spawn failure and a stderr flood are typed failures without text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pico-runjson-"));
+  try {
+    const write = (name: string, body: string) => { const path = join(dir, name); writeFileSync(path, body); return path; };
+    const crash = await runJson(write("exit.py", "raise SystemExit(7)"), [], { operation: "snapshot" }, 5000);
+    assert.equal(crash.error_category, "NonzeroExit");
+    assert.equal(crash.exit_code, 7);
+    const malformed = await runJson(write("bad.py", "print('not json SECRET')\n"), [], { operation: "snapshot" }, 5000);
+    assert.equal(malformed.error_category, "MalformedOutput");
+    assert.equal(JSON.stringify(malformed).includes("SECRET"), false);
+    assert.equal((await runJson(write("array.py", "print('[1]')\n"), [], {}, 5000)).error_category, "MalformedOutput");
+    const nonzero = await runJson(write("exit.py", "import sys\nprint('{\"ok\": true}')\nsys.exit(3)\n"), ["status"], undefined, 5000);
+    assert.deepEqual([nonzero.error_category, nonzero.exit_code, nonzero.operation], ["NonzeroExit", 3, "status"]);
+    const flooded = await runJson(write("flood.py", "import sys, json\nsys.stderr.write('e' * (4 << 20))\nprint(json.dumps({'ok': True}))\n"),
+      [], {}, 10_000);
+    assert.deepEqual(flooded, { ok: true });
+    const saved = process.env.PI_ROUTER_PYTHON;
+    process.env.PI_ROUTER_PYTHON = join(dir, "missing-python");
+    try {
+      const spawnFailure = await runJson(join(dir, "bad.py"), [], {}, 5000);
+      assert.deepEqual([spawnFailure.error_category, spawnFailure.errno], ["SpawnError", "ENOENT"]);
+    } finally {
+      if (saved === undefined) delete process.env.PI_ROUTER_PYTHON; else process.env.PI_ROUTER_PYTHON = saved;
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("snapshot budget: explicit option, bounded env override, default, and helper deadline headroom", () => {
+  assert.equal(DEFAULT_SNAPSHOT_TIMEOUT_MS, 120_000);
+  assert.ok(DEFAULT_SNAPSHOT_TIMEOUT_MS > 30_000, "separate from the generic 30 s helper timeout");
+  assert.equal(snapshotTimeoutMs(5000, {}), 5000);
+  assert.throws(() => snapshotTimeoutMs(10, {}), RangeError);
+  assert.equal(snapshotTimeoutMs(undefined, { PI_ORCHESTRATION_SNAPSHOT_TIMEOUT_MS: "240000" }), 240_000);
+  assert.equal(snapshotTimeoutMs(undefined, { PI_ORCHESTRATION_SNAPSHOT_TIMEOUT_MS: "5" }), DEFAULT_SNAPSHOT_TIMEOUT_MS);
+  assert.equal(snapshotTimeoutMs(undefined, {}), DEFAULT_SNAPSHOT_TIMEOUT_MS);
+  assert.deepEqual([1000, 2000, 30_000, 120_000].map(snapshotHelperDeadlineMs), [750, 1600, 24_000, 110_000]);
 });

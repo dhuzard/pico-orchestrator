@@ -137,6 +137,40 @@ class IntegrationTest(unittest.TestCase):
     def write(self, proposals):
         self.proposals.write_text(json.dumps(proposals))
 
+    def test_parent_publication_evidence_covers_exact_integrated_content(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.worktree), *args], text=True).strip()
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        (self.worktree / "doc.txt").write_text("integrated\n")
+        git("add", "doc.txt")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "change")
+        head = git("rev-parse", "HEAD")
+        check = {"operation": "parent", "status": "passed", "route_epoch": 0, "route": "CLAUDE",
+                 "wave_id": "w", "base": base, "head": head,
+                 "path_digests": [hashlib.sha256(b"doc.txt").hexdigest()]}
+        phase = {"id": "task", "status": "completed", "route": "CLAUDE",
+                 "routing": {"assignments": [{"step_id": "worker"}]},
+                 "workers": [{"step_id": "worker", "status": "completed"}], "diff_floor_checks": [check]}
+        record = {"outcome": "in_progress", "parent_orchestration": {"target_repository": "owner/repo",
+                  "phases": [phase], "waves": [{"id": "w", "status": "integrated", "task_ids": ["task"]}]}}
+        with patch.object(provenance, "get_run", return_value=record):
+            gi._require_parent_evidence(self.records, "run-a", self.worktree, "owner/repo", base, head)
+            for mutation in (lambda current: current["parent_orchestration"]["phases"][0].update(status="in_progress"),
+                             lambda current: current["parent_orchestration"].update(target_repository="other/repo"),
+                             lambda current: current["parent_orchestration"]["phases"][0]["diff_floor_checks"][0].update(head=base)):
+                saved = json.loads(json.dumps(record))
+                mutation(record)
+                with self.assertRaises(gi.IntegrationError) as exc:
+                    gi._require_parent_evidence(self.records, "run-a", self.worktree, "owner/repo", base, head)
+                self.assertEqual(exc.exception.code, "PUBLICATION_INTEGRATION_REQUIRED")
+                record.clear(); record.update(saved)
+            (self.worktree / "doc.txt").write_text("changed after review\n")
+            git("add", "doc.txt")
+            git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "drift")
+            with self.assertRaises(gi.IntegrationError):
+                gi._require_parent_evidence(self.records, "run-a", self.worktree, "owner/repo", base, git("rev-parse", "HEAD"))
+
     def run_batch(self, **kwargs):
         if kwargs.get("apply") and "expected_plan_hash" not in kwargs:
             preview = gi.execute(worktree=self.worktree, proposal_file=self.proposals, adapter=self.fake,
@@ -195,12 +229,125 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(stale["mutations_applied"], 0)
         must_not_create.assert_not_called()
 
+    def publish_for_parent(self, parent_run_id, commit):
+        """Dry-run then apply one publication for a parent; integration evidence is covered by its own test."""
+        body = Path(self.tmp.name) / "linked-body.md"
+        body.write_text("Refs #401\n")
+        api = FakeGithubApi()
+        policy = (ROOT / "templates/autonomy.yaml").read_text().replace("push_branch: false", "push_branch: true").replace("create_pr: false", "create_pr: true")
+        state = {"remote": "origin", "commit": commit, "remote_commit": None,
+                 "base_commit": api.merge("Examplecorp/examplelab", policy), "existing_pr": None}
+        real_run = subprocess.run
+        def git_run(argv, **kwargs):
+            if len(argv) > 3 and argv[3] == "push":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return real_run(argv, **kwargs)
+        common = dict(worktree=self.worktree, base="main", head="pico/linked", title="Linked", body_file=body,
+                      adapter=api, provenance_root=self.records, parent_run_id=parent_run_id)
+        with patch.object(gi, "_publication_state", return_value=state), \
+             patch.object(gi, "_branch", side_effect=lambda _worktree, name, **_kwargs: name), \
+             patch.object(gi, "_require_parent_evidence", return_value="task"), \
+             patch.object(gi.subprocess, "run", side_effect=git_run), \
+             patch.object(api, "create_pr", return_value={"number": 25}, create=True):
+            preview = gi.publish(**common)
+            self.assertEqual(preview["status"], "DRY_RUN")
+            self.assertIsNone(preview["parent_linked"])
+            return gi.publish(**common, apply=True, expected_plan_hash=preview["plan_hash"])
+
+    def test_applied_publication_links_itself_to_the_parent_for_delivery_observation(self):
+        # A headless lead that publishes and finishes without recording a child event (pilot run on 13fb575).
+        import delivery_observer
+        import parent_orchestration as po
+        self.remote("https://github.com/Examplecorp/examplelab.git")
+        commit = "a" * 40
+        with po.ParentRun(worktree=self.worktree, repo_root=self.records) as parent:
+            run_id = parent.run_id
+            parent.event({"kind": "phase", "phase": "task", "status": "in_progress"})
+            before = provenance.get_run(self.records, run_id)["parent_orchestration"]["phases"][0]["child_run_ids"]
+            self.assertEqual(before, [])
+            applied = self.publish_for_parent(run_id, commit)
+            self.assertEqual((applied["status"], applied["pr"], applied["parent_linked"]), ("COMPLETED", 25, True))
+            parent.event({"kind": "phase", "phase": "task", "status": "completed"})
+            parent.finish("COMPLETED")
+        record = provenance.get_run(self.records, run_id)
+        self.assertEqual(record["parent_orchestration"]["phases"][0]["child_run_ids"], [applied["run_id"]])
+        trace = provenance.run_path(self.records, run_id)
+        observed = delivery_observer.publication({"run": {"run_id": run_id, "trace_path": str(trace)}},
+                                                 "Examplecorp/examplelab")
+        self.assertEqual(observed[:2], ("observed", 25))
+        # Only a publication whose own receipt names this parent can be linked, and only to a known phase.
+        other = provenance.start_run(self.records, backlog_id=None, github_issue=None, user_objective="unrelated",
+                                     route_task_result=None, starting_commit=None)
+        with po.ParentRun(worktree=self.worktree, repo_root=self.records) as second:
+            second.event({"kind": "phase", "phase": "task", "status": "in_progress"})
+            for phase, child in (("task", other["run_id"]), ("task", applied["run_id"]), ("missing", applied["run_id"])):
+                with self.assertRaises(po.ParentRunError):
+                    po.link_publication_child(second.run_id, phase, child, repo_root=self.records)
+            second.finish("BLOCKED", blocker_code="TEST_DONE")
+
+    def test_publication_for_a_terminal_parent_still_applies_and_reports_the_missing_link(self):
+        import parent_orchestration as po
+        self.remote("https://github.com/Examplecorp/examplelab.git")
+        with po.ParentRun(worktree=self.worktree, repo_root=self.records) as parent:
+            run_id = parent.run_id
+            parent.event({"kind": "phase", "phase": "task", "status": "completed"})
+            parent.finish("COMPLETED")
+        with patch("sys.stderr") as stderr:
+            applied = self.publish_for_parent(run_id, "b" * 40)
+        self.assertEqual((applied["status"], applied["pr"], applied["parent_linked"]), ("COMPLETED", 25, False))
+        self.assertIn("could not be linked", "".join(call.args[0] for call in stderr.write.call_args_list))
+        self.assertEqual(provenance.get_run(self.records, run_id)["parent_orchestration"]["phases"][0]["child_run_ids"], [])
+
     def test_https_ssh_and_explicit_resolution(self):
         self.remote("https://github.com/Examplecorp/examplelab.git")
         self.assertEqual(gi.resolve_target(self.worktree), "Examplecorp/examplelab")
         self.assertEqual(gi.resolve_target(self.worktree, "Examplecorp/examplelab"), "Examplecorp/examplelab")
         subprocess.run(["git", "-C", str(self.worktree), "remote", "set-url", "origin", "git@github.com:Examplecorp/examplelab.git"], check=True)
         self.assertEqual(gi.resolve_target(self.worktree), "Examplecorp/examplelab")
+
+    def test_publication_intent_survives_crash_before_remote_receipt(self):
+        self.remote("https://github.com/Examplecorp/examplelab.git")
+        body = Path(self.tmp.name) / "receipt-body.md"
+        body.write_text("Refs #401\n")
+        api = FakeGithubApi()
+        policy = (ROOT / "templates/autonomy.yaml").read_text().replace("push_branch: false", "push_branch: true").replace("create_pr: false", "create_pr: true")
+        base = api.merge("Examplecorp/examplelab", policy)
+        state = {"remote": "origin", "commit": "a" * 40, "remote_commit": None,
+                 "base_commit": base, "existing_pr": None}
+        real_run = subprocess.run
+        def latest_intent(stage):
+            matches = [r for r in provenance.list_runs(self.records)
+                       if (r.get("github_integration") or {}).get("publication_receipt", {}).get("stage") == stage]
+            self.assertEqual(len(matches), 1)
+            receipt = matches[0]["github_integration"]["publication_receipt"]
+            self.assertEqual(receipt["commit"], state["commit"])
+            self.assertEqual(receipt["head"], "pico/receipt-test")
+            self.assertEqual(matches[0]["outcome"], "in_progress")
+        for crash in ("push", "pr"):
+            with self.subTest(crash=crash):
+                # Isolate the attempt's provenance directory, retaining its state after the simulated crash.
+                if crash == "pr":
+                    self.records = self.records.parent / "second-receipt-attempt"
+                    (self.records / "schemas").mkdir(parents=True)
+                    shutil.copy(ROOT / "schemas/run-record.schema.json", self.records / "schemas/run-record.schema.json")
+                def run(argv, _crash=crash, **kwargs):
+                    if len(argv) > 3 and argv[3] == "push":
+                        latest_intent("push_intent")
+                        if _crash == "push":
+                            raise SystemExit("process died after remote side effect")
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    return real_run(argv, **kwargs)
+                def create(*args, **kwargs):
+                    latest_intent("pr_intent")
+                    raise SystemExit("process died after PR creation")
+                with patch.object(gi, "_publication_state", return_value=state), \
+                        patch.object(gi, "_branch", side_effect=lambda _path, name, **_kwargs: name):
+                    preview = gi.publish(worktree=self.worktree, base="main", head="pico/receipt-test", title="Receipt test", body_file=body, adapter=api, provenance_root=self.records)
+                    with patch.object(gi.subprocess, "run", side_effect=run), \
+                            patch.object(api, "create_pr", side_effect=create, create=True):
+                        with self.assertRaises(SystemExit):
+                            gi.publish(worktree=self.worktree, base="main", head="pico/receipt-test", title="Receipt test", body_file=body, adapter=api, provenance_root=self.records, apply=True, expected_plan_hash=preview["plan_hash"])
+                latest_intent("push_intent" if crash == "push" else "pr_intent")
 
     def test_missing_ambiguous_and_conflicting_remotes_fail_closed(self):
         with self.assertRaises(gi.IntegrationError) as error:

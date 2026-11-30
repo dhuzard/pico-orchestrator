@@ -29,6 +29,7 @@ concern:
 | `schemas/project-routing.schema.json` | The shape of allowed project-local constraints (`.pi/routing.yaml`). |
 | `tools/routing_engine.py` | The single implementation of the evaluator: safe YAML loading, schema validation, match-expression evaluation, precedence/fallback selection, risk-floor overrides, the no-downgrade override algorithm, execution-plan schema/semantic validation, primary-intent derivation, plan materialization, post-route capacity assignment, and backend-binding resolution. Imported by the static validator and the runtime adapter -- never reimplemented. |
 | `prompts/orchestrate.md` | The operational protocol an orchestrating agent follows. It mirrors (never redefines) the schema's required field list and the policy's routes/fallback/review categories, executes a returned `execution_plan` generically via `backend_bindings`, and instructs the agent to call the `route_task` tool rather than select routes or interpret backend/model names itself. |
+| `schemas/batch-plan.schema.json` | The prepared delivery batch contract (version 1) and, in `$defs.proposal`, what a planning model may write. `tools/batch_planner.py` is its only validator; it adds no route logic. |
 | `tests/routing-cases.yaml` | Fixtures for the deterministic evaluator, consumed by both the static validator and the runtime tests. |
 | `templates/project-routing.yaml` | A safe, constraints-only example for a new project's `.pi/routing.yaml`. |
 
@@ -411,15 +412,22 @@ path_floors:
   files_or_areas and call route_task again`; the run is not blocked. Adding
   the floored paths to `files_or_areas` makes `route_task` apply the same
   floors before the run, which confirms it.
-- **After integration.** `integrate_begin` records the parent's HEAD. At
-  `integrate_end` the tool checks the parent checkout's own change since then
+- **After integration.** `integrate_begin` records the selected integration
+  checkout's HEAD (the parent by default, or a verified external linked worktree
+  supplied as `path`). At `integrate_end` the tool checks that checkout's change since then
   (committed, working tree and untracked) against every member's route
   result: what was actually merged, including a branch merged from elsewhere
   or the lead's own edits. A path only another member's checked worktree
-  changed is left to that member. An underrated merge is recorded and
+  changed is left to that member. If a checked worker changed files, the
+  selected checkout must advance to a commit containing every checked path;
+  an unchanged parent checkout cannot complete the wave merely because a
+  separate worker or integration branch has a commit. An underrated merge is recorded and
   re-routed the same way, and the integration does not end: restore the
-  parent checkout to the recorded HEAD, call `integrate_abort`, run the new
+  integration checkout to the recorded HEAD, call `integrate_abort`, run the new
   route's workers in a fresh wave, then integrate again.
+  When using an external integration checkout, the parent must stay unchanged
+  throughout integration. Worker diffs are compared against the selected
+  integration checkout so previously integrated stacked waves are not recounted.
 - **Limit.** A phase may record at most 8 escalations of any reason
   (`MAX_ESCALATIONS_PER_PHASE`). Past it a lead escalation or an underrated
   diff is refused with `PARENT_ESCALATION_LIMIT`: nothing changes and nothing
@@ -564,10 +572,22 @@ The parent runs independent tasks in waves. Each task declares a write scope
 
 | Action | Effect | Blockers |
 | --- | --- | --- |
-| `bind_workspace {task_id?, step_id, path}` | Binds a mutating step of a task to its linked worktree (`task_id` may be omitted when one task is routed). A worktree inside a `.git` directory is refused: Claude Code denies every edit there, even in `acceptEdits` mode. | `WORKER_WORKSPACE_INVALID`, `WORKER_WORKSPACE_PROTECTED_PATH`, `WORKER_TASK_UNATTRIBUTED` |
+| `bind_workspace {task_id?, step_id, path}` | Binds a mutating step to its external linked worktree (`task_id` may be omitted when one task is routed). Worktrees inside `.git` or inside the target checkout are refused. | `WORKER_WORKSPACE_INVALID`, `WORKER_WORKSPACE_PROTECTED_PATH`, `WORKER_WORKSPACE_NESTED`, `WORKER_TASK_UNATTRIBUTED` |
 | `declare_wave {wave_id, tasks:[{task_id, write_scope}]}` | Declares routed tasks that may run concurrently; recorded as a `wave` event. | `WAVE_SCOPE_OVERLAP`, `WAVE_SCOPE_INVALID`, `WAVE_LIMIT_EXCEEDED`, `WAVE_TASK_UNROUTED`, `WAVE_WORKERS_IN_FLIGHT`, `AUTONOMY_POLICY_INVALID` |
-| `integrate_begin {wave_id}` | Starts integration; worker launches are refused until it ends. | `WAVE_UNKNOWN`, `INTEGRATION_WORKERS_IN_FLIGHT` |
-| `integrate_end {wave_id}` | Re-bases the parent-checkout snapshot after the parent's merges and closes the wave. | `INTEGRATION_NOT_STARTED`, `WORKER_SCOPE_UNVERIFIABLE` |
+| `integrate_begin {wave_id, path?}` | Starts integration in the parent or a verified external linked worktree; worker launches are refused until it ends. | `WAVE_UNKNOWN`, `INTEGRATION_WORKERS_IN_FLIGHT`, `INTEGRATION_WORKTREE_INVALID` |
+| `integrate_end {wave_id}` | Validates the selected checkout's committed changes and closes the wave; the parent must remain unchanged when integration is external. | `INTEGRATION_NOT_STARTED`, `WORKER_SCOPE_UNVERIFIABLE` |
+
+The recorder's tool schema retains its full action union for local validation and
+also derives root `properties` and common `required` fields from those same branches.
+Pi 1.3's non-strict Anthropic adapter otherwise drops a root `anyOf` and exposes an
+empty object schema to the model. Nested event schemas remain objects: send
+`{"action":"event","event":{"kind":"phase","phase":"<task id>","status":"completed"}}`,
+with no JSON-string encoding of `event`. Provider-visible properties do not replace
+the local per-action requirements or the integration and completion checks.
+Because this adapter strips the root union, action-dependent required combinations
+remain local checks; the tool description also states them for the caller.
+`tests/orchestration-tool-schema.test.ts` captures the actual native adapter payload
+before transport and checks both this shape and rejection of malformed calls.
 
 A routed task started while no worker runs and no wave is declared gets its own implicit single-task wave
 (`auto-<hex>-<task>`); it is never grown and never lets tasks overlap: only an explicit `declare_wave` does, after its
@@ -694,7 +714,7 @@ and every Claude worker, read-only reviewers included, also gets
 | `sandbox.allowUnsandboxedCommands` | `false` | Claude Code ignores `dangerouslyDisableSandbox`, so a blocked command is never retried outside the sandbox. From `--settings` this also makes the sandbox "admin-required": a repository's `.claude/settings.json` can no longer add `excludedCommands`, `allowWrite`, `allowedDomains` or other widening entries. |
 | `sandbox.filesystem.allowWrite` | the declared cache directories, if any | Writes beyond Claude Code's defaults (the working directory, which is the bound worktree, and a per-user temp directory that `$TMPDIR` points to). For a linked worktree Claude Code also allows writes to the repository's shared `.git`, except `hooks/` and `config`. |
 | `sandbox.filesystem.denyWrite` | PICO's launcher cache (`$PI_CODING_ORCHESTRATOR_HOME`, else `$XDG_CACHE_HOME/pi-coding-orchestrator`) and `$XDG_CONFIG_HOME/pi-coding-orchestrator` | The code PICO runs and its user configuration are never writable. |
-| `sandbox.filesystem.denyRead` | the PICO state directory (`$PI_ORCHESTRATOR_STATE_DIR`, else this checkout's `provenance/`), `$PI_CODING_ORCHESTRATOR_STATE_DIR`, `$XDG_STATE_HOME/pi-coding-orchestrator`, and credential locations: `~/.config/gh` (and `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`), `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.config/hub`, `~/.claude/.credentials.json`; each path that is a symlink is denied at its resolved location too | Sandboxed commands cannot read run records, leases, checkpoints or these credentials. Claude Code's own process (outside the sandbox) still reads its login. |
+| `sandbox.filesystem.denyRead` | the PICO state directory (`$PI_ORCHESTRATOR_STATE_DIR`, else this checkout's `provenance/`), `$PI_CODING_ORCHESTRATOR_STATE_DIR`, `$XDG_STATE_HOME/pi-coding-orchestrator`, PICO's user configuration directory `$XDG_CONFIG_HOME/pi-coding-orchestrator` (default `~/.config/pi-coding-orchestrator`: `dispatcher.json`, `provider-api.env`, the queue token, `models.yaml`; read only by the parent), and credential locations: `~/.config/gh` (and `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`), `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.config/hub`, `~/.claude/.credentials.json`; each path that is a symlink is denied at its resolved location too | Sandboxed commands cannot read run records, leases, checkpoints, the Garden token, PICO configuration or these credentials. Claude Code's own process (outside the sandbox) still reads its login. |
 | `sandbox.network.allowedDomains` | the repository allowlist, empty by default | Hosts sandboxed commands may reach through Claude Code's proxy. Empty: no network. |
 | `sandbox.network.strictAllowlist` | `true` | A host outside the allowlist is refused outright instead of prompting (a headless worker cannot answer a prompt). |
 
@@ -773,12 +793,16 @@ entry of `parent_orchestration.worker_sandbox` (`state`, `source`,
 never gets the sandbox block and never needs its prerequisites.
 
 **What PICO checks before starting a mutating worker** with the sandbox on:
-`/usr/bin/sandbox-exec` on macOS; on Linux, `bwrap` and `socat` on the
-worker's `PATH`, and a real bubblewrap probe (`bwrap --ro-bind / / --dev /dev
+`/usr/bin/sandbox-exec` on macOS; on Linux, `bwrap`, `socat` and `unshare` on the
+worker's `PATH`, and real bubblewrap probes (`bwrap --ro-bind / / --dev /dev
 --proc /proc --unshare-user --unshare-pid --unshare-net --die-with-parent
-true`, 5 s timeout). The probe catches a bwrap that is installed but cannot
-create namespaces, for example under AppArmor's unprivileged user-namespace
-restriction on Ubuntu 24.04 and later, or in a container that forbids them;
+true`, followed by the same outer sandbox running `unshare --user
+--map-root-user true`, each with a 5 s timeout). The second checks a nested
+user namespace and ID mapping needed by some Claude Code seccomp helpers. It
+is a conservative approximation and does not execute Claude Code's bundled
+helper; it may reject a runtime whose helper does not need that operation.
+The probes catch namespace restrictions, including the nested restriction
+observed under Ubuntu AppArmor, and may fail in containers that forbid them;
 Claude Code's own check only looks for the binaries. Other platforms, native
 Windows included, have no sandbox. A failed check means the worker is not
 started and the step fails closed with `WORKER_SANDBOX_UNAVAILABLE`, a
@@ -865,6 +889,13 @@ continues with the next wave, stacked on the batch branch or started from the
 base when independent. A CI failure becomes a `ci_fix` task in a later wave;
 only merge waits for CI. At `limits.open_prs` (default 2) open batch PRs, new
 waves stack on the newest batch branch instead of opening another PR.
+
+Direct CLI publication requires `--parent-run-id <run-id>` for both dry-run and
+apply. The parent must supply integrated evidence for the candidate's changes,
+with the required route steps and review complete and no wave still integrating.
+The publication plan binds this run ID so the apply step cannot substitute a
+different run. Workspace-managed publication continues through its own validated
+in-process contract.
 
 `issue_reference` (`refs` by default, or `closes`) decides whether a published
 PR closes its issue on merge. The publication gate in
@@ -1050,6 +1081,133 @@ platform file locks, and process current-working-directories that can make
 cleanup unsafe or fail. Cleanup failure is reported; it does not justify data
 loss. None of this protocol grants workers permission to push, merge, open or
 close issues/PRs, or otherwise mutate GitHub.
+
+### Parent-checkout scope check
+
+Starting from a repository subdirectory covers the entire checkout. A dirty tracked submodule (modified, or with
+untracked content) makes every snapshot unverifiable (`worktree_hash`/`TrackedDirectoryUnverifiable`) until it is
+cleaned. That includes dirt that predates the run: every before-call snapshot fails, so every worker call is refused
+until the submodule is clean, and dirt that appears during a call latches `WORKER_SCOPE_UNVERIFIABLE`.
+
+Before every worker call (`AskClaude`, `ClaudeWorker`, `spawn_subagent`, `message_subagent`) the lifecycle extension
+snapshots the parent checkout with `tools/session_scope.py` (`{"operation": "snapshot", "path", "deadline_ms"}`) and
+compares it after the call (also at `turn_end` for a call that never reported a result).
+
+**Digest.** A snapshot is complete or it is a failure; there is no partial digest. It covers:
+
+- HEAD: the commit id (or `unborn` only for a symbolic HEAD whose branch verifiably does not exist; a dangling or
+  unreadable HEAD is a failure) and the ref HEAD names, or `detached` (`git symbolic-ref --quiet HEAD`). Switching
+  between two branches at the same commit, detaching at the same commit, or pointing an unborn HEAD at another branch
+  name changes the digest.
+- the porcelain status and the index itself (`git ls-files -v --stage -z`: mode, object id, stage and the
+  assume-unchanged/skip-worktree flags of every entry, so staged content is covered exactly);
+- the worktree bytes of every tracked path status reports as differing from the index or that Git hides from status;
+- the lstat file type and permission bits of every tracked path, once per path (conflict stages are deduplicated),
+  without reading content. Git ignores permission bits other than the executable bit, and with `core.fileMode=false`
+  that one too, so a chmod of a clean tracked file never reaches status. Symlinks are never followed: a tracked
+  symlink is recorded as a link, and a path below a leading component that is no longer a real directory is recorded
+  as such. A gitlink (submodule) directory is lstat'ed, never entered;
+- every untracked path (regular files by content and executable bit, symlinks by target; untracked nested
+  repositories and submodules by name only);
+- every root-level entry named exactly `.env` or `.env.<anything>` (case-sensitive), found by one shallow listing of
+  the checkout root, whether it is ignored, untracked or tracked: content, symlink target, file type and permission
+  bits, and presence. A matching directory (for example `.env.d/`) is a failure (`root_env`/`DirectoryUnverifiable`):
+  its contents are not walked and it is never recorded by name only.
+
+**Not covered.** No other ignored path is read, listed or hashed. Changes confined to them are invisible to the
+check: dependency and tool trees (`node_modules/`, `.venv/`, `__pycache__/`, `.cache/`, build output), nested env
+files (`app/.env`), and root files with other names (`.envrc`, `.npmrc`, `.env-local`), ignored through `.gitignore`,
+`.git/info/exclude` or the user's excludes file. The content of a clean tracked file whose stat data Git still
+considers fresh is not re-read; Git's own stat comparison is the guard there.
+
+Why only the root env files: measured on 2026-11-27 (Git 2.43.0, Python 3.12.3, WSL2 kernel 6.18 ext4, 8 CPUs,
+warm page cache) against a disposable local clone of this repository (268 tracked paths, clean status). Its ignored
+trees were a copy of the project's installed `node_modules` plus 12,000 synthetic 2 KiB files in
+`node_modules/.cache` and 6,000 synthetic `.py` files in `.venv`: 49,672 ignored entries
+(`git ls-files --others --ignored --exclude-standard`), of which 49,663 regular files and 9 symlinks,
+247,241,808 bytes. Medians of 5 calls (content hash: 3, root listing: 20) in each of two runs:
+
+| Operation | Run 1 | Run 2 |
+|---|---|---|
+| full snapshot, this helper | 12.7 ms | 14.2 ms |
+| full snapshot, previous helper (8223c64) | 13.8 ms | 8.7 ms |
+| `git ls-files --others --ignored --exclude-standard` (enumerate ignored files) | 46.3 ms | 52.3 ms |
+| `git status --porcelain --ignored=matching` (ignored directories, not their files) | 1.7 ms | 1.7 ms |
+| `os.walk` + lstat of every file under `node_modules/` and `.venv/` | 126.8 ms | 125.2 ms |
+| type/permission digest (`_tracked_modes`) over the 49,672 ignored paths | 144.5 ms | 133.2 ms |
+| content hash (`_hash_paths`) of every ignored path | 410.1 ms | 397.4 ms |
+| shallow root listing for `.env`/`.env.*` (`_root_env`) | < 0.1 ms | < 0.1 ms |
+
+Covering every ignored file by content would add about 0.45 s per snapshot (enumeration plus hashing; two snapshots
+per worker call) on this modest tree, and even metadata-only coverage about 0.2 s, before cold-cache effects. That
+cost grows with dependency trees the snapshot does not own, and tools legitimately rewrite those trees (bytecode and
+test caches), so changes there would read as drift. The root env files are the ignored entries most likely to hold
+credentials, and covering them costs one directory listing. The same type/permission digest over tracked paths costs
+about 2.7–2.9 µs per path on this machine.
+
+Paths are parsed NUL-separated, including rename/copy records. Only read-only commands run, with
+`GIT_OPTIONAL_LOCKS=0`: `git diff` is not used, because on Git 2.43 it rewrites `.git/index` to refresh stat data even
+with optional locks off.
+
+**No configured program runs.** Every snapshot and `head` Git command (`rev-parse`, `symbolic-ref`, `show-ref`,
+`config`, `ls-files`, `status`, and the `git status` that status runs inside each populated submodule) gets an
+environment with no inherited `GIT_*` variable. That removes the configuration channels
+(`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM`), `GIT_EXEC_PATH` (which chooses the `git` that submodule recursion executes), trace targets and
+repository locators. It also sets `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` (and
+`GIT_CONFIG_SYSTEM=/dev/null`), so `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` and the system file are not read.
+Through `GIT_CONFIG_COUNT`, which Git passes on to submodule children, the executable integrations
+repository-local configuration could name are overridden at command-line precedence:
+
+- `core.fsmonitor=false`, because any command that reads an index would run the hook;
+- `core.hooksPath=/dev/null`;
+- for every filter driver named in the configuration of the checkout or of any populated submodule (found
+  recursively via `git config --get-regexp '^filter\.'` and each submodule's index), empty
+  `clean`/`smudge`/`process` commands and `required=false`. Status applies the clean filter when it re-hashes a
+  stat-dirty file; with an empty command Git applies no filter.
+
+Audited and not reachable from these commands: textconv and external diff drivers, pagers (no terminal),
+credential, ssh and askpass helpers (no network or prompt), `status.submoduleSummary` (long format only), and trace2
+configuration (read only from the system and global files). Real-executable canaries in
+`tests/test_snapshot_guard.py` cover inherited `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM`, `HOME`/`XDG_CONFIG_HOME` and `GIT_EXEC_PATH`, plus a repository-local fsmonitor, clean filter
+and long-running process filter, and a submodule-local fsmonitor and clean filter. Each case first shows that plain `git status` runs the canary.
+Consequences: a checkout that Git trusts only through a global, system or inherited `safe.directory` exception (one
+owned by another user) fails the snapshot (`repository`/`NonzeroExit`) rather than running with the caller's
+configuration. Filter drivers (for example Git LFS) defined only in the global configuration are not applied, so a
+stat-dirty file under such a filter can appear modified and is then hashed as it is. Driver names are enumerated
+immediately before `git status`, so a driver added in the milliseconds between the two is not overridden.
+
+**Budget.** One snapshot has its own outer budget, `PI_ORCHESTRATION_SNAPSHOT_TIMEOUT_MS` (default 120000, accepted
+1000–600000; an invalid value falls back to the default with a `SNAPSHOT_TIMEOUT_INVALID` diagnostic), separate from
+the generic 30 s helper timeout. The helper gets a shorter deadline (`budget - min(10 s, max(250 ms, budget/5))`,
+e.g. 110 s of 120 s, 24 s of 30 s) shared by every Git command and file read, so a slow command is killed (with its
+process group) and reported as a typed failure before the outer timeout fires. `runJson` runs each helper in its own
+process group; on its timeout it sends SIGTERM to the group (the snapshot helper then kills its running Git) and
+SIGKILL after 1 s. A completion after the timeout is ignored. stderr is drained and discarded.
+
+**Verdicts.** Equal digests pass. Two complete digests that differ are drift, `WORKER_SCOPE_VIOLATION`: the parent
+checkout changed while the call was in flight. Which process changed it (that worker, the lead, an editor, another
+tool) is not established and the message does not claim it. A failed after-call snapshot is
+`WORKER_SCOPE_UNVERIFIABLE`: nothing is claimed about a change. Both latch for the rest of the run, including after a
+resume (`status`/`resume` report `scope_latch`): further workers and `git worktree add` are refused, `integrate_begin`
+and `integrate_end` are refused (`integrate_abort`, which only succeeds against a verified restore, stays available),
+and COMPLETED is refused both by the extension and by the recorder; finish PARTIAL or BLOCKED. A later successful
+snapshot never clears the latch. A failed *before*-call snapshot refuses only that call (the worker never starts) and
+does not latch.
+
+**Record.** Each failed check is a closed `scope_check` event (`parent_orchestration.scope_checks`, at most 50, the
+first latched entry is never trimmed): `stage` (`before`/`after`), `verdict` (`drift`/`unverifiable`), `latched`,
+`phase`, `task_id`, `step_id`, `tool`, `before_digest`, `after_digest` (null when unverifiable), `changed_count`,
+`operation`, `suboperation` (`repository`, `head`, `head_symbolic`, `head_ref`, `index`, `config`,
+`submodule_config`, `submodule_index`, `status`, `worktree_hash`, `modes`, `untracked_hash`, `root_env`, `result`, or
+`subprocess` when the helper itself timed out, failed to spawn, exited nonzero or printed malformed output),
+`error_kind` (`Timeout`, `DeadlineExceeded`, `NonzeroExit`, `Signal`, `SpawnError`, `MalformedOutput`,
+`OutputTooLarge`, `OSError`, `HeadUnresolved`, `TrackedDirectoryUnverifiable`, `DirectoryUnverifiable`, ...),
+`exit_code`, `signal`, `elapsed_ms` (monotonic),
+`deadline_ms` (helper) and `timeout_ms` (outer budget). The same metadata goes to the diagnostic log as
+`component: "worker_scope"`. Paths, Git output, diff bodies, stderr and file contents are never recorded or logged;
+the lead's tool result names at most five changed status entries for drift.
 
 ## Task-classifier benchmark
 
@@ -2195,17 +2353,37 @@ existing `TARGET_REPOSITORY_*` codes apply), then launches
 `pi --print --mode json --session-id <uuid> --session-dir <state>/executions/<repo-key>/sessions`
 with the four orchestrator extensions and the `/orchestrate` prompt built from
 `prompts/orchestrate-core.md` (frontmatter stripped, `$ARGUMENTS` replaced).
+A versioned launch brief includes the observed repository, base, runtime paths,
+policy digest and required workflow sequence. Worktrees are not represented as
+registered until the existing binding guard accepts them. The brief supplies
+context, not authority, and does not skip routing, preflight, review, integration
+or publication checks. Its effect on model-call counts has not been benchmarked.
 The environment carries `PI_TARGET_REPOSITORY`, the pinned Claude backend
 identity, and `PI_ORCHESTRATOR_STATE_DIR`, exactly as `pico run` sets them.
 The orchestration-lifecycle extension therefore creates the parent run, keeps
 every guard, and settles the run as `BLOCKED` /
-`ORCHESTRATION_OUTCOME_UNRECORDED` when the process exits without `finish`.
+`ORCHESTRATION_OUTCOME_UNRECORDED` when the process exits without `finish`,
+or as `BLOCKED` / `MODEL_QUOTA_EXHAUSTED` when the lead model's last call
+failed on a usage quota or rate limit. A blocker recorded by a phase wins in
+both cases. A quota stop records `lead_stop: {cause: "model_quota",
+retry_after}` (UTC, or null when the provider gave no plausible reset time);
+the provider's text is never stored.
 The parent run id is discovered from the lifecycle's
 `pi-orchestration-parent-v1` session entry; nothing is written to the target.
 
 **Idempotency and recovery.** Execution records live at
 `<state>/executions/<repo-key>/<execution-id>.json`, keyed by the target's Git
-common directory. Statuses: `launched` (process alive), `exited` (process
+common directory. `launching` and `launch_uncertain` are active uncertainty
+barriers: neither permits another mutation job or automatic resume. The
+supervisor gates the workload until its process identity is recorded and an
+independent watchdog is ready. If the supervisor or watchdog fails, the other
+stops the registered process session; unresolved launch intent remains blocked for
+operator reconciliation. `global_execution_barriers()` scans execution records
+across repositories and fails closed for unreadable records and interrupted
+records predating supervision. A dispatcher can perform that scan in the
+`before_spawn` admission callback: the callback and durable intent creation are
+serialized with other current-version headless launches by a shared lock.
+Processes launched outside this protocol are not covered. Statuses also include `launched` (process alive), `exited` (process
 ended and the run is terminal), `interrupted` (process gone while the run is
 still `IN_PROGRESS`, i.e. a crash or kill), `cancelled`. A repeated `start`
 returns `already_running`, `already_finished` or `resume_required` without
@@ -2242,42 +2420,33 @@ closed (`cancel_error_code`). The execution records the child's pid start time; 
 the lease holder (`run.lease`: state, stale reason, holder alive, owner, pid,
 host, heartbeat, expiry), as does Garden for each run.
 
-**Execution time limit.** `start --max-duration SECONDS` (`max_duration_seconds`,
-a positive integer; anything else is refused with `MAX_DURATION_INVALID` before
-a child exists) limits the wall-clock time of the child. The launch records
-`max_duration_seconds`, `deadline_at` (UTC, for people) and `deadline_epoch`
-(what the code compares). Without the flag nothing is recorded and nothing
-changes. The limit is enforced by the code that already looks at the child, not
-by a watchdog process: a launcher that waits slices its wait and checks the
-deadline, and `status` (hence `pico workspace status`, the scheduler's
-observation of children it did not start) checks it
-on every refresh. Both call the same stop path as `cancel`: the parent run is
-finished `BLOCKED` with `EXECUTION_TIME_LIMIT` as the lease owner (so a run
-another owner has taken over is not closed), then the child's process group
-gets SIGTERM and, after the grace period, SIGKILL, only while the pid and its
-recorded start time still match (`execution_alive`; a reused pid is never
-signalled). **Clock.** Where `/proc` is available, elapsed time is the boot-clock
-time since the child's recorded `pid_start` (against `/proc/uptime`), so a
-wall-clock jump (NTP step, WSL2 resuming from host sleep) does not stop a child
-early or late. Elsewhere it falls back to the wall clock (`deadline_epoch`), which
-can then be off by such a jump; displays computed from the workspace record
-always use `deadline_epoch`. A killed child records its real signal status
-as `exit_code` (negative), never 0. The execution ends `status: cancelled`, `outcome: time_limit`,
-`stop_reason: EXECUTION_TIME_LIMIT` with a `time_limit` block
-(`max_duration_seconds`, `elapsed_seconds`, `deadline_at`, `stopped_at`). A
-child that ended on its own before the check keeps its own outcome, and the
-limit is not claimed for it. Limits of a `--no-wait` child are only enforced
-when something looks at it (`status`, the scheduler, or a
-later `start` of the same id): there is deliberately no background process, so
-a detached child nobody observes keeps running until someone does. A child
-stopped before it created its parent run has no run to settle; the stop still
-ends the execution `cancelled` with the reason. **Resume and the limit.** A
-time-limit stop closes the run `BLOCKED`, a terminal state, so `start` and
-`--resume` of that execution id return `already_finished` and launch nothing;
-continuing the work is an explicit new launch with a new execution id (a new
-run). The limit is per launch and is not inherited: an interrupted (crashed)
-execution resumed with `--resume --max-duration N` gets a fresh N-second window
-starting at the resume, and a resume without `--max-duration` runs unlimited.
+**Execution time limit.** `--max-duration SECONDS` is a positive integer,
+recorded as an execution-wide deadline before launch. The independent watchdog
+uses a monotonic timer and stops the registered process session even when the
+launcher, dispatcher and API are unavailable. Status/cancel also verify process
+identity before signaling. A persistent session anchor holds that identity while
+members are stopped, frozen and terminated, including after a normal workload
+exit; a terminal record requires confirmed session emptiness. On Linux the
+supervisor requires pidfd support and signals members through pinned process
+handles, using Python's wrappers or libc. It probes that capability before the
+workload starts; unavailable operations refuse the launch with
+`PIDFD_UNAVAILABLE`. On macOS, secondary process groups in the session cause an uncertainty
+barrier because there is no equivalent atomic process handle; the anchor's own
+group can be signaled while its identity remains verified.
+The watchdog and supervisor detect each other's
+failure; if ownership or termination cannot be verified the launch remains an
+uncertainty barrier. On timeout the execution is `cancelled` with
+`EXECUTION_TIME_LIMIT`, and an open parent run is settled `BLOCKED` when its
+lease permits. Explicit resume of an interrupted run inherits the original
+deadline; it cannot extend or omit it, and an expired deadline cannot resume.
+A terminal run is never resumed. On a host without Linux `/proc`, status uses
+wall time; wall-clock changes may affect
+recovery decisions after interruption. On macOS process birth identity comes from
+`libproc`; launch fails closed when identity is unavailable. Detached descendants that create new
+sessions are not contained by session signaling; this is not a cgroup or
+sandbox boundary. Simultaneous supervisor and watchdog failure leaves a
+barrier requiring operator reconciliation, not an automatic guarantee that all
+descendants were killed. No duration limit is set by default.
 
 **Lead-call limit (`max_lead_calls`).** Optional, a positive integer (`MAX_LEAD_CALLS_INVALID`
 otherwise). Sources and precedence: `pico exec start --max-lead-calls N` or the workspace
@@ -2441,6 +2610,49 @@ refused (`OBJECTIVE_INVALID`).
 (the JSON carries `error_code`). Coverage: `tests/test_headless_run.py` drives
 a fake `pi` on PATH that creates and finishes, settles, crashes or hangs a
 real parent run through `tools/parent_orchestration.py`.
+
+### Backlog-to-batch planner
+
+`tools/batch_planner.py` and the `/batch` command (`extensions/batch-commands.ts`,
+registered by `extensions/workflow-commands.ts`; `pico batch ...` in
+`scripts/use-latest.sh`) prepare a dispatcher delivery batch from the target's
+own GitHub issues. The full description is [batch-planner.md](batch-planner.md);
+the contract in short:
+
+- **Planning is a model's proposal, nothing more.** `/batch prepare` writes a
+  read-only snapshot (issues, comments, fingerprints, open pull requests, open
+  plans; resolved with `resolve_target`) and gives the session lead
+  `prompts/batch-prepare.md`. The lead writes one proposal file and runs
+  `validate`. It is not an `/orchestrate` run and launches no workers.
+- **Validation is deterministic.** `prepare()` checks the proposal against
+  `schemas/batch-plan.schema.json` and the snapshot: issues only from the
+  snapshot, limits only tightened below the operator's, ambiguity by the
+  existing rubric, acceptance criteria in the source issue's own words or
+  naming a validation command a repository file documents, bounded non-overlapping scopes, a dependency DAG,
+  no duplicate or in-flight work, an independent review for transformed issues.
+  It derives each task's exact queue ticket and the plan digest.
+- **One approval.** `approve` dry-runs the existing
+  `delivery_batch.build_plan` on those exact tickets and has the operator type
+  `approve batch <prefix>` for a digest over the plan and that execution
+  binding. Approved plans live in the dispatcher database (`batch_plans`,
+  `batch_plan_tickets`; additive).
+- **Hand-over.** `run` creates the tickets once through a fixed-argument queue
+  adapter, builds the real batch plan from the live queue issues, requires it
+  to equal the binding, and calls the existing `delivery_batch.authorize`.
+  Scheduling, routing, worktrees, publication, audit and merge are unchanged
+  dispatcher behaviour.
+- **Identifiers.** Source issue numbers (target) and queue issue numbers
+  (queue repository) are separate fields everywhere. Tickets instruct
+  `Refs #<source>`; the batch never closes a source issue.
+- **Status.** `status --json` (`pico-batch-status`, version 1) gives the chain
+  source issue → task → approval → queue ticket → execution → run → pull
+  request → audit → merge, with measured audit tokens only.
+
+Coverage: `tests/test_batch_planner.py` (fake GitHub, queue, `pico exec` and
+auditor around the unchanged dispatcher tick, batch engine and autopilot; the
+real launcher with a fake `pi`) and `tests/batch-commands.test.ts` (command
+registration, confirmation dialog, the model tool-call guard). The proposals in
+those tests are hand-written; no live model-planned batch has been delivered.
 
 ### Repository-scoped child launcher
 
@@ -2878,11 +3090,15 @@ data endpoint (`/api/controls`, `/api/branches`, `/api/runs`,
 CONTROL_TOKEN_INVALID` without it. The page sends the token on every poll; a
 page opened without it shows "Open the URL printed at launch". The static
 page, script and stylesheet are served without the token, since the token
-reaches the page only in the URL fragment. The page keeps the token in memory
-only and removes it from the address bar, so a reload or a second tab opened
-from the address bar has no token and shows only that message. Open the full
-launch URL printed in the terminal again to recover. The token is deliberately
-not kept in `sessionStorage` or any other browser storage. Without `--controls` nothing needs
+reaches the page only in the URL fragment. `viewer/token.js` removes the token
+from the address bar and remembers it in `localStorage` under
+`pico-garden-token:<origin>`, so a reload, a second tab or a tokenless link
+(such as the `notify.garden_url` line of a dispatcher notice) is authorized again.
+When storage is unavailable the token stays in page memory only. A reply with
+`CONTROL_TOKEN_INVALID` clears the stored token and the page shows that message
+(a refused Tailscale login or origin does not clear it). Open the full launch
+URL printed in the terminal again to recover. Anyone who can use this browser
+profile can open the Garden until the token is rotated. Without `--controls` nothing needs
 a token, and `/api/controls` stays a read-only panel. A
 malformed or negative `Content-Length` on `POST /api/action` is answered with
 `400 CONTROL_BODY_INVALID`.
@@ -3046,9 +3262,13 @@ running child.
 An optional manifest `budget` (`max_tokens` and/or `max_cost_usd`) limits
 spend across the workspace's child runs. `tools/usage.py` (shared by the
 Garden and the scheduler) sums each linked child run's recorded
-`parent_orchestration.context`: input plus output tokens of the lead and every
-worker backend, and the backend-reported `estimated_cost_usd`, which only
-Claude workers report today (so the cost limit is a lower bound). The
+`parent_orchestration.context`: input plus output plus cache-write tokens of
+the lead and every worker backend, and reported `estimated_cost_usd`. Cache
+reads are excluded from this token-work metric, but their reported monetary
+charges remain in cost. Missing/corrupt linked telemetry, including prior
+attempts, blocks admission. A monetary gate also blocks when any participant
+has missing prices or explicitly incomplete cost; a partial cost is only a
+lower bound. This is observed usage, not a provider billing verification. The
 scheduler recomputes spend before every launch; once either limit is reached
 it launches nothing new and reports those tasks as `held_by_budget` (amber; the
 session records them and the run exits 1). Running children are not stopped
@@ -3071,6 +3291,14 @@ internal `budget_checked=True`, which skips the check and records nothing
 (`ignore_budget` is reserved for explicit user overrides).
 The spend computation is `workspace_run.budget_state`
 (`workspace_scheduler.budget_state` remains as an alias).
+
+For atomic admission counts across retries, resumed executions, workspaces and
+process restarts, see [aggregate budget accounting](aggregate-budget-accounting.md).
+That opt-in ledger enforces launch counts at the launch boundary. The
+[provider gateway](provider-budget.md), selected with `PICO_PROVIDER_BUDGET_CONFIG`,
+adds per-HTTP-attempt admission for reviewed API models. Provider dimensions
+without that adapter remain refused. It is separate from the observed-usage gate above, and
+`--ignore-budget` does not bypass its limits.
 
 **Committing a policy change.** The Garden's `commit_policy` action commits
 only `.pi/autonomy.yaml` (`git commit --only`), with the repository's own Git
