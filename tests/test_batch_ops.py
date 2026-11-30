@@ -578,14 +578,14 @@ class DoctorTest(unittest.TestCase):
         db = disp.database(disp.load_config(self.config))
         db.execute("INSERT INTO approvals VALUES (4, 'd', ?, ?, 'issue-x', 'local-mutation', 'approved', NULL)", (REPO, str(self.checkout)))
         db.execute("INSERT INTO admission_blocks VALUES (4, 'EXECUTION_GLOBAL_BARRIER', 'held by w--t1', '[]', '/home/op/.local/state/pi-coding-orchestrator', 'a', 'a')")
-        db.execute("INSERT INTO admission_blocks VALUES (9, 'EXECUTION_GLOBAL_BARRIER', 'old', '[]', NULL, 'a', 'a')")  # no approval: ignored
+        db.execute("INSERT INTO admission_blocks VALUES (9, 'EXECUTION_GLOBAL_BARRIER', 'leftover-row-9', '[]', NULL, 'a', 'a')")  # no approval: ignored
         db.commit()
         db.close()
         report, checks = self.doctor()  # the doctor opens the database itself, read-only
         self.assertEqual(checks["dispatcher_queue"]["status"], "fail")
         self.assertIn("/home/op/.local/state/pi-coding-orchestrator", checks["dispatcher_queue"]["detail"])
         self.assertIn("PI_CODING_ORCHESTRATOR_STATE_DIR", checks["dispatcher_queue"]["fix"])
-        self.assertNotIn("old", checks["dispatcher_queue"]["detail"])
+        self.assertNotIn("leftover-row-9", checks["dispatcher_queue"]["detail"])
 
     def test_dispatcher_lock_probe_never_blocks_or_takes_over(self):
         cfg = {"state": self.root / "d.sqlite3"}
