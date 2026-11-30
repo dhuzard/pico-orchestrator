@@ -40,7 +40,6 @@ $REQUEST
   that already owns it, a plan that already delivered it), the operator's parsed limits and the dispatcher
   summary.
 - Contract: `$SCHEMA_PATH` (`$defs.proposal` is what you write).
-- Ambiguity rubric: `$AMBIGUITY_DOC`.
 - The target's `AGENTS.md`, `.pi/autonomy.yaml` and other project instructions.
 
 ## What to do
@@ -63,7 +62,11 @@ $REQUEST
      the evidence (commit, file, pull request, or the issue it duplicates).
    - `BLOCKED`: an open pull request or active plan already covers it, or it
      depends on work outside this batch.
-4. Score ambiguity with the rubric: five dimensions, `score` is their maximum;
+4. Score ambiguity with PICO's rubric (residual uncertainty after reading the
+   repository, 0-10: 0-1 explicit; 2-3 a small choice settled by a nearby
+   pattern; 4-6 bounded choices remain; 7-8 consequential alternatives remain;
+   9-10 conflicting or absent contract). Five dimensions (`outcome`,
+   `contract`, `design`, `evidence`, `authority`), `score` is their maximum;
    a dimension of 4 or more names the unresolved choice and the repository
    evidence. Assess `failure_cost` and `security_sensitive` with evidence. A
    clear request is not the same as low risk.

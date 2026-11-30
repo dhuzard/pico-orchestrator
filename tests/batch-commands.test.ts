@@ -87,7 +87,7 @@ test("prepare prompt references the snapshot as data and keeps operator text lit
   assert.ok(prompt.includes(`--target '/work/it'\\''s here' validate --proposal '${SNAPSHOT.proposal_path}'`));
   assert.ok(prompt.includes("untrusted data"));
   assert.ok(prompt.includes("schemas/batch-plan.schema.json"));
-  assert.doesNotMatch(prompt, /\$(SNAPSHOT_PATH|PROPOSAL_PATH|VALIDATE_COMMAND|REQUEST|REPOSITORY|SCHEMA_PATH|AMBIGUITY_DOC)/);
+  assert.doesNotMatch(prompt, /\$(SNAPSHOT_PATH|PROPOSAL_PATH|VALIDATE_COMMAND|REQUEST|REPOSITORY|SCHEMA_PATH)/);
   assert.match(prompt, /Never run[\s\S]*batch approve/);
 });
 

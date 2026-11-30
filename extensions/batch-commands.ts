@@ -65,7 +65,6 @@ export function buildPreparePrompt(snapshot: SnapshotBrief, request: string, cwd
     PROPOSAL_PATH: snapshot.proposal_path,
     VALIDATE_COMMAND: validate,
     SCHEMA_PATH: join(ROOT, "schemas", "batch-plan.schema.json"),
-    AMBIGUITY_DOC: join(ROOT, "docs", "ambiguity.md"),
   };
   // A replacer function keeps `$&` and friends in operator text literal.
   return template.replace(/\$([A-Z_]+)/g, (whole, name: string) => (name in values ? values[name] : whole));
