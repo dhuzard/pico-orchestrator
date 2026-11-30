@@ -8,8 +8,9 @@ A batch is a typed plan over existing queue issues of ONE target repository:
 each issue's exact title/body digest and acceptance criteria, a dependency DAG,
 the delivery permissions it needs, the expected checks, time/repair/risk limits,
 the per-run duration and call caps, the failure policy and the digest of the
-authorizing `.pi/autonomy.yaml` on the target's default branch. The plan digest
-covers all of it. The operator types `approve batch <digest prefix>` once; no
+authorizing `.pi/autonomy.yaml` on the target's default branch, and where the
+merge-gating audit runs (backend, resolved model id, login kind, diff ceiling).
+The plan digest covers all of it. The operator types `approve batch <digest prefix>` once; no
 per-issue confirmation follows. A prompt, a label or a comment is never
 authorization and cannot widen the plan: an edited issue, a changed limit or a
 new issue needs a new plan and a new confirmation.
@@ -314,6 +315,10 @@ def build_plan(cfg: dict, db, issues: list[int], depends: dict[int, list[int]], 
     if not expected:
         raise BatchError("BATCH_CHECKS_UNKNOWN", f"no delivery_expected_checks for {repository}")
     try:
+        audit = delivery_autopilot.audit_binding(options)
+    except delivery_autopilot.audit_backends.Unavailable as exc:
+        raise BatchError("BATCH_AUDIT_UNAVAILABLE", str(exc)) from None
+    try:
         authority = live_authority(gh_json, repository)
         require_permissions(authority, REQUIRED_PERMISSIONS)
         require_permissions(authority, (), risk=risk_ceiling, ceiling=risk_ceiling)
@@ -331,6 +336,9 @@ def build_plan(cfg: dict, db, issues: list[int], depends: dict[int, list[int]], 
         "delivery": {"pull_requests": "one per issue", "mark_ready": True, "merge": True,
                      "merge_method": options["merge_method"], "expected_checks": sorted(expected),
                      "concurrency": 1},
+        # Where the merge-gating audit runs. Part of the digest: a changed backend, model, login kind or diff
+        # ceiling is a different plan and needs a new authorization.
+        "audit": audit,
         "limits": {"max_repairs_per_issue": max_repairs, "max_hours": max_hours, "risk_ceiling": risk_ceiling,
                    "max_duration_seconds": cfg["duration"], "max_lead_calls": cfg["calls"],
                    "aggregate_ledger": str(cfg["aggregate_ledger"]) if cfg.get("aggregate_ledger") else None},
@@ -443,7 +451,8 @@ def grant(db, item: dict, now: float | None = None) -> dict | None:
                 and entry["execution_id"] == item.get("execution_id") and None not in prerequisites
                 and entry["pr_number"] in (None, item.get("pr_number")))
     return {"writable": writable, "batch_id": entry["batch_id"], "issue": entry["issue"],
-            "risk_ceiling": plan["limits"]["risk_ceiling"], "prerequisites": prerequisites}
+            "risk_ceiling": plan["limits"]["risk_ceiling"], "prerequisites": prerequisites,
+            "audit": plan.get("audit")}  # None for a batch approved before audit backends existed
 
 
 def require_prerequisites(gh_json, repository: str, granted: dict, head: str) -> None:
@@ -620,6 +629,11 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     if used >= allowed:
         return _block(cfg, db, entry, f"REPAIRS_EXHAUSTED after {used} of {allowed}: {code}: {detail}",
                       url=item.get("pr_url"))
+    import delivery_autopilot
+    drift = delivery_autopilot.audit_drift(delivery_autopilot.settings(cfg, plan["repository"]) or {"max_diff_bytes": None},
+                                           {"audit": plan.get("audit")})
+    if drift:  # a repair is a launch: never under audit settings other than the approved ones
+        return pause_for_drift(cfg, db, entry["batch_id"], drift)
     pr = _read(gh_json, ["api", f"repos/{plan['repository']}/pulls/{entry['pr_number']}"])
     ref = (pr.get("head") or {}).get("ref") if isinstance(pr, dict) else None
     if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", ref) or pr.get("state") != "open":
@@ -669,6 +683,9 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     options = delivery_autopilot.settings(cfg, plan["repository"])
     if not options or options["merge_method"] != delivery["merge_method"] or "target_gh_config_dir" not in cfg:
         return _pause(cfg, db, batch_id, "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed")
+    drift = delivery_autopilot.audit_drift(options, {"audit": plan.get("audit")})
+    if drift:
+        return pause_for_drift(cfg, db, batch_id, drift)
     try:
         task = disp.parse_task(read_issue(entry["issue"]), cfg)
     except disp.TaskInvalid as exc:
@@ -709,6 +726,14 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
                   + (f", after {', '.join('#' + str(d) for d in deps)}" if deps else "") + ".",
                   f"https://github.com/{cfg['queue']}/issues/{entry['issue']}", issue=entry["issue"])
     return [f"dispatched:{entry['issue']}"]
+
+
+def pause_for_drift(cfg, db, batch_id: str, drift: str) -> list[str]:
+    """The audit backend, model, login kind or diff ceiling is no longer the approved one: stop before any write."""
+    if _batch(db, batch_id)["state"] != "active":
+        return []
+    return _pause(cfg, db, batch_id, f"AUDIT_BACKEND_CHANGED: {drift}. Restore the approved audit settings and resume, "
+                                     "or plan and authorize a new batch")
 
 
 def _pause(cfg, db, batch_id: str, reason: str) -> list[str]:
@@ -788,6 +813,7 @@ def render(plan: dict, value: str) -> str:
         "Each issue: LOCAL CODE MUTATION, one PR, expected checks "
         f"{', '.join(plan['delivery']['expected_checks'])}, independent automatic audit, then mark ready and merge "
         f"({plan['delivery']['merge_method']}) only while {', '.join(plan['authority']['required'])} stay granted.",
+        audit_line(plan.get("audit")),
         f"Limits: {limits['max_hours']} h for the batch, {limits['max_repairs_per_issue']} repairs per issue, "
         f"risk ceiling {limits['risk_ceiling']}, {limits['max_duration_seconds']} s and {limits['max_lead_calls']} "
         f"lead calls per run. Failure policy: {plan['failure_policy']}.",
@@ -795,6 +821,13 @@ def render(plan: dict, value: str) -> str:
         "This is not an OS sandbox. Revoking the policy, pausing or cancelling stops further writes.",
     ]
     return "\n".join(lines)
+
+
+def audit_line(audit: dict | None) -> str:
+    if not audit:
+        return "Audit: anthropic-api only (approved before audit backends were bound)."
+    return (f"Audit: backend {audit['backend']}, model {audit['model']}, login {audit['auth']}, diffs up to "
+            f"{audit['max_diff_bytes']} bytes. Changing any of these pauses the batch.")
 
 
 def actor() -> str:

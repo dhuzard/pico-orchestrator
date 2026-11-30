@@ -671,6 +671,205 @@ class PlanTest(BatchBase):
         self.assertEqual({e["reason"] for e in self.entries(batch_id).values()}, {"BATCH_TIME_EXHAUSTED"})
 
 
+class AuditBindingTest(BatchBase):
+    """The approval binds where the merge-gating audit runs; drift pauses the batch before any write (config drift)."""
+
+    BOUND = {"backend": "anthropic-api", "model": "claude-opus-5-5", "auth": "api-key", "max_diff_bytes": 150000}
+
+    def options(self):
+        return self.cfg["delivery_autopilot"][REPO]
+
+    def use_cli(self, model=None):
+        """Target on the claude-code backend with scripted preflight and auditor."""
+        self.options().update(backend="claude-code", model=model, auth="subscription")
+        self.profile, self.audits = "claude-opus-5-5", []
+        self.session_model = None
+
+        def prepare(options):
+            chosen = self.session_model or options.get("model") or self.profile
+            return {"backend": options["backend"], "model": chosen, "executable": "/c", "version": "2.1.332",
+                    "auth_mode": "subscription (claude.ai)", "auth": options["auth"]}
+
+        def run_audit(session, system, prompt, schema, *, timeout):
+            self.audits.append(session["model"])
+            found, usage = self.world.model(None, session["model"], prompt)
+            return found, {**usage, "observed": True}, {}
+        for name, fake in (("prepare", prepare), ("run_audit", run_audit), ("default_model", lambda backend: self.profile)):
+            patcher = patch.object(ap.audit_backends, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def reason(self, batch_id):
+        return batch._batch(self.db, batch_id)["reason"]
+
+    def test_plan_digest_and_preview_bind_backend_resolved_model_login_and_diff_ceiling(self):
+        plan = self.plan()
+        self.assertEqual(plan["audit"], self.BOUND)
+        self.assertIn("Audit: backend anthropic-api, model claude-opus-5-5, login api-key, diffs up to 150000 bytes",
+                      batch.render(plan, batch.digest(plan)))
+        for change in ({"max_diff_bytes": 9000}, {"model": "claude-sonnet-5-5"}):
+            with self.subTest(change=change):
+                saved = dict(self.options())
+                self.options().update(change)
+                self.assertNotEqual(batch.digest(self.plan()), batch.digest(plan))
+                self.options().clear()
+                self.options().update(saved)
+        self.use_cli()
+        cli = self.plan()
+        self.assertEqual(cli["audit"], {"backend": "claude-code", "model": "claude-opus-5-5", "auth": "subscription",
+                                        "max_diff_bytes": 150000})  # the resolved id, not "the high profile"
+        self.profile = "claude-sonnet-5-5"
+        self.assertNotEqual(batch.digest(self.plan()), batch.digest(cli))
+        self.options()["auth"] = "any"
+        self.assertEqual(self.plan()["audit"]["auth"], "any")
+        with patch.object(ap.audit_backends, "default_model", side_effect=ap.audit_backends.Unavailable("AUDIT_MODEL_UNRESOLVED", "x")):
+            with self.assertRaises(batch.BatchError) as raised:
+                self.plan()
+        self.assertEqual(raised.exception.code, "BATCH_AUDIT_UNAVAILABLE")
+
+    def test_drift_before_dispatch_pauses_without_launching(self):
+        for change in ({"backend": "claude-code", "model": None, "auth": "subscription"}, {"model": "claude-sonnet-5-5"},
+                       {"max_diff_bytes": 2_000_000}):
+            with self.subTest(change=change):
+                self.setUp()
+                batch_id = self.authorize()
+                if "backend" in change:
+                    self.use_cli()
+                self.options().update(change)
+                self.tick(3)
+                self.assertEqual(self.state(batch_id), "paused")
+                self.assertIn("AUDIT_BACKEND_CHANGED", self.reason(batch_id))
+                self.assertEqual((self.world.started, self.world.merges(), self.world.ready_calls()), ([], [], []))
+
+    def test_resolved_profile_model_change_after_approval_pauses(self):
+        self.use_cli()
+        batch_id = self.authorize()
+        self.profile = "claude-sonnet-5-5"  # `pico models set claude high ...` after the approval
+        self.tick(3)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("model claude-opus-5-5 -> claude-sonnet-5-5", self.reason(batch_id))
+        self.assertEqual((self.world.started, self.audits), ([], []))
+
+    def test_drift_before_audit_pauses_without_a_model_call(self):
+        for change in ({"auth": "any"}, {"model": "claude-haiku-5-5"}, {"max_diff_bytes": 1}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.use_cli()
+                batch_id = self.authorize(issues=(1,), depends={})
+                self.tick()  # launched
+                held = self.world.started[0][1]
+                self.world.hold.add(held)
+                self.tick()
+                self.options().update(change)
+                self.world.hold.clear()
+                self.tick(3)  # the execution completes; the audit would be next
+                self.assertEqual(self.state(batch_id), "paused")
+                self.assertIn("AUDIT_BACKEND_CHANGED", self.reason(batch_id))
+                self.assertEqual((self.audits, self.world.merges(), self.world.ready_calls()), ([], [], []))
+                self.assertIsNone(ap.record(self.db, REPO, 101, self.world.prs[101]["head"]["sha"]))  # no attempt used
+
+    def test_backend_that_would_serve_another_model_pauses_before_the_audit(self):
+        self.use_cli()
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.session_model = "claude-sonnet-5-5"  # preflight resolves something else than the approved id
+        self.tick(4)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("model claude-opus-5-5 -> claude-sonnet-5-5", self.reason(batch_id))
+        self.assertEqual((self.audits, self.world.merges()), ([], []))
+
+    def test_drift_between_a_passing_audit_and_the_merge_pauses_without_merging(self):
+        self.use_cli()
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.world.fail_after_ready = 1  # the audit passes, the first merge attempt fails after mark-ready
+        self.tick(3)
+        head = self.world.prs[101]["head"]["sha"]
+        self.assertEqual((ap.record(self.db, REPO, 101, head)["status"], self.world.merges()), ("passed", []))
+        self.options().update(backend="codex-cli", model="gpt-6.1-sol")
+        self.db.execute("UPDATE delivery_audits SET next_attempt_at=0")
+        self.db.commit()
+        self.tick(3)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("backend claude-code -> codex-cli", self.reason(batch_id))
+        self.assertEqual((self.world.merges(), len(self.audits)), ([], 1))
+
+    def test_passing_audit_on_record_from_another_backend_or_model_is_never_merged(self):
+        for column, value, bound in (("backend", "codex-cli", True), ("model", "claude-haiku-5-5", True),
+                                     ("backend", "codex-cli", False)):
+            with self.subTest(column=column, bound=bound):
+                self.setUp()
+                batch_id = self.authorize(issues=(1,), depends={})
+                if not bound:
+                    self.strip_binding(batch_id)  # a batch from before the binding: anthropic-api audits only
+                self.world.fail_after_ready = 1
+                self.tick(3)
+                self.assertEqual(self.world.merges(), [])
+                self.db.execute(f"UPDATE delivery_audits SET {column}=?, next_attempt_at=0", (value,))
+                self.db.commit()
+                self.tick(3)
+                self.assertEqual(self.state(batch_id), "paused")
+                self.assertIn("the passing audit ran on", self.reason(batch_id))
+                self.assertEqual(self.world.merges(), [])
+
+    def test_audit_row_written_before_backends_existed_still_merges(self):
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.world.fail_after_ready = 1
+        self.tick(3)
+        self.db.execute("UPDATE delivery_audits SET backend=NULL, auth_mode=NULL, next_attempt_at=0")  # an old row
+        self.db.commit()
+        self.run_until_final(batch_id)
+        self.assertEqual((self.state(batch_id), len(self.world.merges())), ("finished", 1))
+
+    def test_repair_is_not_launched_under_drifted_audit_settings(self):
+        self.world.checks[1] = ["failure", "success"]
+        batch_id = self.authorize(issues=(1,), depends={}, max_repairs=1)
+        self.tick()
+        self.options().update(model="claude-sonnet-5-5", max_diff_bytes=9)
+        self.tick(5)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("AUDIT_BACKEND_CHANGED", self.reason(batch_id))
+        self.assertEqual((len(self.world.started), self.entries(batch_id)[1]["repairs_used"]), (1, 0))
+
+    def test_restoring_the_approved_settings_and_resuming_delivers(self):
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.options()["max_diff_bytes"] = 5
+        self.tick(2)
+        self.assertEqual(self.state(batch_id), "paused")
+        batch.resume(self.cfg, self.db, batch_id, lambda plan, value: value)
+        self.tick(2)
+        self.assertEqual(self.state(batch_id), "paused")  # resuming does not accept the changed setting
+        self.options()["max_diff_bytes"] = 150000
+        batch.resume(self.cfg, self.db, batch_id, lambda plan, value: value)
+        self.run_until_final(batch_id)
+        self.assertEqual((self.state(batch_id), len(self.world.merges())), ("finished", 1))
+
+    def strip_binding(self, batch_id):
+        plan = json.loads(batch._batch(self.db, batch_id)["plan"])
+        del plan["audit"]
+        self.db.execute("UPDATE delivery_batches SET plan=? WHERE batch_id=?", (json.dumps(plan), batch_id))
+        self.db.commit()
+
+    def test_batch_approved_before_backends_existed_keeps_only_the_api_backend(self):
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.strip_binding(batch_id)  # how every batch authorized by the previous release is stored
+        self.assertIn("anthropic-api only", batch.render(json.loads(batch._batch(self.db, batch_id)["plan"]), "d"))
+        self.run_until_final(batch_id)
+        self.assertEqual((self.state(batch_id), len(self.world.merges())), ("finished", 1))  # unchanged behaviour
+        self.setUp()
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.strip_binding(batch_id)
+        self.use_cli()  # the operator switches the target to a CLI backend afterwards
+        self.tick(4)
+        self.assertEqual(self.state(batch_id), "paused")
+        self.assertIn("approved before audit backends existed", self.reason(batch_id))
+        self.assertEqual((self.world.started, self.audits, self.world.merges()), ([], [], []))
+
+    def test_delivery_outside_a_batch_is_not_bound(self):
+        self.assertIsNone(ap.audit_drift(self.options(), None))
+        self.assertIsNone(ap.audit_drift(self.options(), {"audit": dict(self.BOUND)}))
+        self.assertEqual(ap.audit_drift({**self.options(), "max_diff_bytes": 7}, {"audit": dict(self.BOUND)}),
+                         "max_diff_bytes 150000 -> 7")
+
+
 class CliTest(unittest.TestCase):
     def test_status_and_plan_refusal_from_the_command_line(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -24,8 +24,7 @@ import batch_planner as planner  # noqa: E402
 import delivery_autopilot as ap  # noqa: E402
 import delivery_batch as batch  # noqa: E402
 import github_integration  # noqa: E402
-import issue_dispatcher as disp  # noqa: E402
-from test_delivery_batch import QUEUE, REPO, BatchBase, policy  # noqa: E402
+from test_delivery_batch import QUEUE, REPO, BatchBase, disp, policy  # noqa: E402  (the dispatcher instance BatchBase patches)
 from test_launcher_preflight_chain import _CacheFixture  # noqa: E402
 
 REQUEST = "#42 #43 #44 Maximum six hours, two repairs per issue, medium risk ceiling, automatic PR and merge."
@@ -560,7 +559,11 @@ class AuthorizationTest(PlannerBase):
     def test_changed_policy_limits_or_configuration_after_approval_is_refused(self):
         for change in (lambda: setattr(self.world, "policy", policy(comment_on_pr=True)),      # another policy blob
                        lambda: self.cfg.update(duration=9999),                                  # per-run cap
-                       lambda: self.cfg["delivery_expected_checks"].update({REPO.casefold(): ["test", "lint"]})):
+                       lambda: self.cfg["delivery_expected_checks"].update({REPO.casefold(): ["test", "lint"]}),
+                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(model="claude-sonnet-5-5"),  # audit model
+                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(max_diff_bytes=2_000_000),
+                       lambda: self.cfg["delivery_autopilot"][REPO.casefold()].update(backend="codex-cli", model="gpt-6.1-sol",
+                                                                                      auth="any")):
             with self.subTest():
                 self.setUp()
                 plan = self.prepared()
@@ -625,6 +628,8 @@ class AuthorizationTest(PlannerBase):
         self.assertIn("TAIL-OF-THE-OBJECTIVE.", text)
         self.assertIn("Operator request this plan was prepared for: " + REQUEST, text)
         self.assertIn(f"Runs in target {REPO}, checkout {self.checkout}", text)
+        self.assertIn("Audit: backend anthropic-api, model claude-opus-5-5, login api-key, diffs up to 150000 bytes", text)
+        self.assertEqual(ready["binding"]["audit"]["model"], "claude-opus-5-5")
         for item in plan["tasks"]:  # the exact ticket body, line by line
             for line in item["queue_ticket"]["body"].splitlines():
                 self.assertIn("    | " + line, text)

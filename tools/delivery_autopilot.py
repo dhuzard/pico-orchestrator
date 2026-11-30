@@ -24,7 +24,12 @@ pre-check is a final `fail` without a model call.
 The PR must target the repository's current default branch. Immediately before
 merge, current checks and human reviews are read again at the audited head.
 
-The model audit is one Anthropic Messages API call with structured JSON output.
+The model audit is one model call with structured JSON output, on the backend the
+target selects (`backend`): `anthropic-api` (default; one Messages API call with
+the key from `provider_env_file`), `claude-code` or `codex-cli` (the operator's
+installed, logged-in CLI in a fresh, tool-less, isolated process; see
+tools/audit_backends.py). The backend and model are never substituted: an
+unavailable backend postpones the audit, a failed call is an attempt.
 The issue, the PR text and the diff are wrapped as untrusted data and the system
 prompt says any instruction inside them is to be ignored. The pass rule is
 applied here, not by the model: verdict `pass`, intent matches, every acceptance
@@ -54,13 +59,16 @@ import jsonschema
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import activity  # noqa: E402
+import audit_backends  # noqa: E402
 import delivery_batch  # noqa: E402
 import delivery_observer  # noqa: E402
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 MODEL = re.compile(r"^[a-z0-9][a-z0-9.-]{0,99}$")
 MERGE_FLAGS = {"merge": "--merge", "squash": "--squash", "rebase": "--rebase"}
-DEFAULTS = {"merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 150000}
+DEFAULTS = {"merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 150000,
+            "backend": audit_backends.API, "auth": "subscription"}
+CLI_TIMEOUT_SECONDS = 900
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = 300  # 5, then 10 minutes
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -176,13 +184,47 @@ def settings(cfg: dict, repository: str) -> dict | None:
     return (cfg.get("delivery_autopilot") or {}).get(str(repository).casefold())
 
 
+def audit_binding(options: dict) -> dict:
+    """What a batch approval binds about the audit: backend, the RESOLVED model id, login kind allowed, diff ceiling.
+
+    Pure configuration (no process is started). A CLI backend without an explicit model resolves PICO's `high`
+    profile to its backend model id here, so a later profile change is a change of this binding.
+    Raises audit_backends.Unavailable when that profile cannot be resolved.
+    """
+    backend = options.get("backend", audit_backends.API)
+    return {"backend": backend, "model": options.get("model") or audit_backends.default_model(backend),
+            "auth": "api-key" if backend == audit_backends.API else options.get("auth") or "subscription",
+            "max_diff_bytes": options["max_diff_bytes"]}
+
+
+def audit_drift(options: dict, granted: dict | None) -> str | None:
+    """Why the live audit configuration is not the one a batch entry's approval bound, or None. None outside a batch.
+
+    A batch approved before audit backends existed bound none; it keeps exactly what existed then (the
+    `anthropic-api` backend) and gains nothing new.
+    """
+    if granted is None:
+        return None
+    try:
+        live = audit_binding(options)
+    except audit_backends.Unavailable as exc:
+        return f"the audit model cannot be resolved ({exc.code})"
+    bound = granted.get("audit")
+    if bound is None:
+        return None if live["backend"] == audit_backends.API else \
+            f"this batch was approved before audit backends existed and allows only {audit_backends.API}, not {live['backend']}"
+    moved = [f"{name} {bound.get(name)} -> {live[name]}" for name in ("backend", "model", "auth", "max_diff_bytes")
+             if bound.get(name) != live[name]]
+    return "; ".join(moved) or None
+
+
 def validate_config(raw, targets: dict, expected: dict, has_target_credentials: bool, provider_env) -> dict:
     """Normalize `delivery_autopilot` from dispatcher.json; ValueError on anything unexpected."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("delivery_autopilot must map allowed repositories to settings")
-    result = {}
+    result, needs_key = {}, False
     for repo, options in raw.items():
         if not isinstance(repo, str) or repo.casefold() not in targets:
             raise ValueError("delivery_autopilot targets must be on the allowlist")
@@ -191,8 +233,25 @@ def validate_config(raw, targets: dict, expected: dict, has_target_credentials: 
         merged = {**DEFAULTS, **options}
         if merged["merge_method"] not in MERGE_FLAGS:
             raise ValueError("delivery_autopilot merge_method must be merge, squash or rebase")
-        if not isinstance(merged["model"], str) or not MODEL.fullmatch(merged["model"]):
+        if merged["backend"] not in audit_backends.BACKENDS:
+            raise ValueError(f"delivery_autopilot backend must be one of {', '.join(audit_backends.BACKENDS)}")
+        if merged["backend"] == audit_backends.API:
+            if "auth" in options:
+                raise ValueError("delivery_autopilot auth applies to the claude-code and codex-cli backends only")
+            needs_key = True
+            del merged["auth"]
+        else:
+            if merged["auth"] not in audit_backends.AUTH_MODES:
+                raise ValueError(f"delivery_autopilot auth must be one of {', '.join(audit_backends.AUTH_MODES)}")
+            if "model" not in options:
+                merged["model"] = None  # PICO's `high` model profile of that family, resolved at audit time
+        if ("model" in options or merged["model"] is not None) and (
+                not isinstance(merged["model"], str) or not MODEL.fullmatch(merged["model"])):
             raise ValueError("delivery_autopilot model must be a model id")
+        if merged["backend"] == audit_backends.CLAUDE and merged["model"] is not None \
+                and not audit_backends.CLAUDE_MODEL.fullmatch(merged["model"]):
+            raise ValueError("delivery_autopilot model for claude-code must be a full model id such as claude-opus-5-5, "
+                             "not an alias")
         size = merged["max_diff_bytes"]
         if type(size) is not int or not 1 <= size <= 2_000_000:
             raise ValueError("delivery_autopilot max_diff_bytes must be an integer from 1 to 2000000")
@@ -201,8 +260,8 @@ def validate_config(raw, targets: dict, expected: dict, has_target_credentials: 
         result[repo.casefold()] = merged
     if result and not has_target_credentials:
         raise ValueError("delivery_autopilot needs separate target credentials (target_gh_config_dir)")
-    if result and provider_env is None:
-        raise ValueError("delivery_autopilot needs provider_env_file (ANTHROPIC_API_KEY)")
+    if needs_key and provider_env is None:
+        raise ValueError("delivery_autopilot needs provider_env_file (ANTHROPIC_API_KEY) for the anthropic-api backend")
     return result
 
 
@@ -219,6 +278,13 @@ def initialize(db: sqlite3.Connection) -> None:
         comment_posted INTEGER NOT NULL DEFAULT 0, merged_sha TEXT, merged_at TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         PRIMARY KEY (repository, pr_number, head_sha))""")
+    # Audit provenance (additive): where the audit ran, how it was authenticated, how long it took, and whether the
+    # token columns hold usage the backend reported (0) or nothing was reported at all (NULL/0 with usage_observed 0).
+    present = {row[1] for row in db.execute("PRAGMA table_info(delivery_audits)")}
+    for column, kind in (("backend", "TEXT"), ("backend_version", "TEXT"), ("auth_mode", "TEXT"),
+                         ("duration_ms", "INTEGER"), ("usage_observed", "INTEGER")):
+        if column not in present:
+            db.execute(f"ALTER TABLE delivery_audits ADD COLUMN {column} {kind}")
     db.commit()
 
 
@@ -589,6 +655,25 @@ def call_model(key: str, model: str, prompt: str, *, opener=urllib.request.urlop
     return report, usage
 
 
+def call_cli(session: dict, prompt: str, *, timeout: int = CLI_TIMEOUT_SECONDS) -> tuple[dict, dict]:
+    """The same audit on a CLI backend: same system prompt, same schema, same validation. Returns (report, usage)."""
+    try:
+        report, usage, _ = audit_backends.run_audit(session, SYSTEM_PROMPT, prompt, REPORT_SCHEMA, timeout=timeout)
+    except audit_backends.Failed as exc:
+        error = AutopilotError(f"{session['backend']}: {exc}"[:300])
+        error.usage = exc.usage
+        raise error from None
+    except Exception as exc:  # noqa: BLE001 - a started audit always counts as an attempt
+        raise AutopilotError(f"{session['backend']}: AUDIT_BACKEND_FAILED: {type(exc).__name__}") from None
+    try:
+        jsonschema.validate(report, REPORT_SCHEMA)
+    except jsonschema.ValidationError:
+        error = AutopilotError(f"{session['backend']}: AUDIT_OUTPUT_INVALID: the report does not match the schema")
+        error.usage = usage
+        raise error from None
+    return report, usage
+
+
 def decide(report: dict, required_criteria: list[str], prechecks_passed: bool = True) -> tuple[bool, list[str]]:
     """The pass rule, applied in code. Returns (passed, reasons for failing)."""
     reasons = []
@@ -621,9 +706,12 @@ def comment_marker(head: str) -> str:
 
 def report_comment(rec: dict, passed: bool, reasons: list[str], report: dict | None, blocked: str | None) -> str:
     head = rec["head_sha"]
+    tokens = "tokens not reported by the backend" if rec.get("usage_observed") == 0 and rec.get("model") else \
+        f"tokens in/out {rec.get('input_tokens') or 0}/{rec.get('output_tokens') or 0}"
+    where = f" · backend `{_md(rec['backend'], 40)}` ({_md(rec.get('auth_mode'), 60)})" if rec.get("backend") else ""
+    took = f" · {round(rec['duration_ms'] / 1000)} s" if type(rec.get("duration_ms")) is int else ""
     lines = [comment_marker(head), f"## Pico automatic audit: **{'PASS' if passed else 'FAIL'}**", "",
-             f"Commit `{head}` · model `{rec.get('model') or 'none'}` · "
-             f"tokens in/out {rec.get('input_tokens') or 0}/{rec.get('output_tokens') or 0}", ""]
+             f"Commit `{head}` · model `{rec.get('model') or 'none'}`{where} · {tokens}{took}", ""]
     if passed:
         lines.append("The audit passed. Pico will attempt to merge this exact commit; check the pull request state for the result.")
     else:
@@ -742,17 +830,46 @@ def _batch_gate(call):
         raise AutopilotError(str(exc)) from None
 
 
+def _paused_for_drift(cfg, db, options, grant, label, rec=None) -> bool:
+    """Batch entries only: pause the batch when the audit configuration, or the audit on record, is not the approved one."""
+    drift = audit_drift(options, grant)
+    bound = (grant or {}).get("audit")
+    if drift is None and rec is not None and grant is not None:
+        allowed = (bound["backend"], bound["model"]) if bound else (audit_backends.API, rec.get("model"))
+        # Rows written before backends existed have no backend: they were anthropic-api audits.
+        if (rec.get("backend") or audit_backends.API, rec.get("model")) != allowed:
+            drift = f"the passing audit ran on {rec.get('backend')} {rec.get('model')}, not the approved {allowed[0]} {allowed[1]}"
+    if drift is None:
+        return False
+    delivery_batch.pause_for_drift(cfg, db, grant["batch_id"], drift)
+    _notice(f"{label}: batch paused: audit configuration changed after approval: {drift}")
+    return True
+
+
 def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, opener, sender, now,
            grant=None) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = (rec["attempts"] if rec else 0) + 1
-    try:
-        key = api_key(cfg)
-    except CredentialUnavailable as exc:
+    backend = options.get("backend", audit_backends.API)
+    if _paused_for_drift(cfg, db, options, grant, label):
+        return None
+    try:  # preflight: nothing is started and no attempt is used when the configured backend cannot run
+        if backend == audit_backends.API:
+            key = api_key(cfg)
+            session = {"backend": backend, "model": options["model"], "version": API_VERSION, "auth_mode": "api-key"}
+        else:
+            session = audit_backends.prepare(options)
+    except (CredentialUnavailable, audit_backends.Unavailable) as exc:
         _notice(f"{label}: audit postponed: {exc}")
         return None
+    model = session["model"]
+    if grant is not None and grant.get("audit") is not None and model != grant["audit"]["model"]:
+        delivery_batch.pause_for_drift(cfg, db, grant["batch_id"], f"model {grant['audit']['model']} -> {model}")
+        return None
+    where = dict(backend=backend, backend_version=session["version"], auth_mode=session["auth_mode"])
     report, usage, blocked, task = None, {"input_tokens": 0, "output_tokens": 0}, None, None
+    started, observed = None, 0
     draft_ok = grant is not None
     try:
         pr = live_pr(gh_json, repo, number)
@@ -770,30 +887,42 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         require_eligible(again, repo, head, allow_draft=draft_ok)  # the diff belongs to the audited head
         require_default_base(gh_json, again, repo)
         prompt = build_prompt(task, pr, diff, ci_summary(item))
-        report, usage = call_model(key, options["model"], prompt, opener=opener)
+        started = time.monotonic()
+        if backend == audit_backends.API:
+            report, usage = call_model(key, model, prompt, opener=opener)
+            observed = 1
+        else:
+            report, usage = call_cli(session, prompt)
+            observed = int(usage.pop("observed", False))
     except Ineligible as exc:
         _write(db, item, status="ineligible", reason=str(exc)[:300])
         return None
     except Blocked as exc:
         blocked = str(exc)
     except AutopilotError as exc:
-        usage = getattr(exc, "usage", usage)
+        usage = dict(getattr(exc, "usage", usage))
+        observed = int(usage.pop("observed", backend == audit_backends.API and "usage" in vars(exc)))
         totals = dict(input_tokens=(rec["input_tokens"] if rec else 0) + usage["input_tokens"],
-                      output_tokens=(rec["output_tokens"] if rec else 0) + usage["output_tokens"])
+                      output_tokens=(rec["output_tokens"] if rec else 0) + usage["output_tokens"],
+                      usage_observed=int(bool(observed or (rec or {}).get("usage_observed"))),
+                      duration_ms=round((time.monotonic() - started) * 1000) if started is not None else None, **where)
         if attempt < MAX_ATTEMPTS:
-            _write(db, item, status="retry", attempts=attempt, reason=str(exc)[:300], model=options["model"],
+            _write(db, item, status="retry", attempts=attempt, reason=str(exc)[:300], model=model,
                    next_attempt_at=now + BACKOFF_SECONDS * 2 ** (attempt - 1), **totals)
             _notice(f"{label}: audit attempt {attempt} of {MAX_ATTEMPTS} failed: {exc}")
             return "retry"
         reason = f"no audit after {MAX_ATTEMPTS} attempts: {exc}"
         saved = _write(db, item, status="failed", attempts=attempt, reason=reason[:300], verdict="error",
-                       model=options["model"], **totals)
+                       model=model, **totals)
         _fail(cfg, db, item, saved, [reason], None, None, gh_json=gh_json, sender=sender, now=now)
         return "failed"
     totals = dict(input_tokens=(rec["input_tokens"] if rec else 0) + usage["input_tokens"],
                   output_tokens=(rec["output_tokens"] if rec else 0) + usage["output_tokens"])
+    if report:  # a pre-check failure made no model call: it has no backend, duration or usage to record
+        totals.update(usage_observed=int(bool(observed or (rec or {}).get("usage_observed"))),
+                      duration_ms=round((time.monotonic() - started) * 1000), **where)
     passed, reasons = decide(report, task["criteria_items"], prechecks_passed=blocked is None) if report else (False, [f"pre-check: {blocked}"])
-    common = dict(attempts=attempt, model=options["model"] if report else None, risk=(report or {}).get("risk"),
+    common = dict(attempts=attempt, model=model if report else None, risk=(report or {}).get("risk"),
                   verdict=(report or {}).get("verdict", "blocked"), report=json.dumps(report, sort_keys=True) if report else None,
                   **totals)
     if not passed:
@@ -867,6 +996,8 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = rec["merge_attempts"] + 1
+    if _paused_for_drift(cfg, db, options, grant, label, rec):
+        return None  # nothing is marked ready or merged; the operator authorizes the changed audit or restores it
     try:
         pr = live_pr(gh_json, repo, number)
         if rec["merge_attempts"] and pr.get("merged_at") and pr["head"]["sha"] == head:

@@ -220,7 +220,8 @@ class OptInTest(AutopilotBase):
         cfg = load(**creds, delivery_autopilot={"Acme/Tool": {"max_diff_bytes": 1000}},
                    notify={"telegram_env_file": str(self.root / "telegram.env")})
         self.assertEqual(cfg["delivery_autopilot"][REPO],
-                         {"merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 1000})
+                         {"merge_method": "merge", "model": "claude-opus-5-5", "max_diff_bytes": 1000,
+                          "backend": "anthropic-api"})
         self.assertEqual(cfg["notify"]["telegram_env_file"], self.root / "telegram.env")
         refused = [
             dict(creds, delivery_autopilot={"other/repo": {}}),

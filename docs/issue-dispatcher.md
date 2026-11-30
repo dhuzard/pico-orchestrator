@@ -333,8 +333,131 @@ that is not listed behaves exactly as before: the dispatcher never merges.
 
 The three per-target settings are optional and default to the values shown. The
 target must also have `delivery_expected_checks` and separate target credentials
-(`target_gh_config_dir`), and `provider_env_file` must be set; the dispatcher refuses
-to start otherwise. `provider_env_file` is a `KEY=VALUE` file, mode 0600, owned by
+(`target_gh_config_dir`); the dispatcher refuses to start otherwise.
+
+### Audit backend
+
+Each target chooses where its audit model call runs with `backend`. The audit
+itself (prompt, report schema, pass rule, three attempts per commit, every merge
+gate) is the same on all of them.
+
+| `backend` | Runs | Needs | Default `model` |
+| --- | --- | --- | --- |
+| `anthropic-api` (default) | One Anthropic Messages API request from the dispatcher | `provider_env_file` with `ANTHROPIC_API_KEY` (billed API usage) | `claude-opus-5-5` |
+| `claude-code` | The installed Claude Code CLI, print mode | `claude` on the service user's PATH, logged in (`claude auth status`) | PICO's Claude `high` profile (`pico models show`) |
+| `codex-cli` | The installed Codex CLI, `codex exec` | `codex` on the service user's PATH, logged in (`codex login status`) | PICO's Codex `high` profile, without the `openai-codex/` prefix |
+
+```json
+"delivery_autopilot": {
+  "dhuzard/pico-pilot-target": {"backend": "claude-code"},
+  "acme/other":               {"backend": "codex-cli", "model": "gpt-6.1-sol", "auth": "subscription"}
+}
+```
+
+With only CLI backends configured, `provider_env_file` is not needed and no
+Anthropic API key has to exist. `model` is the backend's own model id; when it is
+omitted for a CLI backend it follows PICO's `high` model profile, read at audit
+time. For `claude-code` it must be a full id such as `claude-opus-5-5`: an alias
+(`opus`, `sonnet`) is refused, because what it resolves to can change. `auth` (CLI backends only) is `subscription` (default), `api-key` or `any`.
+
+**Nothing is substituted.** The configured backend and model are the only ones
+used: there is no fallback model, no second backend, and with `auth:
+subscription` the provider API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`OPENAI_API_KEY`, `CODEX_API_KEY`) are not passed to the auditor. For Claude Code
+no other `ANTHROPIC_*` or `CLAUDE_*` variable is passed either, except
+`CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_OAUTH_TOKEN` (where its login lives): a base
+URL, provider switch, custom header or model-alias override in the dispatcher's
+environment cannot redirect or re-bill the audit. A login counts as a subscription
+only when `claude auth status` reports the first-party provider with method
+`claude.ai` or `oauth_token`, or `codex login status` reports ChatGPT; anything
+else, including a method PICO does not know, is refused
+(`AUDIT_AUTH_MODE_REFUSED`). A paid key, or your own provider variables, are used
+only when you set `auth` to `api-key` or `any`.
+
+**Isolation.** Every CLI audit is a new process in a new, empty, private
+directory that is deleted afterwards, with an allowlisted environment: PATH,
+locale, proxy and CA variables, and what the CLI needs to find its login. It has
+no GitHub token, `GH_CONFIG_DIR`, SSH agent or Git variable. The prompt arrives on
+stdin and already contains everything the auditor may see.
+
+- Claude Code runs with `--tools ""` (no built-in tool at all), `--strict-mcp-config`
+  (no MCP server), `--setting-sources ""` and hooks disabled (no user or project
+  settings), `--disable-slash-commands`, `--no-session-persistence`, the audit's
+  own `--system-prompt` and `--json-schema`. It cannot read or write a file or run
+  a command. Every model the run reports must be exactly the requested id (or its
+  dated form); a substring, a prefix or a second model is `AUDIT_MODEL_MISMATCH`.
+- Codex runs with `--sandbox read-only`, `--ephemeral`, `--ignore-user-config`,
+  `--ignore-rules`, `--output-schema`, and `HOME` set to the empty directory (its
+  login is found through `CODEX_HOME`). Codex keeps a shell tool in this mode and
+  the read-only sandbox does not hide the service user's readable files, so the
+  event stream is checked: an audit in which the model ran a command, changed a
+  file, called an MCP tool, searched the web or spawned an agent is discarded
+  (`AUDIT_TOOL_USE`) and counts as a failed attempt. That detects tool use; it
+  does not prevent a read. Run the dispatcher as a dedicated service user if that
+  matters. Codex does not report which model served the run, so the recorded
+  model is the requested one.
+
+**Failing closed.** Before each audit the backend is checked without starting a
+model: the executable, its version (Claude Code's minimum for the model, from
+`routing/backend-compatibility.json`), that every flag used is in its `--help`,
+and the login. A failure there postpones the audit with one journal line and uses
+no attempt, exactly like a missing API key: `AUDIT_BACKEND_UNAVAILABLE`,
+`AUDIT_BACKEND_UNSUPPORTED`, `AUDIT_AUTH_UNAVAILABLE`, `AUDIT_AUTH_MODE_REFUSED`,
+`AUDIT_MODEL_UNRESOLVED`. Nothing is merged while it lasts. A started audit that
+ends in `AUDIT_TIMEOUT` (15 minutes; the process group is killed and the dispatcher
+stops waiting five seconds later even if a detached descendant survives),
+`AUDIT_QUOTA_EXHAUSTED`, `AUDIT_AUTH_FAILED`, `AUDIT_TOOL_USE`,
+`AUDIT_MODEL_MISMATCH`, `AUDIT_OUTPUT_INVALID` or `AUDIT_BACKEND_FAILED` is one of
+the three attempts; after the third the delivery is `audit_failed`. So is any
+unexpected error of a started audit. The CLI's error text is classified into those
+codes; only the code and the CLI's short result type are stored and posted.
+
+**Batches.** A batch approval binds these settings (see
+[Multi-issue delivery batches](#multi-issue-delivery-batches-opt-in-130)). They are
+re-read from the live configuration before an entry is dispatched, before its
+audit and before its mark-ready and merge; the audit on record must also have run
+on the approved backend and model (for Codex, the requested model: it does not
+report the one that served), and the CLI's preflight must resolve the approved
+model. Any difference pauses the batch with `AUDIT_BACKEND_CHANGED` before a launch
+(a repair included), a model call or a GitHub write, and uses no audit attempt. Resuming
+re-confirms the *same* plan, so it only continues once the approved settings are
+back; to run with different audit settings, cancel and authorize a new batch. A
+batch authorized before these settings were bound keeps exactly what existed then:
+it may run only on `anthropic-api`, and switching its target to a CLI backend
+pauses it. A single (non-batch) approval is not bound to audit settings; its
+delivery is audited with the target's current configuration, as before.
+
+**Provenance.** Each audit row records `backend`, `backend_version`, `model`,
+`auth_mode` (for example `subscription (claude.ai)`), `duration_ms`, the input and
+output tokens the backend reported, and `usage_observed`. When a backend reports no
+usage the PR comment says "tokens not reported by the backend" instead of zero.
+This applies to `anthropic-api` too: its audit itself is unchanged, but its rows
+and PR comments now carry the backend, login kind and duration, and a run that
+never got a usage report reads "not reported" where it used to read `0/0`.
+A subscription login has no per-call price; no cost is computed.
+
+**Status.** `codex-cli` is **experimental and unvalidated**: do not rely on it
+for unattended merges until its smoke test passes on your host. The Claude Code backend was exercised once for real (Claude Code
+2.1.332, a small model, one synthetic diff) through the opt-in smoke test below.
+The Codex backend has only run against scripted fakes: its flags and event format
+were read from the Codex source, and `--sandbox`, `--model`, `--cd` and `--config`
+could not be confirmed there, which is why the preflight checks them against
+`codex exec --help`. Run the smoke test on the dispatcher host before relying on
+either:
+
+```bash
+PICO_AUDIT_SMOKE=claude-code python -m pytest -q tests/test_audit_backends.py -k smoke -s
+PICO_AUDIT_SMOKE=codex-cli   python -m pytest -q tests/test_audit_backends.py -k smoke -s
+# optional: PICO_AUDIT_SMOKE_MODEL=<model id>  PICO_AUDIT_SMOKE_AUTH=subscription|api-key|any
+```
+
+It makes one real audit of a five-line synthetic diff with the installed, logged-in
+CLI and prints the backend, version, whether the login is a subscription, the served
+model, tokens and seconds.
+
+### The `anthropic-api` key
+
+`provider_env_file` (required only when a target uses `anthropic-api`) is a `KEY=VALUE` file, mode 0600, owned by
 the service user. Only `ANTHROPIC_API_KEY` is read, by the dispatcher process itself,
 at audit time, and sent only in the `x-api-key` header of the audit request: it is
 never put in the environment of `gh`, `pico` or any child, and never logged. An
@@ -368,8 +491,9 @@ files are left for human review. The queue issue must still be open, have the
 `pico:queued` label and match the digest that was approved; closing, unqueueing
 or editing it stops automatic merging.
 
-**The model audit** is one Anthropic Messages API request (`model`, default
-`claude-opus-5-5`, effort `high`) with structured output: a JSON schema the answer
+**The model audit** is one model call on the target's [audit backend](#audit-backend)
+(by default one Anthropic Messages API request, `model` `claude-opus-5-5`; effort
+`high` on every backend) with structured output: a JSON schema the answer
 must match (`verdict` pass|fail, `risk`, a 3 to 5 sentence plain-language `summary`,
 `intent_matches`, one `acceptance_criteria_met` entry per criterion with evidence,
 and `findings` with severity critical|high|medium|low|info, title, file, line and
@@ -460,7 +584,11 @@ separate credentials; a missing, invalid or insufficient default-branch policy;
 or limits out of range (1–10 issues, 0–2 repairs per issue, at most 24 hours,
 risk ceiling `low` or `medium`). The plan digest binds every issue digest and
 execution id, the order, the limits, the per-run duration and call caps, the
-aggregate ledger, the expected checks, the merge method and the policy blob.
+aggregate ledger, the expected checks, the merge method, the policy blob and the
+[audit settings](#audit-backend): backend, model, login kind (`auth`) and
+`max_diff_bytes`. The model is bound as its resolved id: for a CLI backend without
+an explicit `model`, the id PICO's `high` profile resolves to when the plan is
+built, not the profile name. The plan preview shows them on an `Audit:` line.
 
 **Execution, one issue at a time per batch:**
 
@@ -469,7 +597,8 @@ aggregate ledger, the expected checks, the merge method and the policy blob.
    before, the issue is re-read (an edit blocks the entry with `ISSUE_CHANGED`),
    the dispatcher configuration must still match the plan (`PLAN_INPUTS_CHANGED`
    pauses), the live policy must still grant the permissions above
-   (`AUTHORITY_REVOKED` pauses), and the current default branch must contain each
+   (`AUTHORITY_REVOKED` pauses), the audit settings must still be the approved ones
+   (`AUDIT_BACKEND_CHANGED` pauses), and the current default branch must contain each
    prerequisite's merge commit. The run is told that base commit and to deliver
    exactly one PR for the issue.
 2. A completed execution only moves the entry to `awaiting_merge`. The autopilot

@@ -1189,6 +1189,7 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
             lines += ["", f"Autonomous merge: permitted now ({binding['delivery']['merge_method']}, expected checks "
                       f"{', '.join(binding['delivery']['expected_checks'])}), queue {binding['queue']}.",
                       f"Runs in target {binding['repository']}, checkout {binding['checkout']}.",
+                      delivery_batch.audit_line(binding.get("audit")),
                       f"Approval digest: {ready['approval_digest']}"]
     if tickets:
         lines += ["", "Exact queue tickets (this text, and nothing else, is what each run is given):"]
