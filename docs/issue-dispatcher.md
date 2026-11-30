@@ -218,6 +218,13 @@ The unit has **no dependency on `moltis.service`**. It runs as `pico` in the sup
 - `gh issue list` is not used for authorization; non-operator comments, labels and issue contents never grant execution.
 - Integrate #34, #63 and #87 before calling this a production unattended coding system. Add a real WSL/Windows sign-in and service restart pilot, with mock-agent tests first.
 
+## Standing-rule design work (shadow only)
+
+[Standing-rule shadow evaluation](standing-rule-shadow.md) provides an offline,
+disabled-only schema and structural eligibility evaluator. It is not wired into
+this dispatcher and cannot authorize execution or publication. Exact interactive
+approval above remains required; a shadow-eligible result never substitutes for it.
+
 ## Delivery observation and human handoff
 
 Completed, partial, blocked and interrupted executions are reconciled on every service poll, including after restart. The execution outcome remains unchanged; a separate SQLite delivery projection records the observed publication, PR head, CI, human review, attention reason and next action. `status` includes this projection in each task's `delivery` field. The observer only reads GitHub and local provenance; it never starts a model, repairs code, approves, merges or deploys. Repairs require a separate explicitly authorized execution; no comment grants authority.
