@@ -16,6 +16,11 @@ All notable changes to PICO are recorded here. The format follows
   the block (`admission_blocks`); `pico batch executions` inventory and one-record, confirmation-gated
   quarantine (never deletes, never signals a process); the reason a `batch run` stopped is stored and
   shown with the recovery step.
+- Changed (#144): a batch-owned approval is authorized again at every actual launch, including a retry
+  after the global launch barrier, crash recovery without an execution, and repairs. A paused batch, a
+  pending prerequisite or unreadable GitHub holds it; a cancelled, expired or blocked entry, an edited
+  issue, or a closed or moved repair pull request withdraws it. Promotion and the launch gate share one
+  set of checks. Manual single approvals are unchanged.
 - Changed: a batch plan can be approved only when the operator affirmatively asked for automatic merging (request
   text or `--allow-merge`); a request that does not mention merging is `MERGE_NOT_AUTHORIZED`.
 - Changed: the Python and TypeScript test runs use throwaway state and configuration directories;

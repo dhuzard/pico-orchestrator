@@ -667,14 +667,14 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     return [f"repair:{entry['issue']}"]
 
 
-def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list[str]:
-    """Write the next entry's dispatcher approval, after re-verifying everything it rests on."""
+def _conditions(cfg, db, batch_id: str, plan: dict, entry, task, *, gh_json) -> tuple[str, object]:
+    """Everything a launch of this entry rests on, read live. One implementation for promotion and for the launch gate.
+
+    Returns ("ok", authority), or why not: ("pause", reason) and ("drift", reason) stop the whole batch until the
+    operator acts, ("block", reason) ends this entry, ("wait", reason) means the evidence is not there yet.
+    Raises AuthorityUnavailable when GitHub cannot be read: unknown is never permission.
+    """
     import delivery_autopilot
-    import issue_dispatcher as disp
-    batch_id = batch["batch_id"]
-    if db.execute(f"SELECT 1 FROM approvals WHERE state IN ({','.join('?' * len(DISPATCHER_ACTIVE))}) LIMIT 1",
-                  DISPATCHER_ACTIVE).fetchone():
-        return []  # the dispatcher runs one job at a time
     limits, delivery = plan["limits"], plan["delivery"]
     current = {"duration": cfg.get("duration"), "calls": cfg.get("calls"),
                "checks": sorted((cfg.get("delivery_expected_checks") or {}).get(plan["repository"].casefold()) or []),
@@ -683,13 +683,104 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     if (current["duration"] != limits["max_duration_seconds"] or current["calls"] != limits["max_lead_calls"]
             or current["checks"] != delivery["expected_checks"] or current["checkout"] != plan["checkout"]
             or current["ledger"] != limits["aggregate_ledger"]):
-        return _pause(cfg, db, batch_id, "PLAN_INPUTS_CHANGED: the dispatcher configuration no longer matches the plan")
+        return "pause", "PLAN_INPUTS_CHANGED: the dispatcher configuration no longer matches the plan"
     options = delivery_autopilot.settings(cfg, plan["repository"])
     if not options or options["merge_method"] != delivery["merge_method"] or "target_gh_config_dir" not in cfg:
-        return _pause(cfg, db, batch_id, "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed")
+        return "pause", "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed"
     drift = delivery_autopilot.audit_drift(options, {"audit": plan.get("audit")})
     if drift:
-        return pause_for_drift(cfg, db, batch_id, drift)
+        return "drift", drift
+    root = next((x["execution_id"] for x in plan["issues"] if x["number"] == entry["issue"]), None)
+    if task.digest != entry["digest"] or task.repo.casefold() != plan["repository"].casefold() \
+            or task.checkout != plan["checkout"] or task.execution_id != root:
+        return "block", "ISSUE_CHANGED: the queue issue changed after the batch was authorized"
+    try:
+        authority = live_authority(gh_json, plan["repository"])
+        require_permissions(authority, REQUIRED_PERMISSIONS)
+    except AuthorityDenied as exc:
+        return "pause", f"AUTHORITY_REVOKED: {exc}"
+    for number in json.loads(entry["depends_on"]):
+        dep = db.execute("SELECT state, merged_sha FROM delivery_batch_entries WHERE batch_id=? AND issue=?",
+                         (batch_id, number)).fetchone()
+        if dep is None or dep["state"] != "delivered" or not dep["merged_sha"]:
+            return "wait", f"prerequisite queue #{number} is not delivered"
+        if not contains(gh_json, plan["repository"], dep["merged_sha"], authority["commit"]):
+            return "wait", f"the default branch does not contain the merge of prerequisite queue #{number}"
+    return "ok", authority
+
+
+def launch_gate(cfg, db, row, task, *, gh_json, clock=time.time) -> tuple[str, str]:
+    """Whether the dispatcher may START this approval's execution right now (#144). ("launch"|"hold"|"withdraw", why).
+
+    Promotion checked everything once, but a launch can happen much later: after the global launch barrier
+    clears, or when a restart finds an approval with no execution. So every actual start of a batch-owned
+    approval, repairs included, proves again: the batch is active and inside its time limit, this exact entry is
+    the one dispatched under this execution id, and every live condition of `_conditions` still holds. An
+    approval that is not a batch's is not this function's business ("launch": manual approvals are unchanged).
+
+    "hold" keeps the approval and launches nothing (paused batch, pending or unreadable evidence). "withdraw"
+    means it must never launch (cancelled, expired, blocked or skipped entry, edited issue, closed or moved
+    repair PR). The gate runs immediately before the launch; a pause that lands in the instant between its last
+    read and the process start is the one remaining race, and the launched run is then handled like any running
+    execution of a paused batch.
+    """
+    try:
+        entry = db.execute("SELECT * FROM delivery_batch_entries WHERE issue=? AND execution_id=? ORDER BY updated_at DESC",
+                           (row["number"], row["execution_id"])).fetchone()
+    except sqlite3.OperationalError:
+        entry = None
+    if entry is None:
+        return "launch", "not a batch entry"
+    batch_id = entry["batch_id"]
+    batch = _batch(db, batch_id)
+    if entry["state"] != "dispatched":
+        return "withdraw", f"BATCH_ENTRY_{entry['state'].upper()}: {batch_id} no longer dispatches this entry"
+    if batch["state"] == "paused":
+        return "hold", f"BATCH_PAUSED: {batch['reason'] or 'paused'}"
+    if batch["state"] != "active":
+        return "withdraw", f"BATCH_{batch['state'].upper()}: {batch_id} is {batch['state']}"
+    if clock() >= batch["deadline"]:
+        return "withdraw", "BATCH_TIME_EXHAUSTED: the batch's time limit has passed"
+    plan = json.loads(batch["plan"])
+    try:
+        kind, detail = _conditions(cfg, db, batch_id, plan, entry, task, gh_json=gh_json)
+        if kind == "ok" and entry["context"]:  # a repair: only the approved pull request, at the approved head
+            pr = _read(gh_json, ["api", f"repos/{plan['repository']}/pulls/{entry['pr_number']}"])
+            head = ((pr.get("head") or {}).get("sha")) if isinstance(pr, dict) else None
+            if not isinstance(pr, dict) or pr.get("state") != "open" or pr.get("merged_at"):
+                kind, detail = "block", "PR_CLOSED: the pull request to repair is no longer open"
+            elif head != entry["head_sha"]:
+                kind, detail = "block", "PR_CHANGED: the pull request moved after the repair was dispatched"
+    except AuthorityUnavailable as exc:
+        return "hold", f"AUTHORITY_UNAVAILABLE: {exc}"
+    if kind == "ok":
+        # Last, and cheap: the operator may have paused or cancelled while GitHub was being read.
+        again = _batch(db, batch_id)
+        still = db.execute("SELECT state FROM delivery_batch_entries WHERE batch_id=? AND issue=?", (batch_id, entry["issue"])).fetchone()
+        if again["state"] == "paused":
+            return "hold", "BATCH_PAUSED: paused while the launch was being verified"
+        if again["state"] != "active" or still["state"] != "dispatched":
+            return "withdraw", f"BATCH_{again['state'].upper()}: changed while the launch was being verified"
+        return "launch", "verified"
+    if kind == "wait":
+        return "hold", f"PREREQUISITE_PENDING: {detail}"
+    if kind == "block":
+        _block(cfg, db, entry, str(detail))
+        return "withdraw", str(detail)
+    if kind == "drift":
+        pause_for_drift(cfg, db, batch_id, str(detail))
+        return "hold", f"AUDIT_BACKEND_CHANGED: {detail}"
+    _pause(cfg, db, batch_id, str(detail))
+    return "hold", str(detail)
+
+
+def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list[str]:
+    """Write the next entry's dispatcher approval, after re-verifying everything it rests on."""
+    import issue_dispatcher as disp
+    batch_id = batch["batch_id"]
+    if db.execute(f"SELECT 1 FROM approvals WHERE state IN ({','.join('?' * len(DISPATCHER_ACTIVE))}) LIMIT 1",
+                  DISPATCHER_ACTIVE).fetchone():
+        return []  # the dispatcher runs one job at a time
     try:
         task = disp.parse_task(read_issue(entry["issue"]), cfg)
     except disp.TaskInvalid as exc:
@@ -697,20 +788,16 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     except disp.DispatcherError as exc:
         print(f"pico-batch: queue #{entry['issue']}: waiting: {exc}", file=sys.stderr, flush=True)
         return []
-    if task.digest != entry["digest"] or task.repo.casefold() != plan["repository"].casefold() \
-            or task.checkout != plan["checkout"] or task.execution_id != entry["execution_id"]:
-        return _block(cfg, db, entry, "ISSUE_CHANGED: the queue issue changed after the batch was authorized")
-    try:
-        authority = live_authority(gh_json, plan["repository"])
-        require_permissions(authority, REQUIRED_PERMISSIONS)
-    except AuthorityDenied as exc:
-        return _pause(cfg, db, batch_id, f"AUTHORITY_REVOKED: {exc}")
-    deps = json.loads(entry["depends_on"])
-    for number in deps:
-        merged = db.execute("SELECT merged_sha FROM delivery_batch_entries WHERE batch_id=? AND issue=?",
-                            (batch_id, number)).fetchone()["merged_sha"]
-        if not contains(gh_json, plan["repository"], merged, authority["commit"]):
-            return []  # GitHub has not caught up with the merge yet; the next poll re-reads
+    kind, detail = _conditions(cfg, db, batch_id, plan, entry, task, gh_json=gh_json)
+    if kind == "pause":
+        return _pause(cfg, db, batch_id, str(detail))
+    if kind == "drift":
+        return pause_for_drift(cfg, db, batch_id, str(detail))
+    if kind == "block":
+        return _block(cfg, db, entry, str(detail))
+    if kind == "wait":
+        return []  # GitHub has not caught up with the merge yet; the next poll re-reads
+    authority, deps = detail, json.loads(entry["depends_on"])
     db.execute("BEGIN IMMEDIATE")
     try:
         if db.execute("SELECT 1 FROM approvals WHERE number=?", (entry["issue"],)).fetchone():

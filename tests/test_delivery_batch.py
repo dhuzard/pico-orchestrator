@@ -870,6 +870,193 @@ class AuditBindingTest(BatchBase):
                          "max_diff_bytes 150000 -> 7")
 
 
+class LaunchAuthorityTest(BatchBase):
+    """#144: a batch-owned approval is re-authorized at every actual launch, not only when it is promoted.
+
+    The live pilot showed the interval: promoted, `approved`, and refused at the global launch barrier for a
+    long time. Whatever changes in that interval must decide the launch that finally happens.
+    """
+
+    def hold_at_barrier(self):
+        real = self.world.pico
+        self.barrier = True
+
+        def pico(cfg, row, action, objective=""):
+            if action == "start" and self.barrier:
+                return {"ok": False, "error_code": "EXECUTION_GLOBAL_BARRIER", "error": "held", "blockers": [
+                    {"execution_id": "other", "status": "launched", "category": "active", "reason": "r", "repository_key": "k",
+                     "path": "/s/executions/k/other.json"}], "blocker_count": 1}
+            return real(cfg, row, action, objective)
+        patcher = patch.object(disp, "pico_action", side_effect=pico)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def promoted_and_held(self, **kwargs):
+        self.hold_at_barrier()
+        batch_id = self.authorize(**{"issues": (1,), "depends": {}, **kwargs})
+        self.tick(2)
+        self.assertEqual((self.world.started, self.approval(1)), ([], "approved"))
+        return batch_id
+
+    def approval(self, number):
+        row = self.db.execute("SELECT state FROM approvals WHERE number=?", (number,)).fetchone()
+        return row["state"] if row else None
+
+    def test_pause_while_held_at_the_barrier_prevents_the_launch_and_resume_launches_once(self):
+        batch_id = self.promoted_and_held()
+        batch.pause(self.cfg, self.db, batch_id)
+        self.barrier = False  # the unrelated execution finished
+        self.tick(4)
+        self.assertEqual((self.world.started, self.approval(1), self.state(batch_id)), ([], "approved", "paused"))
+        batch.resume(self.cfg, self.db, batch_id, lambda plan, value: value)
+        self.run_until_final(batch_id)
+        self.assertEqual((len(self.world.started), self.state(batch_id), len(self.world.merges())), (1, "finished", 1))
+
+    def test_revoked_or_changed_conditions_while_held_never_launch(self):
+        def revoke():
+            self.world.policy = policy(merge={"enabled": False})
+
+        def unwritable():
+            self.world.policy = policy(push_branch=False)
+
+        def audit():
+            self.cfg["delivery_autopilot"][REPO]["max_diff_bytes"] = 7
+
+        def config():
+            self.cfg["duration"] = 9999
+
+        def expire():
+            self.db.execute("UPDATE delivery_batches SET deadline=1")
+            self.db.commit()
+        cases = ((revoke, "paused", "AUTHORITY_REVOKED", "approved"), (unwritable, "paused", "AUTHORITY_REVOKED", "approved"),
+                 (audit, "paused", "AUDIT_BACKEND_CHANGED", "approved"), (config, "paused", "PLAN_INPUTS_CHANGED", "approved"),
+                 (expire, "blocked", "BATCH_TIME_EXHAUSTED", "cancelled"))
+        for change, batch_state, reason, approval in cases:
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                batch_id = self.promoted_and_held()
+                change()
+                self.barrier = False
+                self.tick(4)
+                self.assertEqual(self.world.started, [])
+                self.assertEqual((self.state(batch_id), self.approval(1)), (batch_state, approval))
+                self.assertIn(reason, batch._batch(self.db, batch_id)["reason"])
+                self.assertEqual((self.world.prs, self.world.merges()), ({}, []))
+
+    def test_cancel_and_edited_issue_while_held_never_launch(self):
+        batch_id = self.promoted_and_held()
+        batch.cancel(self.cfg, self.db, batch_id)
+        self.barrier = False
+        self.tick(4)
+        self.assertEqual((self.world.started, self.approval(1)), ([], None))
+        self.setUp()
+        batch_id = self.promoted_and_held()
+        self.world.issues[1]["body"] += "\nAlso delete the tests."
+        self.barrier = False
+        self.tick(4)
+        self.assertEqual((self.world.started, self.approval(1), self.state(batch_id)), ([], "stale", "blocked"))
+
+    def test_missing_prerequisite_ancestry_and_unreadable_github_hold_the_launch(self):
+        self.hold_at_barrier()
+        self.barrier = False
+        batch_id = self.authorize(issues=(1, 2), depends={2: [1]})
+        self.tick()  # entry 1 launches
+        self.barrier = True  # from now on nothing new may start
+        for _ in range(20):
+            if self.approval(2) == "approved" and disp.admission_blocks(self.db):
+                break
+            self.tick()  # entry 1 is delivered; entry 2 is promoted and held
+        self.assertEqual((self.entries(batch_id)[2]["state"], self.approval(2)), ("dispatched", "approved"))
+        merged, self.world.default_head = self.world.default_head, sha("root")  # the default branch was reset: the merge is gone
+        self.barrier = False
+        self.tick(3)
+        self.assertEqual(([i for i, _, _ in self.world.started], self.approval(2)), ([1], "approved"))
+        self.world.default_head = merged
+        real, self.down = self.world.gh_json, True
+
+        def gh_json(args):
+            if self.down and args == ["api", f"repos/{REPO}"]:
+                raise disp.DispatcherError("GitHub operation failed (exit 1): HTTP 502")
+            return real(args)
+        with patch.object(self.world, "gh_json", side_effect=gh_json):
+            self.tick(3)  # GitHub cannot be read: unknown is not permission
+            self.assertEqual([i for i, _, _ in self.world.started], [1])
+            self.down = False
+            self.run_until_final(batch_id)
+        self.assertEqual(([i for i, _, _ in self.world.started], self.state(batch_id)), ([1, 2], "finished"))
+
+    def test_restart_with_an_approval_left_launching(self):
+        # Without an execution record: the launch is authorized again, and a pause wins.
+        batch_id = self.promoted_and_held()
+        self.db.execute("UPDATE approvals SET state='launching' WHERE number=1")  # the dispatcher died right here
+        self.db.commit()
+        batch.pause(self.cfg, self.db, batch_id)
+        self.barrier = False
+        self.tick(3)
+        self.assertEqual((self.world.started, self.approval(1)), ([], "approved"))
+        # With a real execution record: it is observed, never started a second time, whatever the batch state.
+        self.setUp()
+        self.hold_at_barrier()
+        self.barrier = False
+        batch_id = self.authorize(issues=(1,), depends={})
+        self.tick()
+        self.assertEqual(len(self.world.started), 1)
+        self.world.hold.add(self.world.started[0][1])
+        self.db.execute("UPDATE approvals SET state='launching' WHERE number=1")
+        self.db.commit()
+        batch.pause(self.cfg, self.db, batch_id)
+        self.tick(2)  # World.pico raises on a duplicate launch
+        self.assertEqual((len(self.world.started), self.approval(1)), (1, "running"))
+
+    def test_repair_launch_is_authorized_again_and_only_for_the_approved_pull_request(self):
+        def repair_held():
+            self.setUp()
+            self.hold_at_barrier()
+            self.barrier = False
+            self.world.checks[1] = ["failure", "success"]
+            batch_id = self.authorize(issues=(1,), depends={}, max_repairs=1)
+            self.tick(2)
+            self.barrier = True
+            for _ in range(6):
+                self.tick()
+                if self.entries(batch_id)[1]["repairs_used"] == 1:
+                    break
+            self.tick()
+            entry = self.entries(batch_id)[1]
+            self.assertEqual((entry["repairs_used"], entry["state"], len(self.world.started), self.approval(1)),
+                             (1, "dispatched", 1, "approved"))
+            return batch_id
+        batch_id = repair_held()
+        batch.pause(self.cfg, self.db, batch_id)
+        self.barrier = False
+        self.tick(3)
+        self.assertEqual(len(self.world.started), 1)  # the repair did not start under a paused batch
+        batch.resume(self.cfg, self.db, batch_id, lambda plan, value: value)
+        self.run_until_final(batch_id)
+        self.assertEqual((len(self.world.started), self.state(batch_id), len(self.world.merges())), (2, "finished", 1))
+        for change, reason in ((lambda: self.world.prs[101].update(state="closed"), "PR_CLOSED"),
+                               (lambda: self.world.prs[101]["head"].update(sha=sha("someone-pushed")), "PR_CHANGED")):
+            batch_id = repair_held()
+            change()
+            self.barrier = False
+            self.tick(3)
+            entry = self.entries(batch_id)[1]
+            self.assertEqual((len(self.world.started), entry["state"], self.approval(1)), (1, "blocked", "cancelled"))
+            self.assertIn(reason, entry["reason"])
+
+    def test_manual_approval_outside_a_batch_is_unaffected(self):
+        task = disp.parse_task(self.world.issues[3], self.cfg)
+        self.db.execute("INSERT INTO approvals VALUES (3, ?, ?, '/tmp/target', ?, 'local-mutation', 'approved', NULL)",
+                        (task.digest, REPO, task.execution_id))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM approvals WHERE number=3").fetchone()
+        self.assertEqual(batch.launch_gate(self.cfg, self.db, row, task, gh_json=self.world.gh_json)[0], "launch")
+        self.world.policy = None  # a batch would be refused; a single approval does not consult the batch authority
+        calls = len(self.world.calls)
+        self.tick()
+        self.assertEqual(([i for i, _, _ in self.world.started], len(self.world.calls)), ([3], calls))
+
+
 class CliTest(unittest.TestCase):
     def test_status_and_plan_refusal_from_the_command_line(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -834,7 +834,14 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                     state = "stale"
                 else:
                     repair = db.execute('SELECT * FROM delivery_repairs WHERE repair_issue=?', (row['number'],)).fetchone()
-                    if repair is None:
+                    # A batch-owned approval is re-authorized at every actual start, not only at promotion (#144).
+                    # Reached only when no execution exists: an existing one was observed above, never restarted.
+                    gate, why = delivery_batch.launch_gate(
+                        cfg, db, row, issue, gh_json=lambda args: command([cfg["gh"], *args], env=target_env(cfg)))
+                    if gate != "launch":
+                        notice(row['number'], 'launch not authorized by its batch', why)
+                        state = 'approved' if gate == 'hold' else 'cancelled'
+                    elif repair is None:
                         record = pico_action(cfg, row, "start", delivery_batch.objective(db, row, issue.objective))
                         state = classify(record)
                     else:

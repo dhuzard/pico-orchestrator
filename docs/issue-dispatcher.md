@@ -628,6 +628,34 @@ remaining entries are skipped; with `continue_independent` only entries that
 depend on the blocked one are. The batch's time limit blocks it as
 `BATCH_TIME_EXHAUSTED`.
 
+**Every launch is authorized again.** Promotion checks an entry once, but the
+launch can come much later: after the global launch barrier clears, or when a
+restart finds an approval with no execution. Immediately before every actual
+start of a batch-owned approval, initial or repair, the dispatcher re-reads what
+the launch rests on, with the same checks promotion uses:
+
+- the batch is `active` and inside its time limit, and this exact entry is the
+  one `dispatched` under this execution id;
+- the queue issue still has its approved digest, target and checkout;
+- the dispatcher configuration, target opt-in and audit settings are the
+  approved ones; the default-branch policy still grants the required
+  permissions; every prerequisite is delivered and its merge is contained in
+  the current default branch;
+- for a repair, the pull request is still open at the head the repair was
+  dispatched for.
+
+A paused batch, a pending prerequisite or an unreadable GitHub **holds** the
+approval: nothing launches and it is retried on later polls (unknown evidence is
+never permission). A changed configuration, audit setting or revoked policy
+pauses the batch as at promotion. A cancelled, expired, blocked or skipped entry,
+an edited issue, or a closed or moved repair pull request **withdraws** the
+approval (`cancelled` / `stale`): it never launches. An execution that already
+exists is only observed, never started twice. Approvals that do not belong to a
+batch are not affected. One race remains and cannot be closed from here: a pause
+that lands in the instant between the gate's last read and the process start;
+that run is then treated like any execution running under a paused batch (no
+mark-ready, no merge).
+
 **A task that does not launch.** The global launch barrier (`--serialize-global`)
 refuses a launch while another execution in the same runtime state directory is
 running, uncertain, unreadable or an interrupted pre-supervision record. The
