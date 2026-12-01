@@ -722,12 +722,14 @@ without writing queue issues or dispatcher commands:
 /batch approve     # type `approve batch <digest prefix>`: the one confirmation
 /batch run         # creates the approved queue tickets and submits the batch
 /batch status      # source issue -> queue ticket -> execution -> PR -> audit -> merge
+/batch doctor      # every prerequisite, checked read-only, with what to fix
 ```
 
 Preparation is read-only and proposed by the session lead; deterministic code
 validates the proposal (acceptance criteria are the issue's own words, no added
 issues, no widened limits, valid dependencies, no work an open pull request or
-earlier plan already covers) and you authorize the exact plan, shown in full. Execution is the existing dispatcher batch with all its gates. A
+earlier plan already covers) and you authorize the exact plan, shown in full. Automatic merging has to be asked for in the request;
+silence is not consent. Execution is the existing dispatcher batch with all its gates. A
 prompt is never authorization. `/batch prepare` without issue numbers proposes
 a batch from the open backlog. The same operations exist as `pico batch ...`
 in a terminal. Details, refusal codes and the not-yet-performed live pilot:

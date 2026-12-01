@@ -562,7 +562,7 @@ $D batch approve --issues 101,102,103 --depends 102:101 --max-repairs 2 --max-ho
 $D batch status                      # per-issue state, reason, PR, merge SHA, elapsed time, audit tokens
 $D batch pause  --batch batch-<id>   # stops new launches, mark-ready and merges
 $D batch resume --batch batch-<id>   # retype the same digest; a changed plan needs a new batch
-$D batch cancel --batch batch-<id>   # final; a running execution is not killed
+$D batch cancel --batch batch-<id>   # final; a running execution is not killed, an unlaunched approval is withdrawn
 ```
 
 A natural-language orchestration prompt ("resolve #101, #102 and #103, #102 after
@@ -627,6 +627,55 @@ blocks the entry with a stable reason. With `--failure-policy stop` (default) th
 remaining entries are skipped; with `continue_independent` only entries that
 depend on the blocked one are. The batch's time limit blocks it as
 `BATCH_TIME_EXHAUSTED`.
+
+**Every launch is authorized again.** Promotion checks an entry once, but the
+launch can come much later: after the global launch barrier clears, or when a
+restart finds an approval with no execution. Immediately before every actual
+start of a batch-owned approval, initial or repair, the dispatcher re-reads what
+the launch rests on, with the same checks promotion uses:
+
+- the batch is `active` and inside its time limit, and this exact entry is the
+  one `dispatched` under this execution id;
+- the queue issue still has its approved digest, target and checkout;
+- the dispatcher configuration, target opt-in and audit settings are the
+  approved ones; the default-branch policy still grants the required
+  permissions; every prerequisite is delivered and its merge is contained in
+  the current default branch;
+- for a repair, the pull request is still open at the head the repair was
+  dispatched for.
+
+A paused batch, a pending prerequisite, an unreadable GitHub or an unreadable
+dispatcher database **holds** the approval: nothing launches, the reason is
+written to the batch entry (`waiting: …`, shown by `batch status`) and it is
+retried on later polls. Unknown evidence is never permission. A changed
+configuration, audit setting or revoked policy pauses the batch as at promotion.
+A cancelled, expired, blocked or skipped entry, a closed batch, or a closed or
+moved repair pull request **withdraws** the approval: an initial approval that
+never launched is removed (nothing ran, so the issue can be planned or approved
+again), and a repair approval goes back to the completed execution it replaced,
+so its pull request stays observed. Nothing is reported as a run. An edited
+issue makes the approval `stale`, as before. An execution that already exists is
+only observed, never started twice.
+
+A batch records which approvals it wrote (`delivery_batch_approvals`). Your own
+approval of an issue is never judged by a batch's gate, including an issue that
+a finished or cancelled batch once held. An approval held back by a paused batch
+does not stop other batches from being promoted. A paused batch whose time limit
+passes cannot be resumed; cancel it.
+
+What remains is the time between the gate's last read and the process start (the
+dispatcher's own `gh` checks and `pico exec start`, normally seconds): a pause,
+cancel or revocation that lands there does not stop that launch. The run is then
+treated like any execution already running when the batch changed: no
+mark-ready and no merge.
+
+**A task that does not launch.** The global launch barrier (`--serialize-global`)
+refuses a launch while another execution in the same runtime state directory is
+running, uncertain, unreadable or an interrupted pre-supervision record. The
+dispatcher keeps the approval and records why in `admission_blocks` (shown as
+`admission_block` by `status`), in the batch entry's reason and in one activity
+event, naming the blocking execution ids and categories. `pico batch executions`
+lists and reconciles them; see [batch-planner.md](batch-planner.md#operating-a-batch).
 
 **Restart and duplicates.** Every transition is a SQLite transaction in the
 dispatcher database (`delivery_batches`, `delivery_batch_entries`; additive). The

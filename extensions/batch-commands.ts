@@ -23,7 +23,7 @@ const PLANNER = join(ROOT, "tools", "batch_planner.py");
 const PREPARE_PROMPT = join(ROOT, "prompts", "batch-prepare.md");
 const MAX_OUTPUT = 512 * 1024;
 
-export const BATCH_ACTIONS = ["prepare", "plan", "approve", "run", "status", "pause", "resume", "cancel"] as const;
+export const BATCH_ACTIONS = ["prepare", "plan", "approve", "run", "status", "doctor", "pause", "resume", "cancel"] as const;
 export type BatchAction = typeof BATCH_ACTIONS[number];
 export const BATCH_USAGE = `Usage: /batch ${BATCH_ACTIONS.join("|")} [request]`;
 
@@ -89,8 +89,11 @@ export function batchAuthorityGuard(command: string): string | undefined {
     const entry = planner ?? DISPATCHER_ENTRY.exec(segment);
     if (!entry) continue;
     const tail = segment.slice(entry.index + entry[0].length);
-    const actions = planner ? "approve|run|resume|snapshot" : "approve|resume";
+    // Trusting a profile and setting an execution record aside are operator decisions too.
+    const actions = planner ? "approve|run|resume|snapshot|reconcile" : "approve|resume";
     if (new RegExp(`(?:^|\\s)(?:${actions})(?=\\s|$)`).test(tail) || tail.includes("--dialog-confirmation")) return OPERATOR_ONLY;
+    // `profile set` / `profile remove`, with options in any position.
+    if (planner && /(?:^|\s)profile(?=\s)/.test(tail) && /(?:^|\s)(?:set|remove)(?=\s|$)/.test(tail)) return OPERATOR_ONLY;
   }
   return undefined;
 }
@@ -191,19 +194,26 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
           ctx.ui.notify(`Read-only snapshot ${data.snapshot_id} of ${data.repository}; preparing a proposal`, "info");
           pi.sendUserMessage(buildPreparePrompt(data as unknown as SnapshotBrief, rest, ctx.cwd),
             { deliverAs: "followUp", expandPromptTemplates: false });
-        } else if (action === "plan" || action === "status") {
+        } else if (action === "plan" || action === "status" || action === "doctor") {
+          // doctor exits 1 when a check fails; its report is still the answer.
+          if (action === "doctor") {
+            const result = await run(plannerArgv(ctx.cwd, "doctor").filter((x) => x !== "--json"), ctx.cwd, { signal: ctx.signal });
+            if (result.stdout.trim()) show(result.stdout.trim());
+            else ctx.ui.notify(`/batch doctor failed: ${failure(result)}`.slice(0, 600), "error");
+            return;
+          }
           await report(ctx, action, action === "plan" ? extra : []);
         } else if (action === "approve" || action === "resume") {
           await confirmed(ctx, action, extra);
         } else {
           if (!ctx.hasUI) { ctx.ui.notify(`/batch ${action} needs an interactive session`, "error"); return; }
-          const question = {
+          const question = ({
             run: extra.includes("--materialize-only")
               ? ["Create the approved queue tickets?", "Creates the tickets and prints the dispatcher command. Nothing is authorized."]
               : ["Submit the approved batch?", "Creates the approved queue tickets and hands the batch to the dispatcher. Only the plan you approved can be submitted."],
             pause: ["Pause the batch?", "No new launch, mark-ready or merge until it is resumed. A running execution is not killed."],
             cancel: ["Cancel the batch?", "Final. A running execution is not killed; queue tickets stay open."],
-          }[action];
+          } as Record<string, string[]>)[action];
           if (!await ctx.ui.confirm(question[0], question[1])) { ctx.ui.notify(`/batch ${action} aborted`, "info"); return; }
           await report(ctx, action, extra);
         }

@@ -120,6 +120,10 @@ def initialize(db: sqlite3.Connection) -> None:
         repairs_used INTEGER NOT NULL DEFAULT 0, context TEXT, pr_number INTEGER, head_sha TEXT,
         base_sha TEXT, merged_sha TEXT, reason TEXT, updated_at REAL NOT NULL,
         PRIMARY KEY (batch_id, issue))""")
+    # Which approvals a batch wrote (additive). A person's own approval of the same issue removes the row, so a
+    # batch's launch gate never judges an approval that a person gave after the batch was over.
+    db.execute("""CREATE TABLE IF NOT EXISTS delivery_batch_approvals (
+        number INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, execution_id TEXT NOT NULL)""")
     db.commit()
 
 
@@ -144,6 +148,20 @@ def open_entry(db, issue: int):
             (issue, *BATCH_OPEN, *ENTRY_OPEN)).fetchone()
     except sqlite3.OperationalError:
         return None  # read-only legacy database without the batch tables
+
+
+def _own(db, batch_id: str, number: int, execution_id: str) -> None:
+    db.execute("INSERT INTO delivery_batch_approvals VALUES (?,?,?) ON CONFLICT(number) DO UPDATE SET "
+               "batch_id=excluded.batch_id, execution_id=excluded.execution_id", (number, batch_id, execution_id))
+
+
+def release(db, number: int) -> None:
+    """A person approved this queue issue themselves: it is no longer a batch's approval. No commit."""
+    try:
+        db.execute("DELETE FROM delivery_batch_approvals WHERE number=?", (number,))
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
 
 
 def _set_entry(db, entry, *, commit: bool = True, **fields) -> None:
@@ -421,6 +439,9 @@ def cancel(cfg: dict, db, batch_id: str, *, clock=time.time) -> None:
         raise BatchError("BATCH_NOT_OPEN", f"{batch_id} is {row['state']}")
     for entry in _entries(db, batch_id):
         if entry["state"] in ENTRY_OPEN:
+            # Written by the batch and not launched yet (for example held at the launch barrier): withdraw it,
+            # so it cannot start after the cancel. A launching or running execution is left alone.
+            _withdraw_unlaunched(db, entry)
             _set_entry(db, entry, commit=False, state="cancelled", reason="BATCH_CANCELLED")
     _set_batch(db, batch_id, commit=False, state="cancelled", reason="cancelled by the operator", finished_at=clock())
     db.commit()
@@ -499,6 +520,7 @@ def _advance(cfg, db, batch, *, gh_json, read_issue, clock) -> list[str]:
     if now >= batch["deadline"]:
         for entry in _entries(db, batch_id):
             if entry["state"] in ENTRY_OPEN:
+                _withdraw_unlaunched(db, entry)
                 _set_entry(db, entry, commit=False, state="skipped" if entry["state"] == "pending" else "blocked",
                            reason="BATCH_TIME_EXHAUSTED")
         _set_batch(db, batch_id, commit=False, state="blocked", reason="BATCH_TIME_EXHAUSTED", finished_at=now)
@@ -651,6 +673,7 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
             return []
         db.execute("UPDATE approvals SET execution_id=?, state='approved', reported=NULL WHERE number=?",
                    (execution_id, entry["issue"]))
+        _own(db, entry["batch_id"], entry["issue"], execution_id)
         _set_entry(db, entry, commit=False, state="dispatched", execution_id=execution_id, repairs_used=used + 1,
                    context=context, reason=f"{code}; repair {used + 1} of {allowed} dispatched")
         db.commit()
@@ -663,14 +686,14 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     return [f"repair:{entry['issue']}"]
 
 
-def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list[str]:
-    """Write the next entry's dispatcher approval, after re-verifying everything it rests on."""
+def _conditions(cfg, db, batch_id: str, plan: dict, entry, task, *, gh_json) -> tuple[str, object]:
+    """Everything a launch of this entry rests on, read live. One implementation for promotion and for the launch gate.
+
+    Returns ("ok", authority), or why not: ("pause", reason) and ("drift", reason) stop the whole batch until the
+    operator acts, ("block", reason) ends this entry, ("wait", reason) means the evidence is not there yet.
+    Raises AuthorityUnavailable when GitHub cannot be read: unknown is never permission.
+    """
     import delivery_autopilot
-    import issue_dispatcher as disp
-    batch_id = batch["batch_id"]
-    if db.execute(f"SELECT 1 FROM approvals WHERE state IN ({','.join('?' * len(DISPATCHER_ACTIVE))}) LIMIT 1",
-                  DISPATCHER_ACTIVE).fetchone():
-        return []  # the dispatcher runs one job at a time
     limits, delivery = plan["limits"], plan["delivery"]
     current = {"duration": cfg.get("duration"), "calls": cfg.get("calls"),
                "checks": sorted((cfg.get("delivery_expected_checks") or {}).get(plan["repository"].casefold()) or []),
@@ -679,13 +702,167 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     if (current["duration"] != limits["max_duration_seconds"] or current["calls"] != limits["max_lead_calls"]
             or current["checks"] != delivery["expected_checks"] or current["checkout"] != plan["checkout"]
             or current["ledger"] != limits["aggregate_ledger"]):
-        return _pause(cfg, db, batch_id, "PLAN_INPUTS_CHANGED: the dispatcher configuration no longer matches the plan")
+        return "pause", "PLAN_INPUTS_CHANGED: the dispatcher configuration no longer matches the plan"
     options = delivery_autopilot.settings(cfg, plan["repository"])
     if not options or options["merge_method"] != delivery["merge_method"] or "target_gh_config_dir" not in cfg:
-        return _pause(cfg, db, batch_id, "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed")
+        return "pause", "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed"
     drift = delivery_autopilot.audit_drift(options, {"audit": plan.get("audit")})
     if drift:
-        return pause_for_drift(cfg, db, batch_id, drift)
+        return "drift", drift
+    root = next((x["execution_id"] for x in plan["issues"] if x["number"] == entry["issue"]), None)
+    if task.digest != entry["digest"] or task.repo.casefold() != plan["repository"].casefold() \
+            or task.checkout != plan["checkout"] or task.execution_id != root:
+        return "block", "ISSUE_CHANGED: the queue issue changed after the batch was authorized"
+    try:
+        authority = live_authority(gh_json, plan["repository"])
+        require_permissions(authority, REQUIRED_PERMISSIONS)
+    except AuthorityDenied as exc:
+        return "pause", f"AUTHORITY_REVOKED: {exc}"
+    for number in json.loads(entry["depends_on"]):
+        dep = db.execute("SELECT state, merged_sha FROM delivery_batch_entries WHERE batch_id=? AND issue=?",
+                         (batch_id, number)).fetchone()
+        if dep is None or dep["state"] != "delivered" or not dep["merged_sha"]:
+            return "wait", f"prerequisite queue #{number} is not delivered"
+        if not contains(gh_json, plan["repository"], dep["merged_sha"], authority["commit"]):
+            return "wait", f"the default branch does not contain the merge of prerequisite queue #{number}"
+    return "ok", authority
+
+
+def _withdraw_unlaunched(db, entry) -> None:
+    """Take back the approval a batch wrote for this entry if it has not launched. No commit.
+
+    An initial approval that never launched is removed (nothing ran: the issue can be planned or approved again).
+    A repair approval goes back to the completed execution it replaced, so its pull request stays observed.
+    A launching or running execution is left alone.
+    """
+    row = db.execute("SELECT * FROM approvals WHERE number=? AND execution_id=? AND state='approved'",
+                     (entry["issue"], entry["execution_id"])).fetchone()
+    if row is None:
+        return
+    if entry["repairs_used"] and re.fullmatch(r".+-r[0-9]+", entry["execution_id"]):
+        used = int(entry["execution_id"].rsplit("-r", 1)[1])
+        root = entry["execution_id"].rsplit("-r", 1)[0]
+        db.execute("UPDATE approvals SET execution_id=?, state='completed' WHERE number=?",
+                   (root if used == 1 else f"{root}-r{used - 1}", entry["issue"]))
+    else:
+        db.execute("DELETE FROM approvals WHERE number=?", (entry["issue"],))
+    release(db, entry["issue"])
+
+
+def withdraw(db, row) -> None:
+    """The launch gate said this batch-owned approval must never launch: take it back (see _withdraw_unlaunched)."""
+    owner = db.execute("SELECT batch_id FROM delivery_batch_approvals WHERE number=? AND execution_id=?",
+                       (row["number"], row["execution_id"])).fetchone()
+    entry = db.execute("SELECT * FROM delivery_batch_entries WHERE issue=? AND execution_id=?" + (" AND batch_id=?" if owner else ""),
+                       (row["number"], row["execution_id"], *([owner["batch_id"]] if owner else []))).fetchone()
+    db.execute("UPDATE approvals SET state='approved' WHERE number=? AND execution_id=? AND state='launching'",
+               (row["number"], row["execution_id"]))  # the tick moved it to launching; nothing was started
+    if entry is not None:
+        _withdraw_unlaunched(db, entry)
+    db.commit()
+
+
+def _owned_entry(db, row):
+    """The batch entry that owns this approval, or None for a person's own approval.
+
+    Owned: the batch recorded writing it (delivery_batch_approvals), or, for approvals written before that record
+    existed, an OPEN batch still has this issue dispatched under this execution id (a person cannot approve an
+    issue while an open batch holds it). A closed batch's old entry never claims a later manual approval.
+    """
+    owner = db.execute("SELECT batch_id FROM delivery_batch_approvals WHERE number=? AND execution_id=?",
+                       (row["number"], row["execution_id"])).fetchone()
+    if owner is not None:
+        return db.execute("SELECT * FROM delivery_batch_entries WHERE batch_id=? AND issue=?",
+                          (owner["batch_id"], row["number"])).fetchone()
+    return db.execute(
+        "SELECT e.* FROM delivery_batch_entries e JOIN delivery_batches b USING (batch_id) WHERE e.issue=? AND e.execution_id=? "
+        f"AND b.state IN ({','.join('?' * len(BATCH_OPEN))})", (row["number"], row["execution_id"], *BATCH_OPEN)).fetchone()
+
+
+def launch_gate(cfg, db, row, task, *, gh_json, clock=time.time) -> tuple[str, str]:
+    """Whether the dispatcher may START this approval's execution right now (#144). ("launch"|"hold"|"withdraw", why).
+
+    Promotion checked everything once, but a launch can happen much later: after the global launch barrier
+    clears, or when a restart finds an approval with no execution. So every actual start of a batch-owned
+    approval, repairs included, proves again: the batch is active and inside its time limit, this exact entry is
+    the one dispatched under this execution id, and every live condition of `_conditions` still holds. An
+    approval that a person gave is not this function's business ("launch": manual approvals are unchanged).
+
+    "hold" keeps the approval and launches nothing (paused batch, pending or unreadable evidence, a database
+    that cannot be read). "withdraw" means it must never launch (cancelled, expired, blocked or skipped entry,
+    edited issue, closed or moved repair pull request). Unknown is never permission: only a database without
+    batch tables counts as "no batch". The gate runs immediately before the launch; what remains is the time
+    between its last read and the process start (the dispatcher's own gh checks and `pico exec start`): a pause,
+    cancel or revocation that lands there does not stop that launch, and the run is then handled like any
+    execution already running when the batch changed (no mark-ready, no merge).
+    """
+    try:
+        entry = _owned_entry(db, row)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return "launch", "no batch tables"
+        return "hold", f"BATCH_STATE_UNREADABLE: {type(exc).__name__}"
+    if entry is None:
+        return "launch", "not a batch entry"
+    batch_id = entry["batch_id"]
+    batch = _batch(db, batch_id)
+
+    def hold(why: str) -> tuple[str, str]:
+        if entry["reason"] != ("waiting: " + why)[:300]:
+            _set_entry(db, entry, reason=("waiting: " + why)[:300])  # visible in batch status, not only in the journal
+        return "hold", why
+    if entry["state"] != "dispatched" or entry["execution_id"] != row["execution_id"]:
+        return "withdraw", f"BATCH_ENTRY_{entry['state'].upper()}: {batch_id} no longer dispatches this entry"
+    if batch["state"] not in BATCH_OPEN:
+        return "withdraw", f"BATCH_{batch['state'].upper()}: {batch_id} is {batch['state']}"
+    if clock() >= batch["deadline"]:
+        return "withdraw", "BATCH_TIME_EXHAUSTED: the batch's time limit has passed"
+    if batch["state"] == "paused":
+        return hold(f"BATCH_PAUSED: {batch['reason'] or 'paused'}")
+    plan = json.loads(batch["plan"])
+    try:
+        kind, detail = _conditions(cfg, db, batch_id, plan, entry, task, gh_json=gh_json)
+        if kind == "ok" and entry["context"]:  # a repair: only the approved pull request, at the approved head
+            pr = _read(gh_json, ["api", f"repos/{plan['repository']}/pulls/{entry['pr_number']}"])
+            head = ((pr.get("head") or {}).get("sha")) if isinstance(pr, dict) else None
+            if not isinstance(pr, dict) or pr.get("state") != "open" or pr.get("merged_at"):
+                kind, detail = "block", "PR_CLOSED: the pull request to repair is no longer open"
+            elif head != entry["head_sha"]:
+                kind, detail = "block", "PR_CHANGED: the pull request moved after the repair was dispatched"
+    except AuthorityUnavailable as exc:
+        return hold(f"AUTHORITY_UNAVAILABLE: {exc}")
+    # The operator may have paused or cancelled while GitHub was being read: look again before deciding or writing.
+    again = _batch(db, batch_id)
+    still = db.execute("SELECT state FROM delivery_batch_entries WHERE batch_id=? AND issue=?", (batch_id, entry["issue"])).fetchone()
+    if again["state"] not in BATCH_OPEN or still["state"] != "dispatched":
+        return "withdraw", f"BATCH_{again['state'].upper()}: changed while the launch was being verified"
+    if again["state"] == "paused":
+        return hold("BATCH_PAUSED: paused while the launch was being verified")
+    if kind == "ok":
+        if str(entry["reason"] or "").startswith("waiting: ") and not str(entry["reason"]).startswith("waiting: EXECUTION_GLOBAL_BARRIER"):
+            _set_entry(db, entry, reason="dispatched by the batch")
+        return "launch", "verified"
+    if kind == "wait":
+        return hold(f"PREREQUISITE_PENDING: {detail}")
+    if kind == "block":
+        _block(cfg, db, entry, str(detail))
+        return "withdraw", str(detail)
+    if kind == "drift":
+        pause_for_drift(cfg, db, batch_id, str(detail))
+        return "hold", f"AUDIT_BACKEND_CHANGED: {detail}"
+    _pause(cfg, db, batch_id, str(detail))
+    return "hold", str(detail)
+
+
+def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list[str]:
+    """Write the next entry's dispatcher approval, after re-verifying everything it rests on."""
+    import issue_dispatcher as disp
+    batch_id = batch["batch_id"]
+    # The dispatcher runs one job at a time. An approval that a PAUSED batch holds back is not a job in motion.
+    if db.execute(f"SELECT 1 FROM approvals WHERE state IN ({','.join('?' * len(DISPATCHER_ACTIVE))}) AND NOT (state='approved' "
+                  "AND number IN (SELECT o.number FROM delivery_batch_approvals o JOIN delivery_batches b USING (batch_id) "
+                  "WHERE b.state='paused')) LIMIT 1", DISPATCHER_ACTIVE).fetchone():
+        return []
     try:
         task = disp.parse_task(read_issue(entry["issue"]), cfg)
     except disp.TaskInvalid as exc:
@@ -693,20 +870,16 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     except disp.DispatcherError as exc:
         print(f"pico-batch: queue #{entry['issue']}: waiting: {exc}", file=sys.stderr, flush=True)
         return []
-    if task.digest != entry["digest"] or task.repo.casefold() != plan["repository"].casefold() \
-            or task.checkout != plan["checkout"] or task.execution_id != entry["execution_id"]:
-        return _block(cfg, db, entry, "ISSUE_CHANGED: the queue issue changed after the batch was authorized")
-    try:
-        authority = live_authority(gh_json, plan["repository"])
-        require_permissions(authority, REQUIRED_PERMISSIONS)
-    except AuthorityDenied as exc:
-        return _pause(cfg, db, batch_id, f"AUTHORITY_REVOKED: {exc}")
-    deps = json.loads(entry["depends_on"])
-    for number in deps:
-        merged = db.execute("SELECT merged_sha FROM delivery_batch_entries WHERE batch_id=? AND issue=?",
-                            (batch_id, number)).fetchone()["merged_sha"]
-        if not contains(gh_json, plan["repository"], merged, authority["commit"]):
-            return []  # GitHub has not caught up with the merge yet; the next poll re-reads
+    kind, detail = _conditions(cfg, db, batch_id, plan, entry, task, gh_json=gh_json)
+    if kind == "pause":
+        return _pause(cfg, db, batch_id, str(detail))
+    if kind == "drift":
+        return pause_for_drift(cfg, db, batch_id, str(detail))
+    if kind == "block":
+        return _block(cfg, db, entry, str(detail))
+    if kind == "wait":
+        return []  # GitHub has not caught up with the merge yet; the next poll re-reads
+    authority, deps = detail, json.loads(entry["depends_on"])
     db.execute("BEGIN IMMEDIATE")
     try:
         if db.execute("SELECT 1 FROM approvals WHERE number=?", (entry["issue"],)).fetchone():
@@ -715,6 +888,7 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
         db.execute("INSERT INTO approvals (number,digest,repo,checkout,execution_id,mode,state,reported) "
                    "VALUES (?,?,?,?,?,?, 'approved', NULL)",
                    (entry["issue"], entry["digest"], task.repo, task.checkout, entry["execution_id"], plan["mode"]))
+        _own(db, batch_id, entry["issue"], entry["execution_id"])
         _set_entry(db, entry, commit=False, state="dispatched", base_sha=authority["commit"],
                    reason="dispatched by the batch")
         db.commit()

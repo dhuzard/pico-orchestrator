@@ -8,6 +8,24 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Added
 
+- Operating delivery batches, after the first live pilot: trusted per-repository profiles binding the
+  dispatcher configuration, runtime state directory and checkout (`pico batch profile`, `PROFILE_MISMATCH`
+  instead of silently reading another database); `pico batch doctor` / `/batch doctor` (credentials, gh
+  version, policy, branch protection, expected checks, auditor, Git, dispatcher service, launch slot);
+  `EXECUTION_GLOBAL_BARRIER` now names the blocking executions and the dispatcher persists and reports
+  the block (`admission_blocks`); `pico batch executions` inventory and one-record, confirmation-gated
+  quarantine (never deletes, never signals a process); the reason a `batch run` stopped is stored and
+  shown with the recovery step.
+- Changed (#144): a batch-owned approval is authorized again at every actual launch, including a retry
+  after the global launch barrier, crash recovery without an execution, and repairs. A paused batch, a
+  pending prerequisite or unreadable GitHub holds it; a cancelled, expired or blocked entry, an edited
+  issue, or a closed or moved repair pull request withdraws it. Promotion and the launch gate share one
+  set of checks. Manual single approvals are unchanged.
+- Changed: a batch plan can be approved only when the operator affirmatively asked for automatic merging (request
+  text or `--allow-merge`); a request that does not mention merging is `MERGE_NOT_AUTHORIZED`.
+- Changed: the Python and TypeScript test runs use throwaway state and configuration directories;
+  `tests/test_usage_accounting.py` no longer writes execution records into the user's real registry.
+
 - Configurable audit backends for the delivery autopilot: per target, `backend` is `anthropic-api`
   (default, unchanged), `claude-code` or `codex-cli`, with `model` and `auth` (`subscription` by
   default). The CLI backends run the same audit prompt, report schema, pass rule, attempt limit and

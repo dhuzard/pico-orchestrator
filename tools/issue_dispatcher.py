@@ -306,6 +306,10 @@ def database(cfg: dict):
     delivery_batch.initialize(db)
     # Activity events already sent, so a transient observation gap does not announce a delivery twice.
     db.execute('CREATE TABLE IF NOT EXISTS activity_marks (mark TEXT PRIMARY KEY, at TEXT NOT NULL)')
+    # Why an approved task is not launching (additive). One row per waiting queue issue; removed when it launches.
+    db.execute("""CREATE TABLE IF NOT EXISTS admission_blocks (
+        number INTEGER PRIMARY KEY, code TEXT NOT NULL, detail TEXT NOT NULL, blockers TEXT NOT NULL,
+        state_dir TEXT, since TEXT NOT NULL, updated_at TEXT NOT NULL)""")
     db.commit()
     return db
 
@@ -373,6 +377,7 @@ def record_approval(cfg: dict, number: int, mutate: bool, confirm, repair_of: in
             raise AlreadyDispatched('task changed while approval was pending; refusing to overwrite its execution state')
         if delivery_batch.open_entry(db, number) is not None:
             raise AlreadyDispatched('task joined an authorized batch while approval was pending')
+        delivery_batch.release(db, number)  # a person's approval: no batch's launch gate judges it
         if repair is not None:
             lineage = db.execute('SELECT root_issue FROM delivery_repairs WHERE repair_issue=?', (repair_of,)).fetchone()
             root_issue = lineage[0] if lineage else repair_of
@@ -690,6 +695,53 @@ def announce_approvals(cfg: dict, db: sqlite3.Connection) -> None:
                       garden or f"https://github.com/{cfg['queue']}/issues/{task.number}", issue=task.number)
 
 
+def record_admission(cfg: dict, db: sqlite3.Connection, row, record: dict | None) -> None:
+    """Persist why an approved task did not launch, or clear it once it does. Reports each distinct cause once.
+
+    Only the global launch barrier is an admission block: the approval is kept and retried every poll, so
+    without this the task would sit `approved` / `dispatched` with no visible reason.
+    """
+    number = row["number"]
+    if not isinstance(record, dict) or record.get("error_code") != "EXECUTION_GLOBAL_BARRIER":
+        if db.execute("DELETE FROM admission_blocks WHERE number=?", (number,)).rowcount:
+            db.commit()
+        return
+    raw = record.get("blockers")
+    blockers = [b for b in (raw if isinstance(raw, list) else []) if isinstance(b, dict)][:50]
+    names = ", ".join(f"{str(b.get('execution_id'))[:80]} ({str(b.get('category'))[:30]})" for b in blockers[:5]) \
+        or "not reported by this pico version"
+    count = record.get("blocker_count") if type(record.get("blocker_count")) is int else len(blockers)
+    where = str(record.get("state_dir") or "")[:300]
+    detail = (f"EXECUTION_GLOBAL_BARRIER: {count} execution record(s)" + (f" in {where}" if where else "")
+              + f" hold the global launch slot: {names}{' ...' if count > 5 else ''}. "
+              "Run `pico batch executions` to inspect them.")[:600]
+    stamp = activity.now()
+    db.execute("INSERT INTO admission_blocks VALUES (?,?,?,?,?,?,?) ON CONFLICT(number) DO UPDATE SET detail=excluded.detail, "
+               "blockers=excluded.blockers, state_dir=excluded.state_dir, updated_at=excluded.updated_at",
+               (number, "EXECUTION_GLOBAL_BARRIER", detail, json.dumps(blockers, sort_keys=True),
+                str(record.get("state_dir") or "")[:500] or None, stamp, stamp))
+    db.execute("UPDATE delivery_batch_entries SET reason=?, updated_at=? WHERE issue=? AND execution_id=? AND state='dispatched'",
+               (("waiting: " + detail)[:300], time.time(), number, row["execution_id"]))
+    db.commit()
+    notice(number, "launch blocked", detail)
+    if blockers and all(b.get("category") == "active" for b in blockers):
+        return  # another execution is running: ordinary serialization, visible in status, not an error event
+    signature = hashlib.sha256(json.dumps(sorted(str(b.get("path")) for b in blockers)).encode()).hexdigest()[:16]
+    if first_time(db, f"admission_block:{number}:{row['execution_id']}:{signature}"):
+        activity.emit(cfg, "error", f"Launch blocked: queue #{number}", detail,
+                      f"https://github.com/{cfg['queue']}/issues/{number}", issue=number, garden=True)
+
+
+def admission_blocks(db: sqlite3.Connection) -> dict[int, dict]:
+    try:
+        rows = db.execute("SELECT * FROM admission_blocks").fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {row["number"]: {"code": row["code"], "detail": row["detail"], "blockers": json.loads(row["blockers"]),
+                            "state_dir": row["state_dir"], "since": row["since"], "updated_at": row["updated_at"]}
+            for row in rows}
+
+
 def autopilot_step(cfg: dict, db: sqlite3.Connection) -> None:
     """Audit or merge at most one delivery; a failure here never stops the poll loop."""
     if not cfg.get("delivery_autopilot"):
@@ -717,8 +769,17 @@ def batch_step(cfg: dict, db: sqlite3.Connection) -> None:
         print(f"pico-batch: step failed: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr, flush=True)
 
 
+def clear_admission(db: sqlite3.Connection) -> None:
+    """Forget blocks of tasks that are no longer waiting to launch (launched, stale, cancelled, removed)."""
+    db.execute("DELETE FROM admission_blocks WHERE number NOT IN (SELECT number FROM approvals WHERE state IN ('approved', 'launching'))")
+    db.execute("UPDATE delivery_batch_entries SET reason='dispatched by the batch' WHERE state='dispatched' "
+               "AND reason LIKE 'waiting: EXECUTION_GLOBAL_BARRIER%' AND issue NOT IN (SELECT number FROM admission_blocks)")
+    db.commit()
+
+
 def tick(cfg: dict, db: sqlite3.Connection) -> None:
     batch_step(cfg, db)
+    clear_admission(db)
     rows = db.execute("SELECT * FROM approvals ORDER BY number").fetchall()
     for row in rows:
         fresh_intent = row['state'] == 'approved'
@@ -774,7 +835,24 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                     state = "stale"
                 else:
                     repair = db.execute('SELECT * FROM delivery_repairs WHERE repair_issue=?', (row['number'],)).fetchone()
-                    if repair is None:
+                    # A batch-owned approval is re-authorized at every actual start, not only at promotion (#144).
+                    # Reached only when no execution exists: an existing one was observed above, never restarted.
+                    try:
+                        gate, why = delivery_batch.launch_gate(
+                            cfg, db, row, issue, gh_json=lambda args: command([cfg["gh"], *args], env=target_env(cfg)))
+                    except DispatcherError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - an unverifiable launch is held, and the poll goes on
+                        gate, why = "hold", f"LAUNCH_GATE_FAILED: {type(exc).__name__}"
+                    if gate == "withdraw":
+                        # Nothing was started, so nothing is reported as a run: the batch records why.
+                        notice(row['number'], 'approval withdrawn by its batch', why)
+                        delivery_batch.withdraw(db, row)
+                        continue
+                    if gate == "hold":
+                        notice(row['number'], 'launch held by its batch', why)
+                        state = 'approved'
+                    elif repair is None:
                         record = pico_action(cfg, row, "start", delivery_batch.objective(db, row, issue.objective))
                         state = classify(record)
                     else:
@@ -791,6 +869,8 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
             print(f"Issue #{row['number']}: {exc}", file=sys.stderr)
             continue  # transient errors are not terminal evidence
         run_finished(cfg, row, state, record)
+        if row["state"] == "launching":
+            record_admission(cfg, db, row, record)
         db.execute("UPDATE approvals SET state=? WHERE number=?", (state, row["number"]))
         db.commit()
         current = db.execute("SELECT * FROM approvals WHERE number=?", (row["number"],)).fetchone()
@@ -906,7 +986,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "status":
             with database(cfg) as db:
                 deliveries = {x["queue_issue"]: x for x in delivery_store.list_deliveries(cfg["state"])}
-                print(json.dumps([{**dict(x), "delivery": deliveries.get(x["number"])} for x in db.execute("SELECT * FROM approvals ORDER BY number")], indent=2))
+                blocks = admission_blocks(db)
+                print(json.dumps([{**dict(x), "delivery": deliveries.get(x["number"]), "admission_block": blocks.get(x["number"])}
+                                  for x in db.execute("SELECT * FROM approvals ORDER BY number")], indent=2))
         else:
             run_service(cfg, once=args.action == "once")
     except (DispatcherError, delivery_batch.BatchError, ValueError, OSError, sqlite3.Error) as exc:
