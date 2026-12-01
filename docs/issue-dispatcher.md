@@ -644,17 +644,30 @@ the launch rests on, with the same checks promotion uses:
 - for a repair, the pull request is still open at the head the repair was
   dispatched for.
 
-A paused batch, a pending prerequisite or an unreadable GitHub **holds** the
-approval: nothing launches and it is retried on later polls (unknown evidence is
-never permission). A changed configuration, audit setting or revoked policy
-pauses the batch as at promotion. A cancelled, expired, blocked or skipped entry,
-an edited issue, or a closed or moved repair pull request **withdraws** the
-approval (`cancelled` / `stale`): it never launches. An execution that already
-exists is only observed, never started twice. Approvals that do not belong to a
-batch are not affected. One race remains and cannot be closed from here: a pause
-that lands in the instant between the gate's last read and the process start;
-that run is then treated like any execution running under a paused batch (no
-mark-ready, no merge).
+A paused batch, a pending prerequisite, an unreadable GitHub or an unreadable
+dispatcher database **holds** the approval: nothing launches, the reason is
+written to the batch entry (`waiting: …`, shown by `batch status`) and it is
+retried on later polls. Unknown evidence is never permission. A changed
+configuration, audit setting or revoked policy pauses the batch as at promotion.
+A cancelled, expired, blocked or skipped entry, a closed batch, or a closed or
+moved repair pull request **withdraws** the approval: an initial approval that
+never launched is removed (nothing ran, so the issue can be planned or approved
+again), and a repair approval goes back to the completed execution it replaced,
+so its pull request stays observed. Nothing is reported as a run. An edited
+issue makes the approval `stale`, as before. An execution that already exists is
+only observed, never started twice.
+
+A batch records which approvals it wrote (`delivery_batch_approvals`). Your own
+approval of an issue is never judged by a batch's gate, including an issue that
+a finished or cancelled batch once held. An approval held back by a paused batch
+does not stop other batches from being promoted. A paused batch whose time limit
+passes cannot be resumed; cancel it.
+
+What remains is the time between the gate's last read and the process start (the
+dispatcher's own `gh` checks and `pico exec start`, normally seconds): a pause,
+cancel or revocation that lands there does not stop that launch. The run is then
+treated like any execution already running when the batch changed: no
+mark-ready and no merge.
 
 **A task that does not launch.** The global launch barrier (`--serialize-global`)
 refuses a launch while another execution in the same runtime state directory is

@@ -377,6 +377,7 @@ def record_approval(cfg: dict, number: int, mutate: bool, confirm, repair_of: in
             raise AlreadyDispatched('task changed while approval was pending; refusing to overwrite its execution state')
         if delivery_batch.open_entry(db, number) is not None:
             raise AlreadyDispatched('task joined an authorized batch while approval was pending')
+        delivery_batch.release(db, number)  # a person's approval: no batch's launch gate judges it
         if repair is not None:
             lineage = db.execute('SELECT root_issue FROM delivery_repairs WHERE repair_issue=?', (repair_of,)).fetchone()
             root_issue = lineage[0] if lineage else repair_of
@@ -836,11 +837,21 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                     repair = db.execute('SELECT * FROM delivery_repairs WHERE repair_issue=?', (row['number'],)).fetchone()
                     # A batch-owned approval is re-authorized at every actual start, not only at promotion (#144).
                     # Reached only when no execution exists: an existing one was observed above, never restarted.
-                    gate, why = delivery_batch.launch_gate(
-                        cfg, db, row, issue, gh_json=lambda args: command([cfg["gh"], *args], env=target_env(cfg)))
-                    if gate != "launch":
-                        notice(row['number'], 'launch not authorized by its batch', why)
-                        state = 'approved' if gate == 'hold' else 'cancelled'
+                    try:
+                        gate, why = delivery_batch.launch_gate(
+                            cfg, db, row, issue, gh_json=lambda args: command([cfg["gh"], *args], env=target_env(cfg)))
+                    except DispatcherError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - an unverifiable launch is held, and the poll goes on
+                        gate, why = "hold", f"LAUNCH_GATE_FAILED: {type(exc).__name__}"
+                    if gate == "withdraw":
+                        # Nothing was started, so nothing is reported as a run: the batch records why.
+                        notice(row['number'], 'approval withdrawn by its batch', why)
+                        delivery_batch.withdraw(db, row)
+                        continue
+                    if gate == "hold":
+                        notice(row['number'], 'launch held by its batch', why)
+                        state = 'approved'
                     elif repair is None:
                         record = pico_action(cfg, row, "start", delivery_batch.objective(db, row, issue.objective))
                         state = classify(record)

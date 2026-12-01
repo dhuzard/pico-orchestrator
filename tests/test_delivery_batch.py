@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -930,7 +931,7 @@ class LaunchAuthorityTest(BatchBase):
             self.db.commit()
         cases = ((revoke, "paused", "AUTHORITY_REVOKED", "approved"), (unwritable, "paused", "AUTHORITY_REVOKED", "approved"),
                  (audit, "paused", "AUDIT_BACKEND_CHANGED", "approved"), (config, "paused", "PLAN_INPUTS_CHANGED", "approved"),
-                 (expire, "blocked", "BATCH_TIME_EXHAUSTED", "cancelled"))
+                 (expire, "blocked", "BATCH_TIME_EXHAUSTED", None))  # never launched: the approval is taken back
         for change, batch_state, reason, approval in cases:
             with self.subTest(change=change.__name__):
                 self.setUp()
@@ -1041,8 +1042,93 @@ class LaunchAuthorityTest(BatchBase):
             self.barrier = False
             self.tick(3)
             entry = self.entries(batch_id)[1]
-            self.assertEqual((len(self.world.started), entry["state"], self.approval(1)), (1, "blocked", "cancelled"))
+            # The repair never started; the approval is back on the completed execution, so its PR stays observed.
+            row = self.db.execute("SELECT state, execution_id FROM approvals WHERE number=1").fetchone()
+            self.assertEqual((len(self.world.started), entry["state"], row["state"]), (1, "blocked", "completed"))
+            self.assertEqual(row["execution_id"], self.world.started[0][1])
             self.assertIn(reason, entry["reason"])
+
+    def test_unreadable_batch_state_holds_instead_of_launching(self):
+        batch_id = self.promoted_and_held()
+        batch.pause(self.cfg, self.db, batch_id)
+        row = self.db.execute("SELECT * FROM approvals WHERE number=1").fetchone()
+        task = disp.parse_task(self.world.issues[1], self.cfg)
+
+        class Locked:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("database is locked")
+        self.assertEqual(batch.launch_gate(self.cfg, Locked(), row, task, gh_json=self.world.gh_json)[0], "hold")
+
+        class Legacy:
+            def execute(self, *args):
+                raise sqlite3.OperationalError("no such table: delivery_batch_approvals")
+        self.assertEqual(batch.launch_gate(self.cfg, Legacy(), row, task, gh_json=self.world.gh_json)[0], "launch")
+        with patch.object(batch, "launch_gate", side_effect=RuntimeError("unexpected")):
+            self.barrier = False
+            self.tick(2)  # an unexpected gate failure holds the launch and does not stop the poll
+        self.assertEqual((self.world.started, self.approval(1)), ([], "approved"))
+
+    def test_a_persons_later_approval_of_an_issue_from_a_closed_batch_still_launches(self):
+        # (a) the batch skipped the issue and is over; (b) the batch was cancelled while the issue was held.
+        self.hold_at_barrier()
+        self.barrier = False
+        self.world.outcome[1] = ["BLOCKED"]
+        closed = self.authorize(issues=(1, 2), depends={2: [1]})
+        self.run_until_final(closed)
+        self.assertEqual(self.entries(closed)[2]["state"], "skipped")
+        disp.record_approval(self.cfg, 2, True, lambda task, repair: task.digest)
+        self.tick(2)
+        self.assertEqual([i for i, _, _ in self.world.started], [1, 2])
+        self.setUp()
+        cancelled = self.promoted_and_held()
+        batch.cancel(self.cfg, self.db, cancelled)
+        disp.record_approval(self.cfg, 1, True, lambda task, repair: task.digest)
+        self.barrier = False
+        self.tick(2)
+        self.assertEqual([i for i, _, _ in self.world.started], [1])
+        self.assertIn(self.approval(1), ("running", "completed"))
+
+    def test_cancel_during_verification_is_not_overwritten_by_a_pause(self):
+        batch_id = self.promoted_and_held()
+        self.world.policy = policy(merge={"enabled": False})  # the gate would pause for AUTHORITY_REVOKED
+        real = self.world.gh_json
+
+        def cancels_meanwhile(args):
+            if args == ["api", f"repos/{REPO}"] and self.state(batch_id) == "active":
+                batch.cancel(self.cfg, self.db, batch_id)  # the operator cancels while GitHub is being read
+            return real(args)
+        self.barrier = False
+        with patch.object(self.world, "gh_json", side_effect=cancels_meanwhile):
+            self.tick(3)
+        self.assertEqual((self.state(batch_id), self.world.started, self.approval(1)), ("cancelled", [], None))
+        self.assertEqual(self.entries(batch_id)[1]["state"], "cancelled")
+
+    def test_held_approval_of_a_paused_batch_does_not_block_another_batch_and_shows_why(self):
+        first = self.promoted_and_held()
+        batch.pause(self.cfg, self.db, first)
+        self.barrier = False
+        self.tick(2)
+        self.assertIn("waiting: BATCH_PAUSED", self.entries(first)[1]["reason"])  # durable, shown by batch status
+        second = self.authorize(issues=(3,), depends={})
+        self.run_until_final(second)
+        self.assertEqual(([i for i, _, _ in self.world.started], self.state(second), self.approval(1)), ([3], "finished", "approved"))
+        batch.resume(self.cfg, self.db, first, lambda plan, value: value)
+        self.run_until_final(first)
+        self.assertEqual([i for i, _, _ in self.world.started], [3, 1])
+        self.assertNotIn("waiting", self.entries(first)[1]["reason"] or "")
+
+    def test_withdrawal_reports_no_run_and_frees_the_issue(self):
+        batch_id = self.promoted_and_held()
+        self.db.execute("UPDATE delivery_batches SET deadline=1")
+        self.db.commit()
+        self.barrier = False
+        self.tick(3)
+        log = Path(self.tmp.name) / "activity.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([e for e in events if e["kind"] == "run_finished"], [])  # nothing ran, nothing is reported as a run
+        self.assertEqual(self.state(batch_id), "blocked")
+        self.assertIsNone(self.approval(1))
+        self.plan(issues=(1,), depends={})  # the same issue can be planned again: no dispatcher approval was consumed
 
     def test_manual_approval_outside_a_batch_is_unaffected(self):
         task = disp.parse_task(self.world.issues[3], self.cfg)
