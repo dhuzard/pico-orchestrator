@@ -205,6 +205,8 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Security
 
+- Updated the locked development dependency `ws` from 8.22.0 to 8.23.2 to address GHSA-37g9-w4hg-h9qr.
+
 - Remote Garden hardening. A request sent to an `--allowed-host` name (Tailscale
   Serve) now needs exactly one allowed `Tailscale-User-Login` on every endpoint,
   static files and reads (`/api/runs`, `/api/deliveries`) included, and a remote
