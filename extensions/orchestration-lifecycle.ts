@@ -743,8 +743,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   }
 
   async function event(data: Json): Promise<boolean> {
-    if (!runId) return false;
-    const result = await command(PARENT, ["event", runId, ...ownerArgs()], data);
+    const id = runId;
+    if (!id) return false;
+    const result = await command(PARENT, ["event", id, ...ownerArgs()], data);
+    if (runId !== id) return false;
     if (result.ok === false) {
       if (LEASE_LOST.has(String(result.error_code))) { detach(result); return false; }
       diagnose("event", result); parentFailure = result;
@@ -764,13 +766,19 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     }
     return result;
   }
-  /** Telemetry is observational: a failed write is diagnosed but never blocks the run. */
-  async function observe(data: Json): Promise<void> {
-    if (!runId) return;
-    const result = await command(PARENT, ["event", runId, ...ownerArgs()], data);
-    if (result.ok === false) diagnose("telemetry", result);
+  /** Telemetry failures are advisory. A definitive loss of ownership applies to every tool. */
+  async function observe(data: Json): Promise<boolean> {
+    const id = runId;
+    if (!id) return false;
+    const result = await command(PARENT, ["event", id, ...ownerArgs()], data);
+    if (id !== runId) return false;
+    if (result.ok !== false) return true;
+    if (LEASE_LOST.has(String(result.error_code))) detach(result);
+    else diagnose("telemetry", result);
+    return false;
   }
   function resetRunState(): void {
+    runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
     approvals.clear(); pendingRoutes.clear(); workspaces.clear(); snapshots.clear();
     subagentTasks.clear(); inFlight.clear(); claudeCalls.clear(); workerPlans.clear();
     scopeLatch = null; scopeBlockedPhases.clear(); activeWave = null; integrating = null; implicitOpen.clear(); routeEpochs.clear(); implicitEpoch.clear(); autoWorkers.clear(); lastPhase = "routing";
@@ -876,9 +884,11 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
    */
   async function configureWorkerSandbox(): Promise<void> {
     workerSandbox = null;
-    if (!runId) return;
+    const id = runId;
+    if (!id) return;
     const repo = process.env.PI_TARGET_REPOSITORY;
     const verdict = await command(WORKER_SANDBOX_POLICY, ["--worktree", targetCwd ?? ".", ...(repo ? ["--repo", repo] : [])]);
+    if (runId !== id) return;
     const declared = verdict.ok === false ? null : verdict.worker_sandbox;
     const policy = declared && typeof declared === "object" && !Array.isArray(declared) ? declared as Json : null;
     const sources = new Set(["default_branch", "default", "unavailable", "invalid"]);
@@ -907,6 +917,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       state: requested.state, source: requested.source, allowed_domains: requested.allowedDomains,
       cache_directories: requested.cacheDirectories, policy_source: policySource, policy_commit: commit,
       local_drift: verdict.local_drift === true, user_settings_widening: userKeys });
+    if (runId !== id) return;
+    if (recorded.ok === false && LEASE_LOST.has(String(recorded.error_code))) return detach(recorded);
     if (recorded.ok === false) diagnose("worker_sandbox", recorded);
     // Only what the recorder kept (the run-start pin, or less) is used; without that answer nothing is widened.
     const effective = recorded.ok === false ? null : recorded.worker_sandbox_effective as Json | undefined;
@@ -944,11 +956,14 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
    */
   async function retryGate(taskId: string, phase: string, stepId: string): Promise<string | undefined> {
     if (!runId || !failureBudget) return undefined;
+    const id = runId;
     const head = await headOf(taskId, stepId);
+    if (id !== runId) return undefined; // The dispatch guard refuses a changed run.
     const digest = inputsDigest();
     const result = await command(PARENT, ["event", runId, ...ownerArgs()],
       { kind: "retry_gate", phase, step_id: stepId, retry_budget: failureBudget.value, source: failureBudget.source,
         ...(head ? { head } : {}), ...(digest ? { inputs_digest: digest } : {}) });
+    if (id !== runId) return undefined;
     if (result.ok === false) {
       if (LEASE_LOST.has(String(result.error_code))) detach(result);
       else diagnose("retry_gate", result);
@@ -992,6 +1007,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     if (used.warnAt !== null && used.calls >= used.warnAt && !used.warned) {
       used.warned = true;
       await observe({ kind: "lead_call_warning", calls: used.calls });
+      if (used !== leadLimit) return;
       pi.sendMessage?.({ customType: "lead-call-warning", display: true,
         content: `LEAD_CALL_WARNING: ${used.calls} of ${used.max} lead calls are used. Converge now: wrap up the current work, integrate finished tasks and record outcomes. ` +
           `At ${used.max} calls only orchestration_record status or finish stays available.` }, { deliverAs: "steer" });
@@ -1021,12 +1037,14 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     for (const worker of inFlight.values()) {
       if (worker.taskId && worker.stepId) await observe({ kind: "worker", phase: worker.phase ?? worker.taskId,
         step_id: worker.stepId, status: "blocked", blocker_code: "LEAD_CALL_LIMIT", only_if_open: true });
+      if (runId !== id) return;
     }
     for (const controller of workerAborts.values()) controller.abort();
     // Let aborted workers settle (bounded) before the checkpoint is taken and the lease is released, so no
     // worktree changes afterwards without anyone holding the lease.
     const settleBy = Date.now() + LEAD_STOP_SETTLE_MS;
     while (workerAborts.size > 0 && Date.now() < settleBy) await new Promise((resolve) => setTimeout(resolve, 25));
+    if (runId !== id) return;
     workerAborts.clear();
     inFlight.clear();
     const stopped = await command(PARENT, ["event", id, ...ownerArgs()], { kind: "lead_call_limit_reached", calls: used.calls });
@@ -1241,10 +1259,13 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     return undefined;
   }
   async function settle(): Promise<void> {
-    if (!runId) return;
+    const id = runId;
+    if (!id) return;
     const stop = leadStop ? ["--stop-cause", leadStop.cause, ...(leadStop.retryAfter ? ["--retry-after", leadStop.retryAfter] : [])] : [];
-    const result = await command(PARENT, ["settle", runId, ...ownerArgs(), ...stop]);
+    const result = await command(PARENT, ["settle", id, ...ownerArgs(), ...stop]);
+    if (runId !== id) return;
     if (result.ok === false) {
+      if (LEASE_LOST.has(String(result.error_code))) return detach(result);
       diagnose("settle", result);
       parentBlocked = true;
       parentFailure = result;
@@ -1256,10 +1277,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     stopHeartbeat();
     parentBlocked = false;
     parentFailure = null;
-    runSubagents.clear();
-    workerStarts.clear();
     budget = null;
-    recordedPeak = 0;
     compactionFailed = false;
     resetRunState();
   }
@@ -1287,7 +1305,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     }
     limitStopped = null;
     await settle();
-    if (runId) {
+    if (runId || parentBlocked) {
       return { message: { customType: "orchestration-blocker", display: true,
         content: "BLOCKED: the previous parent run could not be settled. Resolve the provenance error before starting another run." } };
     }
@@ -1310,10 +1328,14 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         content: `BLOCKED: parent orchestration initialization failed (${code}). Stop before repository inspection or workers. See orchestration-lifecycle diagnostic log.` } };
     }
     const started = await command(CONTEXT, ["start", runId!, ...ownerArgs()], { cwd: ctx.cwd });
+    if (started.ok === false && LEASE_LOST.has(String(started.blocker_code))) {
+      return detach({ ...started, error_code: started.blocker_code });
+    }
     if (started.ok === false) diagnose("context_start", started);
     await configureLeadLimit();
     await configureFailureBudget();
     await configureWorkerSandbox();
+    if (!runId) return;
     budget = initialBudgetState();
     startHeartbeat(result);
   });
@@ -1483,6 +1505,14 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       }
     }
     if (WORKER_TOOLS.has(call.toolName)) {
+      // The heartbeat or an owned write can revoke this run while the call is awaiting preflight.
+      const ownerRun = runId;
+      const canDispatch = () => {
+        if (runId === ownerRun && leaseLapsed()) selfExpire();
+        return runId !== null && runId === ownerRun && !parentBlocked;
+      };
+      const stopped = { block: true, terminate: true,
+        reason: "Parent run lost authority during worker admission. Check orchestration_record status." };
       const resolved = resolveWorker(call.toolName, call.input);
       if ("block" in resolved) return { block: true, reason: resolved.block };
       const { approval, step } = resolved;
@@ -1516,8 +1546,14 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         if (reason) return { block: true, reason };
       }
       // A step whose failure signature used up its retry budget is refused here, before any state is taken.
+      if (!canDispatch()) {
+        claudeCalls.delete(call.toolCallId);
+        workerPlans.delete(call.toolCallId);
+        return stopped;
+      }
       if (approval && step && (call.toolName === "ClaudeWorker" || call.toolName === "spawn_subagent")) {
         const refusal = await retryGate(approval.taskId, approval.phase, step.id);
+        if (!canDispatch()) return stopped;
         if (refusal) {
           claudeCalls.delete(call.toolCallId);
           workerPlans.delete(call.toolCallId);
@@ -1526,6 +1562,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       }
       // Workers must never write to the parent checkout: compare it before and after.
       const before = await snapshot();
+      if (!canDispatch()) return stopped;
       if (!before.ok) {
         claudeCalls.delete(call.toolCallId);
         workerPlans.delete(call.toolCallId);
@@ -1544,11 +1581,15 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       // at the integrated wave. A task that mutates again after integration starts a new one.
       if (taskId && approval && step?.mode === "full" && inFlight.size === 0 && activeWave === null &&
           ![...implicitOpen].some(([id, members]) => members.includes(taskId)
-            && implicitEpoch.get(id) === (routeEpochs.get(taskId) ?? 0))) await recordImplicitWave(taskId);
+            && implicitEpoch.get(id) === (routeEpochs.get(taskId) ?? 0))) {
+        await recordImplicitWave(taskId);
+        if (!canDispatch()) return stopped;
+      }
       // A mutating step that starts in an already bound worktree re-marks the task as unintegrated, so work done
       // after an earlier integration (no new bind) can never leave COMPLETED passing without integration.
       if (runId && taskId && approval && step?.mode === "full") {
         await observe({ kind: "checkpoint", phase: approval.phase, reason: "worker_approval", workspace_bound: true });
+        if (!canDispatch()) return stopped;
         recordBound.add(taskId);
       }
       if (approval && step && floorRerouted.has(approval.taskId)) {
@@ -1572,6 +1613,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         ...(contract && parts ? { prompt_digest: createHash("sha256").update(contract).digest("hex"),
                                   ...(parts.excerpt ? { prompt_excerpt: rawWindow(parts.excerpt, EXCERPT_CHARS) } : {}),
                                   ...(parts.goal ? { goal: rawWindow(parts.goal, GOAL_CHARS) } : {}) } : {}) });
+      if (!canDispatch()) return stopped;
       batchPeak = Math.max(batchPeak, inFlight.size);
       workerStarts.set(call.toolCallId, Date.now());
       const plan = workerPlans.get(call.toolCallId);
@@ -1586,6 +1628,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (plan) autoWorkers.add(workspaceKey(plan.phase, plan.stepId));
       if (plan) await observe({ kind: "worker", phase: plan.phase, step_id: plan.stepId, status: "in_progress", only_if_open: true,
         model: plan.canonical, backend: "claude-code", backend_model: plan.backendModel, reasoning_effort: plan.effort });
+      if (!canDispatch()) return stopped;
     }
     if (call.toolName === "route_task") {
       const task = (call.input.classified_task ?? {}) as Json;
@@ -1684,7 +1727,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           }
         }
       } else {
-        if (result.toolName === "spawn_subagent" && typeof details.subagent_id === "string" && !result.isError) {
+        // A late result can be observed, but only a worker admitted by this run can grant a handle.
+        if (worker && result.toolName === "spawn_subagent" && typeof details.subagent_id === "string" && !result.isError) {
           runSubagents.add(details.subagent_id);
         }
         // The worker's own terminal status, like ClaudeWorker's: it never overrides one the lead recorded.
@@ -1812,9 +1856,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     // only an explicit declare_wave, which also checks write-scope overlap and the parallel limit).
     // Unique across processes (a resumed run has no counter), so a repeated task never reuses an integrated wave.
     const id = `auto-${randomBytes(4).toString("hex")}-${taskId}`.slice(0, 128);
-    const result = await command(PARENT, ["event", runId, ...ownerArgs()],
-      { kind: "wave", wave_id: id, task_ids: [taskId], status: "declared" });
-    if (result.ok === false) { diagnose("telemetry", result); return; }
+    if (!await observe({ kind: "wave", wave_id: id, task_ids: [taskId], status: "declared" })) return;
     implicitOpen.set(id, [taskId]);
     implicitEpoch.set(id, routeEpochs.get(taskId) ?? 0);
   }
@@ -2234,12 +2276,12 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           : { ok: false };
         const ok = checked.ok === true && typeof checked.path === "string";
         if (ok) {
+          if (!await event({ kind: "checkpoint", phase: approvals.get(taskId)?.phase ?? taskId, reason: "worker_approval",
+            workspace_bound: true })) return reply(false, "BLOCKED: workspace binding could not be recorded.", parentFailure ?? {});
           workspaces.set(workspaceKey(taskId, params.step_id), checked.path as string);
           if (!boundPaths.has(taskId)) boundPaths.set(taskId, new Set());
           boundPaths.get(taskId)!.add(checked.path as string);
           recordBound.add(taskId);
-          await event({ kind: "checkpoint", phase: approvals.get(taskId)?.phase ?? taskId, reason: "worker_approval",
-            workspace_bound: true });
         }
         return reply(ok, ok
           ? `Step ${params.step_id} of task ${taskId} is bound to worktree ${String(checked.path)}.`
@@ -2271,10 +2313,15 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         : params.action === "event" ? ["event", runId, ...ownerArgs()]
         : ["finish", runId, params.status, ...ownerArgs(),
            ...(params.blocker_code ? ["--blocker-code", params.blocker_code] : [])];
+      const observedRunId = runId;
       const result = await command(PARENT, args,
         // `only_if_open` and `auto_recorded` mark the extension's own records: a lead payload never carries them.
         params.action === "event" ? withoutAutomaticMarks(params.event as Json) : undefined);
-      const observedRunId = runId;
+      if (runId !== observedRunId) return reply(false, "Parent run changed during the operation.", parentFailure ?? {});
+      if (result.ok === false && LEASE_LOST.has(String(result.error_code))) {
+        detach(result);
+        return reply(false, `BLOCKED: ${result.error_code}. This process no longer owns the run.`, result);
+      }
       const unresolvedRoute = parentBlocked &&
         (parentFailure?.error_code === "PARENT_EVENT_CONFLICT" || parentFailure?.error_code === "PARENT_ESCALATION_INVALID"
          || parentFailure?.error_code === "PARENT_ESCALATION_WORKERS_IN_FLIGHT");
@@ -2435,7 +2482,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         ...(typeof leadCost === "number" && Number.isFinite(leadCost) && leadCost >= 0 ? { estimated_cost_usd: leadCost } : {}) });
     }
     if (!leadLimit || !runId) return;
+    const used = leadLimit;
     await crossThresholds();
+    if (used !== leadLimit || !runId) return;
     // The call that uses the last grace slot may still carry the finish; any call beyond it ends the run.
     const finishing = Array.isArray(message.content) && message.content.some((part: any) => part?.type === "toolCall"
       && part.name === "orchestration_record" && part.arguments?.action === "finish");

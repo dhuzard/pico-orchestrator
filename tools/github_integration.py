@@ -252,6 +252,9 @@ def build_plan(proposals: list[dict], repo: str, adapter=gh) -> list[dict]:
                      "rationale": p["rationale"], "destructive": p["operation"] in DESTRUCTIVE,
                      "reversible": p["operation"] not in ("create_issue", "create_label", "comment_issue", "comment_pr"),
                      "noop": noop})
+        if p["operation"] in ("comment_issue", "comment_pr"):
+            # Presence determines idempotence. Bind the exact proposed text even when both versions are absent.
+            plan[-1]["body_sha256"] = hashlib.sha256(p["body"].encode("utf-8")).hexdigest()
     return plan
 
 

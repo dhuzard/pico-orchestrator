@@ -109,19 +109,23 @@ medium risk, failure policy `stop`.
   (`PLAN_LIMIT_WIDENED`). To raise one, say so in the request or pass
   `--max-hours`, `--max-repairs`, `--risk-ceiling` to `snapshot`. The engine's
   own caps still apply (10 tasks, 2 repairs, 24 hours, risk `low` or `medium`).
-- A batch always merges eligible pull requests; that is what the #130 engine
-  does. **You have to ask for it.** A plan can be approved only when your request
-  says so in words ("automatic merge", "merge when all gates pass") or the
-  snapshot was taken with `--allow-merge`. A request that does not mention
-  merging is blocked with `MERGE_NOT_AUTHORIZED`: the absence of a prohibition is
-  not consent. A request that rules merging out is blocked with
-  `MERGE_DECLINED`, and the flag does not override it. The request is read
-  clause by clause: any clause that mentions merging after a negation or hands
-  it to a person ("do not auto-merge", "I will merge", "leave merging to us",
-  "merge: no", "PRs only") is a refusal and one refusal wins; a clause about
-  merge conflicts, or one that only contains the word, says nothing; use single
-  dispatcher approvals for PR-only delivery. The approval screen states
-  "Automatic merge: explicitly requested by the operator".
+- A batch automatically merges every eligible pull request (#130). **You have
+  to ask for it.** Put all issue numbers first, then separate limits and a
+  complete directive with commas. Examples include `#42 #43, low risk,
+  automatic merge` and `#42, merge when all gates pass`. With no merge
+  instruction, use `--allow-merge` on `pico batch snapshot` or approval
+  returns `MERGE_NOT_AUTHORIZED`.
+- The parser accepts a limited set of English directives and batch fields.
+  Refusals and ambiguous instructions such as `automatic merge is not permitted`,
+  `automatic merge, ask me first` and `#42 #43, auto-merge #42` return
+  `MERGE_DECLINED` even with the flag. Rephrase unsupported requests.
+  Use individual dispatcher approvals for PR-only work.
+- Snapshots reject requests over 4,000 characters with `REQUEST_TOO_LONG`.
+  New snapshots at exactly 4,000 characters record `request_complete` in
+  the snapshot and plan source. Recreate older plans at this boundary because
+  the stored text may have been truncated. A stored negative decision blocks
+  approval. Submission rechecks consent before creating tickets and marks an
+  incompatible approval stale. Inspect existing tickets before replanning.
 - The request is intent, not authority. Nothing runs until you approve.
 
 ## Preparation is read-only

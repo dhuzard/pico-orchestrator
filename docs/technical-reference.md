@@ -1021,6 +1021,12 @@ publication, through the same API path, before any write:
 | `comment_pr` | `comment_on_pr` |
 | `update_pr` (title or body) | `create_pr` |
 
+`comment_issue` and `comment_pr` include a `body_sha256` in the plan. It
+covers the proposed string encoded as UTF-8, including whitespace and line
+breaks. Exact duplicate detection still uses `comment_present`. A changed
+comment or a preview from before this field was added requires a new dry
+run. The adapter rejects the old hash before any batch write.
+
 `execute` checks every write in the plan, the dry run included, so a reviewer
 never approves a batch that cannot run; a no-op batch needs nothing. A missing
 default branch or policy, or a permission that is not `true`, is
@@ -1925,6 +1931,13 @@ behaves the same way. The lease guards who may continue and write a run; it
 does not add idempotency keys at GitHub or other external mutation
 boundaries.
 
+The lifecycle checks ownership again after asynchronous worker admission
+steps. A definitive lease refusal during a retry check, telemetry write,
+workspace binding or settlement detaches the run even when an ordinary
+telemetry failure would be advisory. Reading status cannot restore access.
+Each new parent starts without the preceding run's subagent handles. A
+late spawn result without a corresponding in-flight call grants no handle.
+
 **Resume checkpoint (audit A10).** `parent_orchestration.checkpoint` holds the
 parent checkout's resolved `worktree`, `branch` (null when detached), `head`,
 the `phase`, a `reason` and a `sequence`. It is written at run start and
@@ -2397,6 +2410,15 @@ to SIGKILL after a grace period, and finishes the parent run `BLOCKED` with
 is bound to one repository: using it from another checkout fails with
 `EXECUTION_UNKNOWN` or `EXECUTION_TARGET_MISMATCH`.
 
+An interrupted launch before parent assignment can still create its first
+parent. Once an execution records a parent ID, resume needs a matching
+in-progress trace and active Pi session marker. A missing or inconsistent
+parent blocks the launch with `PARENT_PROVENANCE_UNAVAILABLE`, including
+when evidence disappears during preflight. Unknown execution states and
+conflicting parent identities yield `EXECUTION_RECORD_UNREADABLE`. Preserve
+the execution, session and trace together and reconcile them before retrying.
+Taking over a stale lease does not repair missing evidence.
+
 **Run lease.** Each launch gets a fresh lease owner id, stored as the
 execution's `lease_owner` and passed to Pi as `PI_ORCHESTRATION_LEASE_OWNER`.
 The launched lifecycle therefore takes the run lease under it, and removes
@@ -2578,8 +2600,12 @@ validate` checks are not recorded as signatures.
 branch (or detached `HEAD`) and its linked worktrees. After the child exits it
 keeps and reports newly observed worktrees, because their appearance during a
 run does not establish that the run owns them. It does not prune worktrees. If
-the parent checkout moved and has no uncommitted tracked changes, the runner
-switches it back to where it started. Branches
+the parent checkout moved, the runner requires a successful Git status with
+no uncommitted tracked changes before trying to switch back. It uses
+`git switch --no-overwrite-ignore` for both a branch and a detached commit.
+An ignored file that would be overwritten prevents restoration. Inspect
+`checkout.left_reason`, preserve the local files and reconcile the checkout
+before the next task. Branches
 are never deleted, since they hold the work. The result is recorded as the
 execution's `checkout` block (`restored`, `removed_worktrees`,
 `kept_worktrees`, `left_reason`, and `dirty_files`/`dirty_count`: the tracked
@@ -2696,7 +2722,11 @@ id, run status, blocker code and trace path. It never contains the objective,
 prompts, transcripts or secrets. `status` reconciles each task against the
 live process and provenance; `cancel` delegates to the headless cancel.
 Relaunching a finished task returns `already_finished`; a crashed child is
-`interrupted` and `--resume` continues the same parent run.
+`interrupted` and `--resume` continues the same parent run. Once a workspace
+attempt has a parent, a status refresh cannot erase or replace that identity.
+A missing or contradictory execution record blocks a same-attempt launch
+with `EXECUTION_RECORD_UNREADABLE`. An authorized retry after a clean stop
+for mutation approval still has its own execution ID.
 
 Coverage: `tests/test_workspace_run.py` launches three children in three
 temporary repositories with the fake `pi` and asserts every checkout is
@@ -2784,7 +2814,16 @@ policy came from and the next steps. The same requests are in `--json`
 (`approval_requests`) and in the Garden. Its status is
 `AWAITING_AUTHORIZATION` (exit 3) when nothing else needs attention.
 `pico workspace preflight <manifest> [--allow-mutation]` reports every
-verdict without launching or writing anything.
+verdict without launching or writing anything. A denied, unverified or
+unresolved repository makes preflight `BLOCKED` (exit 1). The scheduler
+checks access once per repository per invocation, including the targets
+of qualification checks. A refusal covers read-only tasks, retries and
+resumes. Independent tasks can still run. Child and qualification dispatch
+verify that their task, repository targets and evidence bindings match
+preflight. Changed inputs yield `WORKSPACE_MANIFEST_CHANGED`. A successful
+read check cannot establish publish permissions or detect later remote
+revocation. The explicit offline option `--no-access-check` skips the remote
+read check and retains local policy and checkout checks.
 
 Approval goes through the Garden's guarded controls (`pico watch --workspace
 <manifest> --controls`). `approve_mutation` previews the exact diff and is

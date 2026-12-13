@@ -505,6 +505,42 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(record["audit"][1]["pr"], 24)
         self.assertEqual(record["audit"][2]["pr"], 24)
 
+    def test_changed_comment_refuses_the_whole_reviewed_batch(self):
+        self.remote("https://github.com/Examplecorp/examplelab")
+        for kind, number in (("issue", 401), ("pr", 24)):
+            with self.subTest(kind=kind):
+                repo = "Examplecorp/examplelab"
+                earlier = {"operation": "add_label", "repository": repo, "issue": 464,
+                           "label": "reviewed", "rationale": "group reviewed changes"}
+                proposal = {"operation": f"comment_{kind}", "repository": repo, kind: number,
+                            "body": "CI pending.", "rationale": "report status"}
+                self.write([earlier, proposal])
+                preview = self.run_batch()
+                self.assertEqual(preview["status"], "DRY_RUN")
+                self.write([earlier, dict(proposal, body="CI passing.")])
+                result = self.run_batch(apply=True, expected_plan_hash=preview["plan_hash"])
+                self.assertEqual(result["blocker_code"], "GITHUB_STATE_CONFLICT")
+                self.assertNotEqual(result["plan_hash"], preview["plan_hash"])
+                self.assertEqual(self.mutated(), [])
+
+    def test_comment_plan_binds_exact_utf8_without_copying_text_into_the_plan(self):
+        self.remote("https://github.com/Examplecorp/examplelab")
+        body = "État de la CI  \nEn attente.\n"
+        proposal = {"operation": "comment_pr", "repository": "Examplecorp/examplelab",
+                    "pr": 24, "body": body, "rationale": "report status"}
+        self.write([proposal])
+        preview = self.run_batch()
+        self.assertEqual(preview["plan"][0]["body_sha256"], hashlib.sha256(body.encode("utf-8")).hexdigest())
+        self.assertNotIn("État de la CI", json.dumps(preview["plan"], ensure_ascii=False))
+        legacy = [dict(preview["plan"][0])]
+        del legacy[0]["body_sha256"]
+        rejected = self.run_batch(apply=True, expected_plan_hash=gi.plan_hash(legacy))
+        self.assertEqual(rejected["blocker_code"], "GITHUB_STATE_CONFLICT")
+        self.assertEqual(self.mutated(), [])
+        self.assertEqual(self.run_batch(apply=True, expected_plan_hash=preview["plan_hash"])["mutations_applied"], 1)
+        self.assertEqual(self.fake.prs[24]["comments"], [{"body": body}])
+        self.assertTrue(self.run_batch()["plan"][0]["noop"])
+
     def test_comment_and_pr_validation_fails_closed(self):
         self.remote("https://github.com/Examplecorp/examplelab")
         invalid = [

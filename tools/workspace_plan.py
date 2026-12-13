@@ -178,10 +178,18 @@ def resolve_repositories(entries: list[dict], *, base: Path, access_check: Acces
             block(entry["id"], item["blocker_code"], "pinned commit is not present in the checkout")
             continue
         if access_check is not None:
-            item["access"] = access_check(identity)
-            if item["access"].get("blocker_code"):
-                item["blocker_code"] = item["access"]["blocker_code"]
-                block(entry["id"], item["blocker_code"], str(item["access"].get("detail")))
+            access = access_check(identity)
+            if not isinstance(access, dict):
+                access = {}
+            if access.get("status") != "ok" and not access.get("blocker_code"):
+                denied = access.get("status") == "denied"
+                access = {"status": "denied" if denied else "unverified",
+                          "blocker_code": "WORKSPACE_REPOSITORY_ACCESS_DENIED" if denied else "GITHUB_ACCESS_UNVERIFIED",
+                          "detail": access.get("detail") or "repository access was not confirmed"}
+            item["access"] = access
+            if access.get("blocker_code"):
+                item["blocker_code"] = access["blocker_code"]
+                block(entry["id"], item["blocker_code"], str(access.get("detail")))
     return resolved, blockers
 
 

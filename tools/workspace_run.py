@@ -331,6 +331,23 @@ def _task(plan: dict, task_id: str) -> tuple[dict, dict]:
     return task, repo
 
 
+def require_scheduled_inputs(plan: dict, task_id: str, scheduled_plan: dict | None) -> None:
+    """Only reuse scheduler preflight for the same task and resolved checkout targets."""
+    if scheduled_plan is None:
+        return
+
+    def inputs(source):
+        task, _ = _task(source, task_id)
+        scope = {task["repository"], *(check["repository"] for check in task["checks"])}
+        targets = [(r["id"], r["repository"], r["resolved_path"], r["git_common_dir"], r["pinned_commit"])
+                   for r in source["repositories"] if r["id"] in scope]
+        return (source["workspace_id"], task, targets, source["evidence_bindings"].get(task_id),
+                source["evidence_pins"].get(task_id))
+
+    if inputs(plan) != inputs(scheduled_plan):
+        raise WorkspaceRunError("WORKSPACE_MANIFEST_CHANGED", f"inputs for {task_id} changed after scheduler preflight")
+
+
 def _workspace(plan: dict, manifest: Path, *, require_current_pins: bool = False) -> tuple[Path, dict]:
     """Load (or initialize) the record; callers hold locked_workspace."""
     path = workspace_record_path(plan["workspace_id"])
@@ -418,6 +435,10 @@ def objective_for(plan: dict, task: dict, repo: dict, inputs: dict | None = None
 def _entry(record: dict, task: dict, repo: dict, execution: dict, inputs: dict | None = None) -> dict:
     run = execution.get("run") or {}
     entry = record["tasks"].get(task["id"], {})
+    # Status polling must not erase the only remaining parent identity. An authorized
+    # retry moves the old entry to history before its new execution can be observed.
+    if entry.get("run_id") and execution.get("run_id") != entry["run_id"]:
+        raise WorkspaceRunError("EXECUTION_RECORD_UNREADABLE", "execution parent disagrees with workspace attempt")
     if inputs is not None and "inputs" not in entry:
         entry["inputs"] = inputs  # first dispatch only: inputs are immutable once recorded
     entry.update({"repository": repo["id"], "target_repository": execution["target_repository"],
@@ -510,7 +531,8 @@ def inflight_usage(plan: dict, task_ids, cache: dict | None = None) -> tuple[lis
             continue
         try:
             execution = headless.load_record(headless.execution_path(
-                Path(repo["git_common_dir"]), current_execution_id(plan["workspace_id"], tid, entries.get(tid))))
+                Path(repo["git_common_dir"]), current_execution_id(plan["workspace_id"], tid, entries.get(tid))),
+                for_accounting=True)
         except (headless.HeadlessError, OSError, ValueError) as exc:
             problems.append(f"{tid}: execution record unreadable ({getattr(exc, 'code', type(exc).__name__)})")
             continue
@@ -605,12 +627,13 @@ def budget_state(plan: dict, record: dict | None = None, runs_dir: Path | None =
 def launch(*, manifest: Path, task_id: str, allow_mutation: bool = False, resume: bool = False, wait: bool = True,
            access_check=headless_run.workspace_plan.gh_access, pi_executable: str = "pi",
            ignore_budget: bool = False, budget_checked: bool = False, takeover_stale_lease: bool = False,
-           aggregate_ledger: Path | None = None) -> dict:
+           aggregate_ledger: Path | None = None, scheduled_plan: dict | None = None) -> dict:
     """ignore_budget is the explicit user override (recorded); budget_checked is for a caller that already
     gated the budget itself (the scheduler) and skips the check without recording anything.
     takeover_stale_lease, with resume, explicitly recovers a stale run lease (recorded in provenance)."""
     plan = _plan(manifest, access_check=access_check)
     task, repo = _task(plan, task_id)
+    require_scheduled_inputs(plan, task_id, scheduled_plan)
     if task["kind"] == "qualification":
         raise WorkspaceRunError("WORKSPACE_TASK_NOT_LAUNCHABLE",
                                 "qualification tasks run checks, not a child run: use pico workspace validate")
@@ -728,6 +751,10 @@ def launch(*, manifest: Path, task_id: str, allow_mutation: bool = False, resume
                 save_workspace(path, record)
 
     def admit_spawn() -> None:
+        # start() calls admission only for a real launch, under the execution lock. A lost
+        # execution file must not turn a known attempt into permission to start over.
+        if not resume and not new_attempt and prior_entry.get("run_id"):
+            raise WorkspaceRunError("EXECUTION_RECORD_UNREADABLE", "workspace attempt already has a parent run")
         before_spawn()
 
     with locked_workspace(plan["workspace_id"]):
@@ -745,7 +772,12 @@ def launch(*, manifest: Path, task_id: str, allow_mutation: bool = False, resume
     inputs = saved_inputs if saved_inputs is not None else dispatch_inputs(plan, task, repo)
     authorized = workspace_authorization.objective_line(verdict) if verdict["status"] == "authorized" else None
     objective = objective_for(plan, task, repo, inputs, authorized)
-    old = headless_run.load_record(headless_run.execution_path(Path(repo["git_common_dir"]), exec_id))
+    try:
+        old = headless_run.load_record(headless_run.execution_path(Path(repo["git_common_dir"]), exec_id))
+    except headless_run.HeadlessError as exc:
+        raise WorkspaceRunError(exc.code, exc.detail) from exc
+    if not new_attempt and prior_entry.get("run_id") and (old or {}).get("run_id") != prior_entry["run_id"]:
+        raise WorkspaceRunError("EXECUTION_RECORD_UNREADABLE", "execution record missing or inconsistent with workspace parent")
     if old is not None and old.get("objective") != objective:
         # An execution keeps the objective it was created with: one launched before the authorization
         # sentence existed (or while unauthorized), and pre-extension ones that used the workspace goal.
@@ -838,11 +870,25 @@ def _begin_attempt(record: dict, task_id: str, attempt: int, exec_id: str, input
 
 
 def authorization_verdicts(plan: dict, *, allow_mutation: bool) -> dict[str, dict]:
-    """Each task's mutation authorization verdict, before anything is launched (read-only)."""
+    """Repository blockers apply even to read-only work and cross-repository qualification checks."""
     repos = {r["id"]: r for r in plan["repositories"]}
-    return {task["id"]: workspace_authorization.check(task, repos.get(task["repository"]) or {"id": task["repository"]},
-                                                      allow_mutation=allow_mutation)
-            for task in plan["tasks"]}
+    blockers = {b["id"]: b for b in plan["blockers"] if b["scope"] == "repository"}
+    unknown = {b["id"]: b for b in plan["blockers"] if b["code"] in
+               {"WORKSPACE_CHECK_REPOSITORY_UNKNOWN", "WORKSPACE_TASK_REPOSITORY_UNKNOWN"}}
+    verdicts = {}
+    for task in plan["tasks"]:
+        repo = repos.get(task["repository"]) or {"id": task["repository"]}
+        verdict = workspace_authorization.check(task, repo, allow_mutation=allow_mutation)
+        if task["id"] in unknown:
+            blocker = unknown[task["id"]]
+            verdict.update(status="unresolved", code=blocker["code"], detail=blocker["detail"])
+        for rid in [repo["id"], *(c["repository"] for c in task.get("checks", []))]:
+            if rid in blockers:
+                blocker = blockers[rid]
+                verdict.update(status="unresolved", code=blocker["code"], detail=f"{rid}: {blocker['detail']}")
+                break
+        verdicts[task["id"]] = verdict
+    return verdicts
 
 
 def approval_requests(verdicts: dict[str, dict], task_ids) -> list[dict]:
@@ -870,14 +916,17 @@ def request_text(requests: list[dict], manifest: Path | str) -> list[str]:
 
 
 def preflight(*, manifest: Path, allow_mutation: bool = False, access_check=None) -> dict:
-    """Mutation authorization of every implementation task, without launching anything or spending tokens."""
+    """Repository access and mutation authorization, without launching anything or spending tokens."""
     plan = _plan(manifest, access_check=access_check)
     verdicts = authorization_verdicts(plan, allow_mutation=allow_mutation)
     tasks = [{"id": t["id"], "repository": t["repository"], "status": verdicts[t["id"]]["status"],
               "code": verdicts[t["id"]]["code"], "missing": verdicts[t["id"]]["missing"]} for t in plan["tasks"]]
     requests = approval_requests(verdicts, verdicts)
+    status = "AWAITING_AUTHORIZATION" if requests else "AUTHORIZED"
+    if any(v["status"] == "unresolved" for v in verdicts.values()):
+        status = "BLOCKED"
     return {"workspace_id": plan["workspace_id"], "allow_mutation": allow_mutation, "tasks": tasks,
-            "approval_requests": requests, "status": "AWAITING_AUTHORIZATION" if requests else "AUTHORIZED"}
+            "approval_requests": requests, "status": status}
 
 
 def status(*, manifest: Path, task_id: str | None = None, access_check=None) -> dict:

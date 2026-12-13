@@ -262,8 +262,9 @@ def _scratch(plan: dict, task_id: str) -> Path:
     return headless_run.state_root() / "checks" / plan["workspace_id"] / task_id
 
 
-def validate(*, manifest: Path, task_id: str, head: str | None = None) -> dict:
+def validate(*, manifest: Path, task_id: str, head: str | None = None, scheduled_plan: dict | None = None) -> dict:
     plan, task, repo = _context(manifest, task_id)
+    workspace_run.require_scheduled_inputs(plan, task_id, scheduled_plan)
     observed = _observed(plan, task_id)
     if observed.get("readiness") in RELEASED:
         raise WorkspaceRunError("WORKSPACE_TASK_ALREADY_RELEASED", f"task is already {observed['readiness']}")

@@ -515,6 +515,71 @@ class ReadOnlyTest(PlannerBase):
         self.refused("TARGET_REPOSITORY_CONFLICT", self.snap, explicit_repo="acme/other")
 
 
+class MergeIntentTest(PlannerBase):
+    def single(self, request, **kwargs):
+        snap = self.snap(request, **kwargs)
+        return planner.prepare(self.proposal(snap, issues=[issue_entry(42)], tasks=[self.tasks()[0]]), snap,
+                               checkout=self.checkout, cfg=self.cfg)
+
+    def test_trailing_refusal_wins_over_words_and_flag(self):
+        plan = self.single("#42 automatic merge is not permitted", allow_merge=True)
+        self.assertFalse(plan["source"]["merge_authorized"])
+        self.assertFalse(planner.merge_consent(plan))
+        self.refused("MERGE_DECLINED", self.approve, plan)
+        self.assertEqual(self.confirmed, [])
+
+    def test_incomplete_or_conflicting_directives_cannot_grant_merge(self):
+        for request in ("automatic merge is forbidden", "automatic merging isn't allowed", "automatic merge?",
+                        "please explain auto-merge", "merge automatically only after I approve",
+                        "automatic merge, but only with my permission", "automatic merge but skip it",
+                        "automatic merge, but do not perform it", "automatic merge; auto-merge is not permitted",
+                        "do not auto-merge requests", "automatic merge, human review required",
+                        "automatic merge; resolve merge conflicts and never merge", "automatic merge, ask me first",
+                        "automatic merge. Do not do it.", "automatic merge; do not merge requests automatically",
+                        "Please disable:\nautomatic merge #42", "do not, automatic merge",
+                        "#43, auto-merge #42", "auto-merge, #43", "automatic merge, human approval first"):
+            with self.subTest(request=request):
+                self.assertIs(planner.merge_intent("#42 " + request), False)
+
+    def test_explicit_flag_cannot_override_passive_refusal_or_drafts_only(self):
+        for request in ("must not be merged", "no PR should be merged", "only open draft PRs",
+                        "do not merge commit abc", "do not merge queue changes"):
+            with self.subTest(request=request):
+                plan = self.single("#42 " + request, allow_merge=True)
+                self.refused("MERGE_DECLINED", self.approve, plan)
+        self.assertEqual(self.confirmed, [])
+
+    def test_request_cannot_lose_a_refusal_beyond_the_storage_limit(self):
+        prefix = "#42 automatic merge".ljust(4000)
+        self.refused("REQUEST_TOO_LONG", self.snap, prefix + "; never merge", allow_merge=True)
+        self.assertEqual(self.source.calls, [])
+        self.assertTrue(planner.merge_consent(self.single(prefix)))
+
+    def test_stored_refusal_survives_an_older_truncated_request(self):
+        plan = self.single("#42 automatic merge".ljust(4000))
+        plan["source"]["merge_authorized"] = False  # Old snapshot parsed a longer request ending in a refusal.
+        plan["digest"] = planner.digest(plan)
+        self.assertFalse(planner.merge_consent(plan))
+        self.refused("MERGE_NOT_AUTHORIZED", self.approve, plan)
+
+    def test_old_truncated_request_with_positive_decision_still_requires_a_new_snapshot(self):
+        prefix = "#42".ljust(3985) + "automatic merge"
+        self.assertEqual(len(prefix), 4000)
+        snap = self.snap(prefix)
+        snap.pop("request_complete", None)  # Legacy snapshot could have omitted " is not permitted".
+        plan = planner.prepare(self.proposal(snap, issues=[issue_entry(42)], tasks=[self.tasks()[0]]), snap,
+                               checkout=self.checkout, cfg=self.cfg)
+        self.assertTrue(plan["source"]["merge_authorized"])
+        self.refused("MERGE_NOT_AUTHORIZED", self.approve, plan)
+
+    def test_old_approval_for_a_refusal_cannot_create_tickets(self):
+        with patch.object(planner, "merge_intent", return_value=True):  # Simulate the former parser.
+            plan = self.single("#42 automatic merge is not permitted")
+            self.approve(plan)
+        self.refused("MERGE_DECLINED", self.run_plan, plan)
+        self.assertEqual((self.queue.created, self.plan_state(plan)), ([], "stale"))
+
+
 class AuthorizationTest(PlannerBase):
     def test_validate_selected_sources_before_checking_ownership(self):
         plan = self.prepared()

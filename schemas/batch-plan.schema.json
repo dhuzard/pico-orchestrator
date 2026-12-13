@@ -32,7 +32,8 @@
         "snapshot_id": {"type": "string", "pattern": "^snap-[0-9a-f]{16}$"},
         "mode": {"enum": ["selected", "discovery"]},
         "request": {"type": "string", "maxLength": 4000, "description": "The operator's own request text. Never authority."},
-        "merge_authorized": {"type": "boolean", "description": "The operator affirmatively asked for automatic merging when the snapshot was taken (in the request text or with --allow-merge). Absent or false: the plan cannot be approved unless the request text itself asks for merging."},
+        "request_complete": {"const": true, "description": "Confirms that a request at the storage limit was captured in full. Older snapshots may have truncated it."},
+        "merge_authorized": {"type": "boolean", "description": "True records an explicit request or --allow-merge. False blocks approval. If absent, the complete text must explicitly ask for merging. Refusal or ambiguity always blocks approval."},
         "fingerprints": {
           "type": "object",
           "description": "Source issue number -> SHA-256 of its title, body, state, labels and comments when the snapshot was read.",

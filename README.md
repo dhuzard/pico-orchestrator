@@ -290,6 +290,13 @@ interrupted child is reported as needing reconciliation and is resumed into
 its existing run only with `--resume-interrupted`. Only one scheduler can run a
 workspace at a time.
 
+Run `pico workspace preflight workspace.yaml --allow-mutation` before a
+mutating schedule. A denied or unverified repository returns `BLOCKED`.
+Scheduling refuses affected tasks, including retries, resumes and checks in
+other repositories. Independent tasks may still run. Resolve the access
+failure before retrying. Use `--no-access-check` only for deliberate offline
+operation. The local mutation policy still applies.
+
 Before it launches anything, the scheduler checks that each implementation
 task may mutate its repository: the `.pi/autonomy.yaml` committed at the
 pinned commit must grant `create_worktrees` and `commit`, and you must pass
@@ -566,7 +573,10 @@ no-ops, conflicts, and a `plan_hash`. After reviewing authorization, the parent
 repeats with `--apply --plan-hash <reviewed plan_hash>`; closing an issue or removing a label also requires
 `--allow-destructive`. Supported writes are issue create/title-body update/comment/close/reopen,
 PR title/body update and comment, plus label create/add/remove. Exact duplicate
-comment bodies are treated as no-ops. PR merge/checkout/ready and arbitrary
+comment bodies are treated as no-ops. The plan binds the exact UTF-8 bytes
+of each comment with `body_sha256`. Review the proposal text alongside the
+dry run. Regenerate older comment previews before applying them.
+PR merge/checkout/ready and arbitrary
 `gh api` remain unavailable. The adapter uses the parent's
 authenticated `gh` CLI (`gh auth login`), always passes `--repo`, and never
 provides workers a generic GitHub command. Every batch outcome writes a record to the orchestrator's configured runtime
@@ -728,8 +738,10 @@ without writing queue issues or dispatcher commands:
 Preparation is read-only and proposed by the session lead; deterministic code
 validates the proposal (acceptance criteria are the issue's own words, no added
 issues, no widened limits, valid dependencies, no work an open pull request or
-earlier plan already covers) and you authorize the exact plan, shown in full. Automatic merging has to be asked for in the request;
-silence is not consent. Execution is the existing dispatcher batch with all its gates. A
+earlier plan already covers) and you authorize the exact plan, shown in full.
+Give one explicit batch-wide directive such as `#42 #43, low risk, automatic merge`.
+Use individual dispatcher approvals for PR-only work. Ambiguous merge
+instructions block approval. Execution uses the dispatcher batch with all its gates. A
 prompt is never authorization. `/batch prepare` without issue numbers proposes
 a batch from the open backlog. The same operations exist as `pico batch ...`
 in a terminal. See the [planner guide](docs/batch-planner.md) for refusal codes

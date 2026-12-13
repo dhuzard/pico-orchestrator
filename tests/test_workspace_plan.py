@@ -249,6 +249,17 @@ class WorkspacePlanTest(unittest.TestCase):
         self.assertEqual([b["id"] for b in result["blockers"]], ["beta"])
         self.assertEqual(result["waves"], [["a1", "b1"], ["g1"], ["g2"]])
 
+    def test_access_check_must_return_positive_evidence_even_without_a_blocker_code(self):
+        for reply, code in (({"status": "denied"}, "WORKSPACE_REPOSITORY_ACCESS_DENIED"),
+                            ({"status": "unverified"}, "GITHUB_ACCESS_UNVERIFIED"),
+                            ({"status": "skipped"}, "GITHUB_ACCESS_UNVERIFIED"),
+                            (None, "GITHUB_ACCESS_UNVERIFIED"),
+                            ({}, "GITHUB_ACCESS_UNVERIFIED")):
+            with self.subTest(reply=reply):
+                result = wp.plan(self.manifest(), access_check=lambda name, response=reply: response)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual([b["code"] for b in result["blockers"]], [code] * 3)
+
     def test_skipped_access_check_is_reported(self):
         result = wp.plan(self.manifest(), access_check=None)
         self.assertEqual(result["access_check"], "skipped")

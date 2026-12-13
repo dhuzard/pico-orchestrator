@@ -365,6 +365,21 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Fixed
 
+- Batch merge consent now requires an unambiguous batch-wide directive or
+  explicit flag. Refusals override the flag. Recreate old 4,000-character
+  requests and review stale approvals before submission (#143).
+- Worker admission now stops on definitive lease loss or expiry during
+  preflight. Status reads cannot reattach a detached run, and subagent
+  handles stay scoped to the parent that launched them (#40, #48).
+- Workspace preflight and scheduling preserve repository refusals through
+  retries, resumes and qualification. Dispatch checks for changed targets,
+  and status preserves known parent IDs across recovery (#85, #87).
+- Resume now verifies the recorded parent and the active session before
+  admitting another launch. A missing assigned parent requires reconciliation (#40).
+- Headless checkout restoration now preserves colliding ignored files and
+  refuses to switch when Git cannot verify tracked changes (#96).
+- Issue and PR comment previews now bind the exact proposed text. Repeat
+  any pending dry runs that include comments to get a new plan hash.
 - Batch submission now links the plan and authorizes the batch in one transaction
   (#132). Cancellation follows a concurrent submission and preserves receipts for
   queue tickets created while cancellation was in progress.

@@ -15,6 +15,7 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -27,6 +28,7 @@ import headless_run as hr  # noqa: E402
 import usage  # noqa: E402
 import watch  # noqa: E402
 import workspace_authorization as wa  # noqa: E402
+import workspace_contracts as wc  # noqa: E402
 import workspace_run as wr  # noqa: E402
 import workspace_scheduler as ws  # noqa: E402
 from test_headless_run import git, stage_mutation_policy  # noqa: E402
@@ -97,6 +99,151 @@ class AuthorizationFixture(SchedulerFixture):
 
     def states(self, result) -> dict:
         return {row["id"]: row["state"] for row in result["tasks"]}
+
+
+class RepositoryAccessTest(AuthorizationFixture):
+    @staticmethod
+    def access(repository):
+        if repository == "acme/alpha":
+            return {"status": "denied", "blocker_code": "WORKSPACE_REPOSITORY_ACCESS_DENIED", "detail": "denied"}
+        if repository == "acme/beta":
+            return {"status": "unverified", "blocker_code": "GITHUB_ACCESS_UNVERIFIED", "detail": "unavailable"}
+        return {"status": "ok", "blocker_code": None, "detail": None}
+
+    def checked(self, manifest, **kwargs):
+        return ws.run(manifest, access_check=self.access, pi_executable=str(self.pi), allow_mutation=True,
+                      poll_seconds=0.05, **kwargs)
+
+    def test_preflight_cannot_report_authorized_with_repository_blockers(self):
+        manifest = self.manifest([self.one_per_repo()[0], dict(self.one_per_repo()[1], mutation="none")])
+        result = wr.preflight(manifest=manifest, access_check=self.access, allow_mutation=True)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual([(t["status"], t["code"]) for t in result["tasks"]],
+                         [("unresolved", "WORKSPACE_REPOSITORY_ACCESS_DENIED"), ("unresolved", "GITHUB_ACCESS_UNVERIFIED")])
+        self.assertEqual(result["approval_requests"], [])
+        self.assertFalse(self.launched())
+        self.assertFalse(wr.workspace_record_path("ws").exists())
+
+    def test_access_refusal_is_scoped_and_offline_mode_remains_explicit(self):
+        tasks = self.one_per_repo()
+        tasks[1]["mutation"] = "none"
+        tasks[3]["depends_on"] = ["a1"]
+        manifest = self.manifest(tasks)
+        result = self.checked(manifest)
+        self.assertEqual(result["session"]["refused"], {"a1": "WORKSPACE_REPOSITORY_ACCESS_DENIED",
+                                                         "b1": "GITHUB_ACCESS_UNVERIFIED"})
+        self.assertEqual(result["session"]["dispatched"], ["g1"])
+        self.assertEqual(self.states(result), {"a1": "refused", "b1": "refused", "g1": "partial", "d1": "blocked_by_failure"})
+        self.assertEqual(self.log.read_text().count("start"), 1)
+        offline = ws.run(manifest, access_check=None, allow_mutation=True, pi_executable=str(self.pi), poll_seconds=0.05)
+        self.assertEqual(offline["session"]["dispatched"], ["a1", "b1"])
+        self.assertEqual(offline["status"], "OK")
+
+    def test_known_attempt_cannot_restart_without_its_execution_record(self):
+        manifest = self.manifest([self.one_per_repo()[2]])
+        os.environ["FAKE_PI_BEHAVIOR"] = "crash"
+        launch = dict(manifest=manifest, task_id="g1", access_check=None, allow_mutation=True, pi_executable=str(self.pi))
+        entry = wr.launch(**launch)["task"]
+        self.execution("g1").unlink()
+        Path(entry["trace_path"]).unlink()
+        with self.assertRaises(wr.WorkspaceRunError) as refused:
+            wr.launch(**launch)
+        self.assertEqual(refused.exception.code, "EXECUTION_RECORD_UNREADABLE")
+        self.assertEqual(self.log.read_text().count("start"), 1)
+
+    def test_refresh_cannot_erase_the_known_workspace_parent(self):
+        manifest = self.manifest([self.one_per_repo()[2]])
+        os.environ["FAKE_PI_BEHAVIOR"] = "crash"
+        self.schedule(manifest)
+        path = self.execution("g1")
+        previous = hr.load_record(path)
+        Path(previous["run"]["trace_path"]).unlink()
+        for marker in Path(previous["session_dir"]).rglob("*.jsonl"):
+            marker.unlink()
+        hr.save_record(path, dict(previous, run_id=None, run=None))
+        with self.assertRaises(wr.WorkspaceRunError) as refused:
+            self.schedule(manifest, resume_interrupted=True)
+        self.assertEqual(refused.exception.code, "EXECUTION_RECORD_UNREADABLE")
+        stored = wr.load_workspace(wr.workspace_record_path("ws"))["tasks"]["g1"]
+        self.assertEqual(stored["run_id"], previous["run_id"])
+        self.assertEqual(self.log.read_text().count("start"), 1)
+
+    def test_malformed_execution_is_a_typed_workspace_refusal(self):
+        manifest = self.manifest([self.one_per_repo()[2]])
+        self.schedule(manifest)
+        path = self.execution("g1")
+        hr.save_record(path, dict(hr.load_record(path), status="unknown"))
+        with self.assertRaises(wr.WorkspaceRunError) as refused:
+            wr.launch(manifest=manifest, task_id="g1", access_check=None, allow_mutation=True, pi_executable=str(self.pi))
+        self.assertEqual(refused.exception.code, "EXECUTION_RECORD_UNREADABLE")
+
+    def test_denial_prevents_interrupted_resume(self):
+        manifest = self.manifest(self.one_per_repo()[:1])
+        os.environ["FAKE_PI_BEHAVIOR"] = "crash"
+        self.assertEqual(self.states(self.schedule(manifest)), {"a1": "needs_reconciliation"})
+        os.environ["FAKE_PI_BEHAVIOR"] = "finish"
+        stopped = self.checked(manifest, resume_interrupted=True)
+        self.assertEqual(stopped["session"]["resumed"], [])
+        self.assertEqual(stopped["session"]["refused"], {"a1": "WORKSPACE_REPOSITORY_ACCESS_DENIED"})
+        self.assertEqual(self.log.read_text().count("start"), 1)
+        self.assertEqual(self.schedule(manifest, resume_interrupted=True)["session"]["resumed"], ["a1"])
+
+    def test_denial_prevents_a_new_authorized_attempt(self):
+        manifest = self.manifest(self.one_per_repo()[:1])
+        self.legacy_block(manifest, "a1")
+        stopped = self.checked(manifest)
+        self.assertEqual(stopped["session"]["refused"], {"a1": "WORKSPACE_REPOSITORY_ACCESS_DENIED"})
+        self.assertNotIn("new_attempts", stopped["session"])
+        self.assertEqual(self.schedule(manifest)["session"]["new_attempts"], ["a1"])
+
+    def test_preflight_cannot_authorize_an_undeclared_qualification_repository(self):
+        manifest = self.manifest([dict(self.one_per_repo()[2], readiness="validated"),
+                                  {"id": "q1", "kind": "qualification", "repository": "delta", "title": "checks",
+                                   "depends_on": ["g1"],
+                                   "checks": [{"id": "check", "repository": "missing", "argv": ["true"]}]}])
+        result = wr.preflight(manifest=manifest, access_check=self.access)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["tasks"][1]["code"], "WORKSPACE_CHECK_REPOSITORY_UNKNOWN")
+
+    def test_qualification_requires_access_to_every_check_repository(self):
+        manifest = self.manifest([dict(self.one_per_repo()[2], readiness="validated"),
+                                  {"id": "q1", "kind": "qualification", "repository": "delta", "title": "checks",
+                                   "depends_on": ["g1"], "checks": [
+                                       {"id": "first", "repository": "gamma", "argv": [sys.executable, "-c", "pass"]},
+                                       {"id": "blocked", "repository": "beta", "argv": [sys.executable, "-c", "pass"]}]}])
+        stopped = self.checked(manifest)
+        self.assertNotIn("qualified", stopped["session"])
+        self.assertEqual(stopped["session"]["refused"], {"q1": "GITHUB_ACCESS_UNVERIFIED"})
+        self.assertEqual(self.schedule(manifest)["session"]["qualified"], ["q1"])
+
+    def test_child_cannot_switch_to_a_denied_repository_after_preflight(self):
+        manifest = self.manifest([self.one_per_repo()[2]])
+        changed = self.base / "changed.yaml"
+        data = yaml.safe_load(manifest.read_text())
+        data["tasks"][0]["repository"] = "alpha"
+        changed.write_text(yaml.safe_dump(data))
+        launch = wr.launch
+        # Only the dispatch thread sees the changed manifest. The scheduler still sees its original inputs.
+        with patch.object(wr, "launch", side_effect=lambda **kw: launch(**{**kw, "manifest": changed})):
+            result = self.checked(manifest)
+        self.assertFalse(self.launched())
+        self.assertEqual(result["session"]["refused"], {"g1": "WORKSPACE_MANIFEST_CHANGED"})
+
+    def test_qualification_cannot_switch_check_repositories_after_preflight(self):
+        manifest = self.manifest([dict(self.one_per_repo()[2], readiness="validated"),
+                                  {"id": "q1", "kind": "qualification", "repository": "delta", "title": "checks",
+                                   "depends_on": ["g1"], "checks": [
+                                       {"id": "check", "repository": "gamma", "argv": [sys.executable, "-c", "pass"]}]}])
+        changed = self.base / "changed.yaml"
+        data = yaml.safe_load(manifest.read_text())
+        data["tasks"][1]["checks"][0]["repository"] = "alpha"
+        changed.write_text(yaml.safe_dump(data))
+        validate = wc.validate
+        with patch.object(wc, "validate", side_effect=lambda **kw: validate(**{**kw, "manifest": changed})), \
+                patch.object(wc, "run_check", wraps=wc.run_check) as run_check:
+            result = self.checked(manifest)
+        run_check.assert_not_called()
+        self.assertEqual(result["session"]["refused"], {"q1": "WORKSPACE_MANIFEST_CHANGED"})
 
 
 class PreflightTest(AuthorizationFixture):
