@@ -443,6 +443,16 @@ class TransformationTest(PlannerBase):
 
 
 class IdentityTest(PlannerBase):
+    def test_trace_excludes_audits_owned_by_another_execution(self):
+        plan = self.prepared()
+        self.approve(plan)
+        done = self.run_plan(plan)
+        self.run_until_final(done["batch_id"])
+        self.db.execute("UPDATE delivery_audits SET execution_id='other' WHERE issue=?", (done["queue_issues"]["A"],))
+        item = planner.status(self.cfg, self.db, REPO, root=self.root)["plans"][0]
+        self.assertIsNone(next(t for t in item["trace"] if t["task"] == "A")["audit"])
+        self.assertEqual(item["usage"]["audit_tokens"], {"input": 2000, "output": 400})
+
     def test_source_and_queue_issue_numbers_never_mix(self):
         plan = self.prepared()
         self.approve(plan)
@@ -506,6 +516,54 @@ class ReadOnlyTest(PlannerBase):
 
 
 class AuthorizationTest(PlannerBase):
+    def test_validate_selected_sources_before_checking_ownership(self):
+        plan = self.prepared()
+        del plan["selected"][0]["source_issue"]
+        plan["digest"] = planner.digest(plan)
+        self.refused("PLAN_SCHEMA_INVALID", self.approve, plan)
+        self.assertEqual(self.confirmed, [])
+
+    def test_another_operator_claiming_sources_during_confirmation_wins(self):
+        first = self.prepared()
+        other = self.prepared(summary="Another plan for the same three issues.")
+        operator = disp.database(self.cfg)
+        self.addCleanup(operator.close)
+
+        def confirm(plan, ready, digest):
+            planner.approve(self.cfg, operator, other, lambda p, r, d: d, actor="other", adapter=self.source,
+                            gh_json=self.world.gh_json, root=self.root, checkout=self.checkout)
+            return digest
+
+        self.refused("PLAN_SOURCE_IN_FLIGHT", planner.approve, self.cfg, self.db, first, confirm, actor="first",
+                     adapter=self.source, gh_json=self.world.gh_json, root=self.root, checkout=self.checkout)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual([p["plan_id"] for p in planner.open_plans(self.db, REPO)], [other["plan_id"]])
+        self.refused("PLAN_NOT_APPROVED", self.run_plan, first)
+        self.run_plan(other)
+        self.assertEqual(len(self.queue.created), 3)
+
+    def test_prepared_plan_cannot_claim_sources_delivered_since_preparation(self):
+        first = self.prepared()
+        stale = self.prepared(summary="Another plan for the same three issues.")
+        self.approve(first)
+        self.run_until_final(self.run_plan(first)["batch_id"])
+        self.refused("PLAN_DUPLICATE_WORK", self.approve, stale)
+
+    def test_approval_displays_the_limits_being_confirmed(self):
+        self.cfg["aggregate_ledger"] = self.root / "old-ledger"
+        plan = self.prepared()
+        self.cfg.update(aggregate_ledger=None, duration=750, calls=13)
+        ready = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)
+        self.assertFalse(ready["blockers"])
+        preview = planner.render(plan, ready)
+        self.assertNotIn("old-ledger", preview)
+        self.assertIn("no aggregate ledger", preview)
+        self.assertIn("750 s and 13 lead calls", preview)
+        self.cfg["aggregate_ledger"] = self.root / "new-ledger"
+        changed = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)
+        self.assertNotEqual(changed["approval_digest"], ready["approval_digest"])
+        self.assertIn("new-ledger", planner.render(plan, changed))
+
     def test_nothing_runs_without_the_operators_exact_confirmation(self):
         plan = self.prepared()
         self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)
@@ -767,6 +825,94 @@ class DependencyTest(PlannerBase):
 
 
 class MaterializationTest(PlannerBase):
+    def test_cancel_during_create_keeps_receipt_but_stops_submission(self):
+        plan = self.prepared()
+        self.approve(plan)
+        create = self.queue.create
+
+        def cancel_during_create(title, body):
+            number = create(title, body)
+            if number == 201:
+                with contextlib.closing(planner.open_db(self.cfg)) as other:
+                    self.assertEqual(planner.control(self.cfg, other, REPO, "cancel")["state"], "cancelled")
+            return number
+
+        self.queue.create = cancel_during_create
+        self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)
+        self.assertEqual((self.queue.created, self.plan_state(plan)), ([201], "cancelled"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM batch_plan_tickets").fetchone()[0], 1)
+        self.assertEqual(planner.status(self.cfg, self.db, REPO)["plans"][0]["queue_tickets_created"], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM delivery_batches").fetchone()[0], 0)
+
+    def test_cancel_after_final_validation_rolls_back_batch_authorization(self):
+        plan = self.prepared()
+        self.approve(plan)
+        authorize = batch.authorize
+
+        def cancel_then_authorize(*args, **kwargs):
+            with contextlib.closing(planner.open_db(self.cfg)) as other:
+                cancelled = planner.control(self.cfg, other, REPO, "cancel")
+                self.assertEqual(cancelled["queue_issues_left_open"], [201, 202, 203])
+            return authorize(*args, **kwargs)
+
+        with patch.object(batch, "authorize", side_effect=cancel_then_authorize):
+            self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)
+        self.tick(3)
+        self.assertEqual((self.plan_state(plan), self.world.started), ("cancelled", []))
+        for table in ("delivery_batches", "delivery_batch_entries"):
+            self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_cancel_that_read_an_unsubmitted_plan_follows_concurrent_submission(self):
+        plan = self.prepared()
+        self.approve(plan)
+        current = planner._current_batch
+
+        def submit_after_read(*args):
+            selected = current(*args)
+            self.run_plan(plan)
+            return selected
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, \
+                patch.object(planner, "_current_batch", side_effect=submit_after_read):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+        self.assertEqual(self.plan_state(plan), "submitted")
+
+    def test_cancel_adopts_the_same_batch_if_submission_wins_during_lookup(self):
+        plan = self.prepared()
+        self.approve(plan)
+        link = planner._link
+
+        def submit_before_link(db, row):
+            self.run_plan(plan)
+            return link(db, row)
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, patch.object(planner, "_link", side_effect=submit_before_link):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+
+    def test_cancel_rechecks_for_manual_authorization_before_changing_plan_state(self):
+        plan = self.prepared()
+        self.approve(plan)
+        self.run_plan(plan, materialize_only=True)
+        current = planner._current_batch
+
+        def authorize_after_selection(*args):
+            selected = current(*args)
+            self.authorize(issues=(201, 202, 203), depends={203: [201]})
+            return selected
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, \
+                patch.object(planner, "_current_batch", side_effect=authorize_after_selection):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+
     def test_retry_after_a_crash_adopts_the_ticket_instead_of_duplicating_it(self):
         plan = self.prepared()
         self.approve(plan)

@@ -487,14 +487,190 @@ class GateTest(BatchBase):
         self.tick(2)
         original = ap._ready_batch_draft
 
-        def moved(cfg, gh_json, gh_text, item, rec, grant, pr):
+        def moved(cfg, gh_json, gh_text, item, rec, grant, pr, check_grant):
             pr_number = item["pr_number"]
             self.world.prs[pr_number]["head"]["sha"] = self.world.commit("pushed-later", item["head_sha"])
-            return original(cfg, gh_json, gh_text, item, rec, grant, ap.live_pr(gh_json, REPO, pr_number))
+            return original(cfg, gh_json, gh_text, item, rec, grant, ap.live_pr(gh_json, REPO, pr_number), check_grant)
         with patch.object(ap, "_ready_batch_draft", side_effect=moved):
             self.tick()
         self.assertEqual((self.world.ready_calls(), self.world.merges()), ([], []))
         del batch_id
+
+
+class LiveGrantTest(BatchBase):
+    """Controls run independently of the dispatcher, even while a model or GitHub call is outstanding."""
+
+    def setUp(self):
+        super().setUp()
+        self.batch_id = self.authorize(issues=(1,), depends={})
+        self.tick(2)
+        self.operator = disp.database(self.cfg)
+        self.addCleanup(self.operator.close)
+
+    def posts(self):
+        return [args for args in self.world.calls if args[:3] == ["api", "--method", "POST"]]
+
+    def rec(self):
+        return ap.record(self.db, REPO, 101, self.world.prs[101]["head"]["sha"])
+
+    def after_read(self, endpoint, action):
+        read = self.world.gh_json
+
+        def intercept(args):
+            result = read(args)
+            if endpoint in args[-1]:
+                action()
+            return result
+        return patch.object(self.world, "gh_json", side_effect=intercept)
+
+    def pause(self):
+        batch.pause(self.cfg, self.operator, self.batch_id)
+
+    def cancel(self):
+        batch.cancel(self.cfg, self.operator, self.batch_id)
+
+    def test_cancel_during_audit_prevents_all_target_writes(self):
+        def audit(*args, **kwargs):
+            self.cancel()
+            return self.world.model(*args, **kwargs)
+
+        ap.call_model.side_effect = audit
+        self.tick(3)
+        self.assertEqual(self.state(self.batch_id), "cancelled")
+        self.assertEqual((self.world.ready_calls(), self.posts(), self.world.merges()), ([], [], []))
+        self.assertEqual((self.rec()["status"], self.rec()["merge_attempts"]), ("passed", 0))
+
+    def test_pause_during_prechecks_postpones_model_without_spending_an_attempt(self):
+        with self.after_read("/files?", self.pause):
+            self.tick()
+        ap.call_model.assert_not_called()
+        self.assertIsNone(self.rec())
+
+    def test_expiry_during_audit_uses_current_clock(self):
+        now = batch._batch(self.db, self.batch_id)["deadline"] - 1
+        disp.batch_step(self.cfg, self.db)
+
+        def audit(*args, **kwargs):
+            nonlocal now
+            now += 1
+            return self.world.model(*args, **kwargs)
+
+        ap.call_model.side_effect = audit
+        ap.step(self.cfg, self.db, gh_json=self.world.gh_json, gh_text=self.world.gh_text,
+                read_issue=lambda n: self.world.issue_view(self.cfg, n), clock=lambda: now)
+        self.assertEqual((self.world.ready_calls(), self.posts(), self.world.merges()), ([], [], []))
+        self.assertEqual(self.rec()["status"], "passed")
+
+    def test_pause_during_comment_lookup_stops_post_and_merge(self):
+        with self.after_read("/comments?", self.pause):
+            self.tick()
+        self.assertEqual(len(self.world.ready_calls()), 1)
+        self.assertEqual((self.posts(), self.world.merges(), self.rec()["comment_posted"]), ([], [], 0))
+
+    def test_pause_after_report_preserves_receipts_and_resumes_once(self):
+        read = self.world.gh_json
+
+        def pause_after_post(args):
+            result = read(args)
+            if args[:3] == ["api", "--method", "POST"]:
+                self.pause()
+            return result
+
+        with patch.object(self.world, "gh_json", side_effect=pause_after_post):
+            self.tick()
+        self.assertEqual((self.rec()["comment_posted"], self.rec()["merge_attempts"], self.world.merges()), (1, 0, []))
+        batch.resume(self.cfg, self.operator, self.batch_id, lambda p, d: d)
+        self.run_until_final(self.batch_id)
+        self.assertEqual(self.state(self.batch_id), "finished")
+        self.assertEqual((ap.call_model.call_count, len(self.world.ready_calls()), len(self.posts()), len(self.world.merges())),
+                         (1, 1, 1, 1))
+
+    def test_revocation_also_stops_failure_report_and_retry(self):
+        self.world.verdicts[1] = ["fail"]
+        with self.after_read("/comments?", self.pause):
+            self.tick()
+        self.assertEqual((self.rec()["status"], self.rec()["comment_attempts"], self.posts()), ("failed", 0, []))
+        batch.resume(self.cfg, self.operator, self.batch_id, lambda p, d: d)
+        with self.after_read("/comments?", self.cancel):
+            disp.autopilot_step(self.cfg, self.db)
+        self.assertEqual(self.state(self.batch_id), "cancelled")
+        self.assertEqual((self.rec()["comment_attempts"], self.posts()), (0, []))
+
+    def test_changed_merge_method_after_launch_pauses_batch(self):
+        self.cfg["delivery_autopilot"][REPO]["merge_method"] = "squash"
+        self.tick()
+        self.assertEqual((self.state(self.batch_id), self.world.ready_calls(), self.world.merges()), ("paused", [], []))
+        ap.call_model.assert_not_called()
+
+    def test_changed_expected_checks_after_launch_pauses_batch(self):
+        self.cfg["delivery_expected_checks"][REPO] = ["another-job"]
+        self.tick()
+        self.assertEqual(self.state(self.batch_id), "paused")
+        ap.call_model.assert_not_called()
+
+    def test_resume_confirmation_cannot_undo_a_concurrent_cancel(self):
+        self.pause()
+        with self.assertRaises(batch.BatchError):
+            batch.resume(self.cfg, self.db, self.batch_id, lambda p, d: self.cancel() or d)
+        self.assertEqual(self.state(self.batch_id), "cancelled")
+
+    def test_another_execution_cannot_use_the_cancelled_audit_at_the_same_head(self):
+        def cancel_after_verdict(*args, **kwargs):
+            self.cancel()
+            return self.world.model(*args, **kwargs)
+
+        ap.call_model.side_effect = cancel_after_verdict
+        self.tick()
+        self.assertEqual(self.rec()["status"], "passed")
+        self.world.add_issue(2, criteria="- A different requirement")
+        other = self.authorize(issues=(2,), depends={})
+        with patch.object(self.world, "publish", side_effect=lambda execution, ex: self.world.bindings.update({execution: 101})):
+            self.run_until_final(other)
+        self.assertEqual(self.state(other), "blocked")
+        self.assertIn("AUDIT_EXECUTION_MISMATCH", self.entries(other)[2]["reason"])
+        self.assertEqual(batch.report(self.db, other)["usage"]["audit_tokens"], {"input": 0, "output": 0})
+        self.assertEqual((self.world.ready_calls(), self.posts(), self.world.merges()), ([], [], []))
+
+    def test_standalone_issue_cannot_inherit_a_cancelled_batch_verdict(self):
+        # A previous dispatcher saved a passing audit and marked the draft ready before cancellation.
+        original = batch._projection(self.db, 1)
+        ap._write(self.db, original, status="passed", report="{}", risk="low")
+        self.world.prs[101]["draft"] = False
+        self.cancel()
+        self.world.add_issue(2, criteria="- A different requirement")
+        disp.record_approval(self.cfg, 2, True, lambda task, repair: task.digest)
+        with patch.object(self.world, "publish", side_effect=lambda execution, ex: self.world.bindings.update({execution: 101})):
+            self.tick(3)
+        self.assertEqual((self.posts(), self.world.merges()), ([], []))
+        self.assertEqual(batch._projection(self.db, 2)["delivery"], "needs_decision")
+
+    def test_cancel_during_repair_lookup_preserves_the_completed_approval(self):
+        self.world.checks[1] = ["failure"]
+        disp.reconcile_delivery(self.cfg, self.db, self.db.execute("SELECT * FROM approvals").fetchone())
+        with self.after_read("/pulls/101", self.cancel):
+            disp.batch_step(self.cfg, self.db)
+        self.assertEqual(self.entries(self.batch_id)[1]["state"], "cancelled")
+        self.assertEqual(self.db.execute("SELECT state FROM approvals").fetchone()[0], "completed")
+
+    def test_cancellation_inside_ready_checks_stops_the_ready_request(self):
+        with self.after_read("/jobs?", self.cancel):
+            self.tick()
+        self.assertEqual(self.state(self.batch_id), "cancelled")
+        self.assertEqual((self.world.ready_calls(), self.world.merges(), self.rec()["merge_attempts"]), ([], [], 0))
+
+    def test_partial_batch_schema_never_counts_as_standalone(self):
+        self.cancel()
+        self.world.prs[101]["draft"] = False
+        self.db.execute("ALTER TABLE delivery_batch_entries RENAME TO missing_entries")
+        disp.autopilot_step(self.cfg, self.db)
+        ap.call_model.assert_not_called()
+        self.assertEqual((self.posts(), self.world.merges()), ([], []))
+
+    def test_restart_cannot_silently_replace_lost_batch_ownership(self):
+        self.cancel()
+        self.db.execute("ALTER TABLE delivery_batch_entries RENAME TO missing_entries")
+        with self.assertRaises(sqlite3.DatabaseError):
+            disp.database(self.cfg).close()
 
 
 class RepairTest(BatchBase):
@@ -519,6 +695,7 @@ class RepairTest(BatchBase):
         self.run_until_final(batch_id)
         self.assertEqual(self.state(batch_id), "finished")
         self.assertIn("AUDIT_FAILED", self.world.started[1][2])
+        self.assertEqual(batch.report(self.db, batch_id)["usage"]["audit_tokens"], {"input": 2000, "output": 400})
 
     def test_exhausted_repairs_stop_with_a_stable_reason(self):
         self.world.checks[1] = ["failure"]
@@ -903,6 +1080,23 @@ class LaunchAuthorityTest(BatchBase):
         row = self.db.execute("SELECT state FROM approvals WHERE number=?", (number,)).fetchone()
         return row["state"] if row else None
 
+    def test_cancel_during_promotion_cannot_create_an_approval_or_pause_the_cancelled_batch(self):
+        for allowed in (True, False):
+            with self.subTest(allowed=allowed):
+                self.setUp()
+                batch_id = self.authorize(issues=(1,), depends={})
+                read = self.world.gh_json
+
+                def cancel_during_read(args, active=batch_id, original=read):
+                    if "contents/.pi/autonomy.yaml" in args[-1]:
+                        batch.cancel(self.cfg, self.db, active)
+                    return original(args)
+
+                self.world.policy = policy(create_pr=allowed)
+                batch.step(self.cfg, self.db, gh_json=cancel_during_read, read_issue=lambda n: self.world.issue_view(self.cfg, n))
+                self.assertEqual((self.state(batch_id), self.entries(batch_id)[1]["state"], self.approval(1)),
+                                 ("cancelled", "cancelled", None))
+
     def test_pause_while_held_at_the_barrier_prevents_the_launch_and_resume_launches_once(self):
         batch_id = self.promoted_and_held()
         batch.pause(self.cfg, self.db, batch_id)
@@ -1048,6 +1242,23 @@ class LaunchAuthorityTest(BatchBase):
             self.assertEqual(row["execution_id"], self.world.started[0][1])
             self.assertIn(reason, entry["reason"])
 
+    def test_partial_schema_does_not_authorize_a_held_launch(self):
+        batch_id = self.promoted_and_held()
+        batch.pause(self.cfg, self.db, batch_id)
+        self.db.execute("ALTER TABLE delivery_batch_entries RENAME TO missing_entries")
+        row = self.db.execute("SELECT * FROM approvals WHERE number=1").fetchone()
+        task = disp.parse_task(self.world.issues[1], self.cfg)
+        self.assertEqual(batch.launch_gate(self.cfg, self.db, row, task, gh_json=self.world.gh_json)[0], "hold")
+
+    def test_deadline_rechecked_after_launch_verification(self):
+        batch_id = self.promoted_and_held()
+        deadline = batch._batch(self.db, batch_id)["deadline"]
+        row = self.db.execute("SELECT * FROM approvals WHERE number=1").fetchone()
+        task = disp.parse_task(self.world.issues[1], self.cfg)
+        times = iter((deadline - 1, deadline))
+        result = batch.launch_gate(self.cfg, self.db, row, task, gh_json=self.world.gh_json, clock=lambda: next(times))
+        self.assertEqual(result[0], "withdraw")
+
     def test_unreadable_batch_state_holds_instead_of_launching(self):
         batch_id = self.promoted_and_held()
         batch.pause(self.cfg, self.db, batch_id)
@@ -1059,14 +1270,46 @@ class LaunchAuthorityTest(BatchBase):
                 raise sqlite3.OperationalError("database is locked")
         self.assertEqual(batch.launch_gate(self.cfg, Locked(), row, task, gh_json=self.world.gh_json)[0], "hold")
 
-        class Legacy:
-            def execute(self, *args):
-                raise sqlite3.OperationalError("no such table: delivery_batch_approvals")
-        self.assertEqual(batch.launch_gate(self.cfg, Legacy(), row, task, gh_json=self.world.gh_json)[0], "launch")
+        with contextlib.closing(sqlite3.connect(":memory:")) as legacy:
+            self.assertEqual(batch.launch_gate(self.cfg, legacy, row, task, gh_json=self.world.gh_json)[0], "launch")
+            self.assertIsNone(batch.grant(legacy, dict(row)))
         with patch.object(batch, "launch_gate", side_effect=RuntimeError("unexpected")):
             self.barrier = False
             self.tick(2)  # an unexpected gate failure holds the launch and does not stop the poll
         self.assertEqual((self.world.started, self.approval(1)), ([], "approved"))
+
+    def held_repair(self):
+        self.hold_at_barrier()
+        self.barrier = False
+        self.world.checks[1] = ["failure"]
+        batch_id = self.authorize(issues=(1,), depends={}, max_repairs=1)
+        self.tick(2)
+        self.barrier = True
+        self.tick(3)
+        self.assertEqual((self.entries(batch_id)[1]["repairs_used"], self.approval(1)), (1, "approved"))
+        return batch_id
+
+    def test_withdrawing_repair_does_not_turn_previous_delivery_into_standalone_work(self):
+        batch_id = self.held_repair()
+        batch.cancel(self.cfg, self.db, batch_id)
+        self.world.prs[101]["draft"] = False
+        self.world.checks[1] = ["success"]
+        self.tick(3)
+        self.assertEqual((self.approval(1), len(self.world.started), self.world.merges()), ("completed", 1, []))
+        ap.call_model.assert_not_called()
+
+    def test_cancel_during_issue_read_does_not_relaunch_completed_predecessor(self):
+        batch_id = self.held_repair()
+        self.barrier = False
+
+        def cancel_on_read(cfg, number):
+            if self.state(batch_id) == "active":
+                batch.cancel(cfg, self.db, batch_id)
+            return self.world.issue_view(cfg, number)
+
+        with patch.object(disp, "issue_view", side_effect=cancel_on_read):
+            self.tick()
+        self.assertEqual((self.approval(1), len(self.world.started)), ("completed", 1))
 
     def test_a_persons_later_approval_of_an_issue_from_a_closed_batch_still_launches(self):
         # (a) the batch skipped the issue and is over; (b) the batch was cancelled while the issue was held.

@@ -303,7 +303,11 @@ def database(cfg: dict):
         root_issue INTEGER NOT NULL, parent_head TEXT NOT NULL, digest TEXT NOT NULL)''')
     db.commit()
     delivery_autopilot.initialize(db)
-    delivery_batch.initialize(db)
+    try:
+        delivery_batch.initialize(db)
+    except sqlite3.Error:
+        db.close()
+        raise
     # Activity events already sent, so a transient observation gap does not announce a delivery twice.
     db.execute('CREATE TABLE IF NOT EXISTS activity_marks (mark TEXT PRIMARY KEY, at TEXT NOT NULL)')
     # Why an approved task is not launching (additive). One row per waiting queue issue; removed when it launches.
@@ -777,6 +781,14 @@ def clear_admission(db: sqlite3.Connection) -> None:
     db.commit()
 
 
+def _transition_approval(db, row, state: str) -> bool:
+    """Cancellation during the queue read can remove an approval or restore a completed predecessor."""
+    with db:
+        changed = db.execute("UPDATE approvals SET state=? WHERE number=? AND execution_id=? AND state='approved'",
+                             (state, row["number"], row["execution_id"]))
+    return changed.rowcount == 1
+
+
 def tick(cfg: dict, db: sqlite3.Connection) -> None:
     batch_step(cfg, db)
     clear_admission(db)
@@ -798,8 +810,7 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
             except DispatcherError:
                 valid = False
             if not valid:
-                db.execute("UPDATE approvals SET state='stale' WHERE number=?", (row["number"],))
-                db.commit()
+                _transition_approval(db, row, "stale")
                 continue
             repair = db.execute('SELECT * FROM delivery_repairs WHERE repair_issue=?', (row['number'],)).fetchone()
             if repair is not None:
@@ -809,15 +820,14 @@ def tick(cfg: dict, db: sqlite3.Connection) -> None:
                 except DispatcherError:
                     valid = False
                 if not valid:
-                    db.execute("UPDATE approvals SET state='stale' WHERE number=?", (row['number'],))
-                    db.commit()
+                    _transition_approval(db, row, "stale")
                     continue
             # Never dispatch a second job while the first is launching or running.
             running = db.execute("SELECT 1 FROM approvals WHERE state IN ('launching','running','launch_uncertain') LIMIT 1").fetchone()
             if running:
                 continue
-            db.execute("UPDATE approvals SET state='launching' WHERE number=?", (row["number"],))
-            db.commit()
+            if not _transition_approval(db, row, "launching"):
+                continue
             row = db.execute("SELECT * FROM approvals WHERE number=?", (row["number"],)).fetchone()
         record = None
         try:

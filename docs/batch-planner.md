@@ -4,10 +4,10 @@ Turn open GitHub issues of the repository you are working in into an
 authorized [delivery batch](issue-dispatcher.md#multi-issue-delivery-batches-opt-in-130)
 without writing queue issues or dispatcher commands by hand (#132).
 
-**Status.** Opt-in. Covered by deterministic offline tests with fake GitHub,
-`pico exec` and auditor. **No live unattended batch has been prepared and
-delivered with this planner yet**; run the [pilot](#live-pilot-not-yet-performed)
-on a disposable repository before trusting it with real credentials.
+**Status.** Opt-in. The [first live pilot](audits/backlog-to-batch-live-pilot-2026-11-30.md)
+delivered three low-risk changes on a disposable target. Cancellation and
+recovery still need live qualification. The deterministic tests use fake
+GitHub, `pico exec` and auditor.
 
 It adds no scheduler, router, execution lifecycle or merge engine. After the
 approval, everything is the existing dispatcher batch of #130.
@@ -226,6 +226,13 @@ ticket digests, criteria, dependencies, limits, per-run caps, aggregate ledger,
 expected checks, merge method, the policy blob and the audit settings (backend,
 resolved model id, login kind, diff ceiling; shown on the `Audit:` line).
 
+The confirmation screen reads the per-run limits and aggregate ledger from
+this binding, even if the configuration changed after preparation. After
+confirmation the planner rechecks source ownership inside the approval
+transaction. If a competing plan in this dispatcher claimed or delivered a
+source issue, approval stops with `PLAN_SOURCE_IN_FLIGHT` or
+`PLAN_DUPLICATE_WORK`. Separate dispatcher databases do not share these checks.
+
 You confirm the **approval digest** = SHA-256 of the plan digest and that
 binding, by typing `approve batch <first 12 characters>`:
 
@@ -256,8 +263,19 @@ The approved plan and binding are stored in the dispatcher database
    planner and requires it to equal the binding once queue numbers are mapped
    back to task ids. An edited ticket, limit, policy or configuration is
    refused and nothing is authorized;
-4. records the batch through the existing `delivery_batch.authorize`, with the
-   approver and approval digest as the actor.
+4. records the batch and links it to the approved plan in one SQLite
+   transaction, with the approver and approval digest as the actor.
+
+If cancellation commits first, automatic submission rolls back. If submission
+commits first, cancellation follows the link to the batch. The planner also
+checks for an exact, separately authorized batch before cancelling an
+unsubmitted plan. A later manual approval remains a separate decision.
+
+The planner checks for cancellation before creating each ticket. An outstanding
+GitHub request can still succeed. The initial cancellation response can omit
+that ticket. Check `pico batch status` and the queue again after the request
+settles. Created tickets stay open and a returned ticket number is recorded
+even after cancellation.
 
 The existing gate is not weakened: it is satisfied only for the plan your
 approval is cryptographically bound to. If you prefer the original second

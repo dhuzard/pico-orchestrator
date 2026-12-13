@@ -819,19 +819,31 @@ def phrase(action: str, value: str) -> str:
     return f"{action} {value[:12]}"
 
 
-def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sync, gh_json, root: Path | None = None,
-            checkout: Path | None = None, clock=time.time) -> dict:
-    """Record the operator's one approval of the plan and its execution binding. Creates nothing on GitHub."""
+def _require_unclaimed(db, plan: dict) -> set[int]:
+    """Local source ownership can change while the operator is reading a preview."""
     repository = plan["source"]["repository"]
     existing = db.execute("SELECT * FROM batch_plans WHERE plan_id=?", (plan["plan_id"],)).fetchone()
     if existing is not None:
         raise PlanError("PLAN_ALREADY_APPROVED", f"{plan['plan_id']} is {existing['state']}; a changed plan is a new plan")
-    verify_plan(plan, verify_fresh(plan, adapter), checkout=checkout)
     selected = {x["source_issue"] for x in plan["selected"]}
     for other in open_plans(db, repository):
         if selected & set(other["source_issues"]):
             raise PlanError("PLAN_SOURCE_IN_FLIGHT", f"{other['plan_id']} ({other['state']}) already owns source "
                             + ", ".join(f"#{n}" for n in sorted(selected & set(other["source_issues"]))))
+    delivered = delivered_sources(db, repository)
+    if already_done := selected & delivered.keys():
+        number = min(already_done)
+        raise PlanError("PLAN_DUPLICATE_WORK", f"#{number} was already delivered by {delivered[number]}")
+    return selected
+
+
+def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sync, gh_json, root: Path | None = None,
+            checkout: Path | None = None, clock=time.time) -> dict:
+    """Record the operator's one approval of the plan and its execution binding. Creates nothing on GitHub."""
+    _check_schema(plan, None)  # The ownership and freshness checks both read selected source IDs.
+    repository = plan["source"]["repository"]
+    _require_unclaimed(db, plan)
+    verify_plan(plan, verify_fresh(plan, adapter), checkout=checkout)
     ready = readiness(cfg, db, plan, gh_json=gh_json)
     if ready["blockers"]:
         first = ready["blockers"][0]
@@ -840,12 +852,14 @@ def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sy
     confirmed = confirm(plan, ready, value)
     if not isinstance(confirmed, str) or not hmac.compare_digest(confirmed.encode(), value.encode()):
         raise PlanError("PLAN_APPROVAL_CANCELLED", "approval cancelled")
-    now = clock()
-    db.execute("INSERT INTO batch_plans (plan_id, repository, digest, approval_digest, plan, binding, state, "
-               "approved_by, approved_at, updated_at) VALUES (?,?,?,?,?,?, 'approved', ?,?,?)",
-               (plan["plan_id"], repository.casefold(), plan["digest"], value, json.dumps(plan, sort_keys=True),
-                json.dumps(ready["binding"], sort_keys=True), actor[:100], now, now))
-    db.commit()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        selected = _require_unclaimed(db, plan)
+        now = clock()
+        db.execute("INSERT INTO batch_plans (plan_id, repository, digest, approval_digest, plan, binding, state, "
+                   "approved_by, approved_at, updated_at) VALUES (?,?,?,?,?,?, 'approved', ?,?,?)",
+                   (plan["plan_id"], repository.casefold(), plan["digest"], value, json.dumps(plan, sort_keys=True),
+                    json.dumps(ready["binding"], sort_keys=True), actor[:100], now, now))
     _mark(root, plan, "approved")
     activity.emit(cfg, "batch", f"Batch plan approved: {len(plan['tasks'])} tasks for {repository}",
                   f"{plan['plan_id']}, source issues {', '.join('#' + str(n) for n in sorted(selected))}, approval "
@@ -881,6 +895,11 @@ class Queue:
         return int(match.group(2))
 
 
+def _require_materializing(db, plan_id: str) -> None:
+    if _row(db, plan_id)["state"] != "materializing":
+        raise PlanError("PLAN_NOT_APPROVED", f"{plan_id} is no longer being submitted")
+
+
 def materialize(cfg: dict, db, plan: dict, queue, *, clock=time.time) -> dict[str, int]:
     """Create each task's queue ticket exactly once; a retry adopts what an interrupted attempt created."""
     disp = _disp()
@@ -901,9 +920,10 @@ def materialize(cfg: dict, db, plan: dict, queue, *, clock=time.time) -> dict[st
                 raise PlanError("QUEUE_TOO_LARGE", f"the queue has {QUEUE_SCAN_LIMIT} or more open tickets; an earlier "
                                 "ticket of this plan could be missed, so nothing is created")
         if row is None:
-            db.execute("INSERT INTO batch_plan_tickets VALUES (?,?,?,NULL,'creating',?)",
-                       (plan_id, task_id, wanted["digest"], clock()))
+            db.execute("INSERT INTO batch_plan_tickets SELECT plan_id,?,?,NULL,'creating',? FROM batch_plans "
+                       "WHERE plan_id=? AND state='materializing'", (task_id, wanted["digest"], clock(), plan_id))
             db.commit()
+        _require_materializing(db, plan_id)
         taken = {r[0] for r in db.execute("SELECT queue_issue FROM batch_plan_tickets WHERE queue_issue IS NOT NULL")}
         same = [i for i in listed if isinstance(i, dict) and isinstance(i.get("body"), str) and wanted["marker"] in i["body"]
                 and i.get("number") not in taken]
@@ -921,6 +941,7 @@ def materialize(cfg: dict, db, plan: dict, queue, *, clock=time.time) -> dict[st
                                 "marker but was not created by the queue account")
             number = exact[0]["number"]
         else:
+            _require_materializing(db, plan_id)
             try:
                 number = queue.create(wanted["title"], wanted["body"])
             except disp.DispatcherError as exc:
@@ -1018,10 +1039,11 @@ def _run(cfg: dict, db, plan_id: str, *, queue=None, adapter=github_sync, gh_jso
         raise PlanError("PLAN_TAMPERED", f"the stored approval of {plan_id} does not match its plan")
 
     def stale(exc: PlanError):
-        db.execute("UPDATE batch_plans SET state='stale', reason=?, updated_at=? WHERE plan_id=?",
-                   (str(exc)[:300], clock(), plan_id))
+        changed = db.execute("UPDATE batch_plans SET state='stale', reason=?, updated_at=? WHERE plan_id=? "
+                             "AND state IN ('approved', 'materializing')", (str(exc)[:300], clock(), plan_id))
         db.commit()
-        _mark(root, plan, "stale", str(exc)[:300])
+        if changed.rowcount:
+            _mark(root, plan, "stale", str(exc)[:300])
         return exc
     read_issue = read_issue or (lambda number: disp.issue_view(cfg, number))
     adopted = _adopt(db, plan, binding, tickets)
@@ -1045,6 +1067,7 @@ def _run(cfg: dict, db, plan_id: str, *, queue=None, adapter=github_sync, gh_jso
             raise mismatch(current)
         _advance_state(db, plan_id, "materializing", None, clock)
         tickets = materialize(cfg, db, plan, queue or Queue(cfg), clock=clock)
+        _require_materializing(db, plan_id)
         activity.emit(cfg, "batch", f"Batch queue tickets ready: {plan_id}",
                       "; ".join(f"{t} -> queue #{tickets[t]}" for t in plan["order"]) + f" in {cfg['queue']}.", None)
         if materialize_only:
@@ -1056,25 +1079,31 @@ def _run(cfg: dict, db, plan_id: str, *, queue=None, adapter=github_sync, gh_jso
         try:
             adopted = delivery_batch.authorize(
                 cfg, db, real, lambda _plan, value: value,  # the operator's approval bound exactly this plan (checked above)
-                actor=f"{row['approved_by']} via {plan_id} approval {row['approval_digest'][:12]}", clock=clock)
+                actor=f"{row['approved_by']} via {plan_id} approval {row['approval_digest'][:12]}", clock=clock,
+                link_plan=lambda batch_id: _advance_state(db, plan_id, "submitted", batch_id, clock, commit=False))
         except delivery_batch.BatchError as exc:
             raise PlanError(exc.code, exc.detail) from None
-    _advance_state(db, plan_id, "submitted", adopted, clock)
+    else:
+        _advance_state(db, plan_id, "submitted", adopted, clock)
     _mark(root, plan, "submitted")
     return result("submitted", tickets, adopted)
 
 
-def _advance_state(db, plan_id: str, state: str, batch_id: str | None, clock) -> None:
+def _advance_state(db, plan_id: str, state: str, batch_id: str | None, clock, *, commit: bool = True) -> None:
     """approved/materializing -> materializing/submitted only: a cancel issued meanwhile is never overwritten."""
     cursor = db.execute("UPDATE batch_plans SET state=?, batch_id=COALESCE(?, batch_id), reason=NULL, updated_at=? "
                         "WHERE plan_id=? AND state IN ('approved', 'materializing')", (state, batch_id, clock(), plan_id))
-    db.commit()
+    if commit:
+        db.commit()
     if cursor.rowcount != 1:
-        raise PlanError("PLAN_NOT_APPROVED", f"{plan_id} changed state while it was being submitted"
-                        + (f"; {batch_id} was authorized: cancel it with the dispatcher if it should not run" if batch_id else ""))
+        # A concurrent submission or status lookup may have linked exactly this batch already.
+        current = _row(db, plan_id)
+        if state == "submitted" and current["state"] == state and current["batch_id"] == batch_id:
+            return
+        raise PlanError("PLAN_NOT_APPROVED", f"{plan_id} changed state while it was being submitted")
 
 
-def _link(db, row, clock=time.time):
+def _link(db, row, clock=time.time, *, commit: bool = True):
     """A plan row with its batch id, adopting a batch that was authorized for exactly its tickets."""
     if row["batch_id"] is None and row["state"] in ("approved", "materializing"):
         tickets = {r["task_id"]: r["queue_issue"] for r in db.execute(
@@ -1084,7 +1113,7 @@ def _link(db, row, clock=time.time):
         except PlanError:
             adopted = None
         if adopted:
-            _advance_state(db, row["plan_id"], "submitted", adopted, clock)
+            _advance_state(db, row["plan_id"], "submitted", adopted, clock, commit=commit)
             row = _row(db, row["plan_id"])
     return row
 
@@ -1137,7 +1166,8 @@ def status(cfg: dict | None, db, repository: str | None = None, *, root: Path | 
             pr = entry.get("pr_url")
             audit = db.execute(
                 "SELECT status, verdict, risk, model, input_tokens, output_tokens FROM delivery_audits WHERE repository=? "
-                "AND pr_number=? AND head_sha=?", (repo.casefold(), int(pr.rsplit("/", 1)[1]), entry.get("head_sha"))
+                "AND pr_number=? AND head_sha=? AND issue=? AND execution_id=?",
+                (repo.casefold(), int(pr.rsplit("/", 1)[1]), entry.get("head_sha"), number, entry["execution_id"])
             ).fetchone() if pr and entry.get("head_sha") else None
             trace.append({
                 "task": task_id, "title": task["title"],
@@ -1207,12 +1237,19 @@ def control(cfg: dict, db, repository: str, action: str, *, plan_id: str | None 
         if batch_id is None:
             if action != "cancel" or row["state"] not in ("approved", "materializing"):
                 raise PlanError("PLAN_NOT_SUBMITTED", f"{row['plan_id']} is {row['state']} and has no batch to {action}")
-            db.execute("UPDATE batch_plans SET state='cancelled', reason='cancelled by the operator', updated_at=? "
-                       "WHERE plan_id=?", (clock(), row["plan_id"]))
-            db.commit()
-            left = sorted(r[0] for r in db.execute(
-                "SELECT queue_issue FROM batch_plan_tickets WHERE plan_id=? AND state='created'", (row["plan_id"],)))
-            return {"plan_id": row["plan_id"], "state": "cancelled", "queue_issues_left_open": left}
+            # Serialize with authorization, including adoption of an exact manually submitted batch.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = _link(db, _row(db, row["plan_id"]), clock, commit=False)
+                batch_id = row["batch_id"]
+                if batch_id is None:
+                    if row["state"] not in ("approved", "materializing"):
+                        raise PlanError("PLAN_NOT_SUBMITTED", f"{row['plan_id']} is {row['state']}")
+                    db.execute("UPDATE batch_plans SET state='cancelled', reason='cancelled by the operator', updated_at=? "
+                               "WHERE plan_id=?", (clock(), row["plan_id"]))
+                    left = sorted(r[0] for r in db.execute(
+                        "SELECT queue_issue FROM batch_plan_tickets WHERE plan_id=? AND state='created'", (row["plan_id"],)))
+                    return {"plan_id": row["plan_id"], "state": "cancelled", "queue_issues_left_open": left}
         if action == "pause":
             delivery_batch.pause(cfg, db, batch_id)
         elif action == "resume":
@@ -1264,11 +1301,18 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
     lines += ["", "Independent planning review: " + (
         f"{review['verdict']} by {review['reviewer']}" + (f"; findings: {'; '.join(review['findings'])[:400]}" if review["findings"] else "")
         if review else "not required (every task maps one source issue unchanged, coverage complete)")]
-    per_run = plan["budgets"]["per_run"]
+    # Confirm the live limits that went into the approval digest. Preparation may have used another profile.
+    binding = (ready or {}).get("binding")
+    per_run = binding["limits"] if binding else plan["budgets"]["per_run"]
+    token_note = plan["budgets"]["tokens"]["note"]
+    if binding:
+        ledger = per_run["aggregate_ledger"]
+        token_note = "The dispatcher enforces no token limit per batch. " + (
+            f"Aggregate ledger configured at {ledger}." if ledger else "There is no aggregate ledger configured.")
     lines += ["", f"Limits: {limits['max_hours']} h for the batch, {limits['max_repairs_per_issue']} repairs per issue, "
               f"risk ceiling {limits['risk_ceiling']}, failure policy {plan['failure_policy']}; per run "
               f"{per_run['max_duration_seconds'] or 'unknown'} s and {per_run['max_lead_calls'] or 'unknown'} lead calls.",
-              f"Tokens: {plan['budgets']['tokens']['note']}",
+              f"Tokens: {token_note}",
               "Automatic merge: " + (
                   ("requested in the operator's request text." if parse_request(plan["source"]["request"])["merge"] is True
                    else "authorized with --allow-merge when the snapshot was taken (recorded in the local plan).")
@@ -1509,6 +1553,7 @@ def main(argv: list[str] | None = None) -> int:
             need_cfg()
             plan = load_plan(args.state_dir, repository, args.plan)
             if args.preview:
+                _check_schema(plan, None)
                 verify_plan(plan, verify_fresh(plan), checkout=args.target)
                 ready = readiness(cfg, db, plan, gh_json=gh_json)
                 value = ready["approval_digest"]

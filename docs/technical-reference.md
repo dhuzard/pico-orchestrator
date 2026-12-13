@@ -2652,7 +2652,8 @@ Coverage: `tests/test_batch_planner.py` (fake GitHub, queue, `pico exec` and
 auditor around the unchanged dispatcher tick, batch engine and autopilot; the
 real launcher with a fake `pi`) and `tests/batch-commands.test.ts` (command
 registration, confirmation dialog, the model tool-call guard). The proposals in
-those tests are hand-written; no live model-planned batch has been delivered.
+those tests are hand-written. The [first live model-assisted pilot](audits/backlog-to-batch-live-pilot-2026-11-30.md)
+delivered three low-risk changes. It did not qualify cancellation or crash recovery.
 
 ### Repository-scoped child launcher
 

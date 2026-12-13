@@ -677,12 +677,32 @@ dispatcher keeps the approval and records why in `admission_blocks` (shown as
 event, naming the blocking execution ids and categories. `pico batch executions`
 lists and reconciles them; see [batch-planner.md](batch-planner.md#operating-a-batch).
 
-**Restart and duplicates.** Every transition is a SQLite transaction in the
-dispatcher database (`delivery_batches`, `delivery_batch_entries`; additive). The
-existing idempotent launch, per-head audit records, `--match-head-commit` merge
-and a draft check before `gh pr ready` mean a crash during dispatch, mark-ready
-or merge resumes from verified state without a second launch, PR or merge; the
-service lock keeps a second dispatcher from running.
+**Delivery controls.** Before calling the auditor, marking a draft ready,
+posting an audit report or requesting a merge, the autopilot checks the
+batch again. This includes report and merge retries. The batch must still
+be active and within its deadline, with the same completed approval, PR
+and head. The dispatcher compares the approved checks and merge method
+with its loaded configuration. Restart the service to load a changed file.
+Pausing preserves an audit that finishes in flight and any recorded receipts.
+Resume requires the same plan digest and cannot reopen a cancelled batch.
+
+A control that arrives after the last local check can race the request.
+The dispatcher cannot recall a request already sent or stop an existing
+worker by cancelling its batch. Inspect the target and queue after either
+operation. Queue observation and notifications can continue.
+
+**Restart and duplicates.** The service lock limits dispatch to one service.
+Recovery uses execution IDs, SQLite records, a live draft check and
+`--match-head-commit`. GitHub and SQLite commit separately. If a merge
+succeeds before the dispatcher records its receipt, the batch can stop at
+`MERGED_WITHOUT_AUDIT`. Verify the head, audit, merge and default branch
+before deciding what to run next. If one of the two core batch tables is
+missing and the other contains records, startup stops. Restore a consistent
+dispatcher database before restarting.
+
+An audit belongs to its queue issue and execution. If another execution binds
+the same PR and head and either belongs to a batch, inspect the binding
+(`AUDIT_EXECUTION_MISMATCH`). The autopilot will not reuse the verdict.
 
 **Reporting.** `batch status` and the activity log (kind `batch`, shown in the
 Garden activity panel) give each entry's state and reason, PR link, merge SHA,
@@ -696,9 +716,9 @@ authority blocks its entry. Whether a repair run actually updates the existing
 PR depends on the lead following its instructions; the batch only refuses to
 write to any other PR. The Garden has no batch panel or batch controls yet (CLI
 only). The deterministic tests (`tests/test_delivery_batch.py`) use fake GitHub,
-`pico exec` and auditor; **no live unattended batch has been run**. Before
-granting unattended write and merge credentials, run the live pilot described in
-#130 on a disposable repository with isolated credentials.
+`pico exec` and auditor. The [first live pilot](audits/backlog-to-batch-live-pilot-2026-11-30.md)
+delivered three low-risk changes. Revocation, restart and failure paths still
+need qualification on a disposable repository with isolated credentials.
 
 ## Activity and notifications
 

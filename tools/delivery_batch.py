@@ -110,6 +110,13 @@ class AuthorityUnavailable(Exception):
 # -- storage --------------------------------------------------------------------------------------
 def initialize(db: sqlite3.Connection) -> None:
     """Additive migration: new tables only."""
+    # Creating an empty counterpart to a populated table would silently detach approvals from their controls.
+    core = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                         "AND name IN ('delivery_batches','delivery_batch_entries')")}
+    if len(core) == 1:
+        table = core.pop()
+        if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+            raise sqlite3.DatabaseError("incomplete delivery batch schema, restore the dispatcher database")
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_batches (
         batch_id TEXT PRIMARY KEY, repository TEXT NOT NULL, digest TEXT NOT NULL, plan TEXT NOT NULL,
         state TEXT NOT NULL, reason TEXT, authorized_by TEXT NOT NULL, created_at REAL NOT NULL,
@@ -138,6 +145,12 @@ def _entries(db, batch_id: str) -> list:
     return db.execute("SELECT * FROM delivery_batch_entries WHERE batch_id=? ORDER BY position", (batch_id,)).fetchall()
 
 
+def _legacy_database(db, exc) -> bool:
+    """Only absence of the entire batch schema means the dispatcher predates batches."""
+    return "no such table: delivery_batch" in str(exc) and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'delivery_batch*' LIMIT 1").fetchone()
+
+
 def open_entry(db, issue: int):
     """The open entry of an open batch that owns this queue issue, or None."""
     try:
@@ -146,8 +159,10 @@ def open_entry(db, issue: int):
             f"WHERE e.issue=? AND b.state IN ({','.join('?' * len(BATCH_OPEN))}) "
             f"AND e.state IN ({','.join('?' * len(ENTRY_OPEN))})",
             (issue, *BATCH_OPEN, *ENTRY_OPEN)).fetchone()
-    except sqlite3.OperationalError:
-        return None  # read-only legacy database without the batch tables
+    except sqlite3.OperationalError as exc:
+        if _legacy_database(db, exc):
+            return None  # read-only legacy database without the batch tables
+        raise
 
 
 def _own(db, batch_id: str, number: int, execution_id: str) -> None:
@@ -372,8 +387,8 @@ def digest(plan: dict) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time) -> str:
-    """Record the batch once `confirm(plan, digest)` returns the exact digest. Returns the batch id."""
+def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time, link_plan=None) -> str:
+    """Record a confirmed batch. An optional planner link runs in this same transaction, before dispatch is possible."""
     expected = digest(plan)
     confirmed = confirm(plan, expected)
     if not isinstance(confirmed, str) or not hmac.compare_digest(confirmed.encode(), expected.encode()):
@@ -399,6 +414,8 @@ def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time
                        "execution_id, updated_at) VALUES (?,?,?,?,?, 'pending', ?,?)",
                        (batch_id, number, position, entry["digest"], json.dumps(entry["depends_on"]),
                         entry["execution_id"], now))
+        if link_plan is not None:
+            link_plan(batch_id)
         db.commit()
     except BaseException:
         db.rollback()
@@ -410,11 +427,9 @@ def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time
 
 
 def pause(cfg: dict, db, batch_id: str, reason: str = "paused by the operator") -> None:
-    row = _batch(db, batch_id)
-    if row["state"] != "active":
+    if not _pause(cfg, db, batch_id, reason[:300], garden=False):
+        row = _batch(db, batch_id)
         raise BatchError("BATCH_NOT_ACTIVE", f"{batch_id} is {row['state']}")
-    _set_batch(db, batch_id, state="paused", reason=reason[:300])
-    activity.emit(cfg, "batch", f"Batch paused: {batch_id}", reason[:300], None)
 
 
 def resume(cfg: dict, db, batch_id: str, confirm, *, clock=time.time) -> None:
@@ -428,7 +443,12 @@ def resume(cfg: dict, db, batch_id: str, confirm, *, clock=time.time) -> None:
     confirmed = confirm(plan, row["digest"])
     if not isinstance(confirmed, str) or not hmac.compare_digest(confirmed.encode(), row["digest"].encode()):
         raise BatchError("BATCH_APPROVAL_CANCELLED", "resume cancelled")
-    _set_batch(db, batch_id, state="active", reason=None)
+    with db:
+        changed = db.execute("UPDATE delivery_batches SET state='active', reason=NULL "
+                             "WHERE batch_id=? AND state='paused' AND digest=? AND deadline>?",
+                             (batch_id, row["digest"], clock()))
+        if not changed.rowcount:
+            raise BatchError("BATCH_RESUME_REFUSED", f"{batch_id} changed or expired during confirmation")
     activity.emit(cfg, "batch", f"Batch resumed: {batch_id}", "Resumed by the operator with the same plan digest.", None)
 
 
@@ -454,11 +474,18 @@ def grant(db, item: dict, now: float | None = None) -> dict | None:
     entry = open_entry(db, item.get("issue")) if type(item.get("issue")) is int else None
     if entry is None:
         try:
-            owned = db.execute("SELECT 1 FROM delivery_batch_entries WHERE issue=? AND execution_id=?",
-                               (item.get("issue"), item.get("execution_id"))).fetchone()
-        except sqlite3.OperationalError:
-            owned = None
-        return {"writable": False} if owned else None
+            entries = db.execute("SELECT execution_id, repairs_used FROM delivery_batch_entries WHERE issue=?",
+                                 (item.get("issue"),)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if _legacy_database(db, exc):
+                return None
+            raise
+        # A withdrawn repair restores the completed approval it replaced. It still belongs to this batch.
+        execution = item.get("execution_id")
+        for previous in entries:
+            if execution == previous["execution_id"] or (previous["repairs_used"] and execution == _prior_execution(previous)):
+                return {"writable": False}
+        return None
     batch = _batch(db, entry["batch_id"])
     plan = json.loads(batch["plan"])
     now = time.time() if now is None else now
@@ -470,9 +497,11 @@ def grant(db, item: dict, now: float | None = None) -> dict | None:
     # A repair must update the entry's own PR: any other PR bound to the execution is never written to.
     writable = (batch["state"] == "active" and now < batch["deadline"] and entry["state"] == "awaiting_merge"
                 and entry["execution_id"] == item.get("execution_id") and None not in prerequisites
-                and entry["pr_number"] in (None, item.get("pr_number")))
+                and batch["repository"].casefold() == item["repository"].casefold()
+                and entry["pr_number"] == item.get("pr_number") and entry["head_sha"] == item.get("head_sha"))
     return {"writable": writable, "batch_id": entry["batch_id"], "issue": entry["issue"],
             "risk_ceiling": plan["limits"]["risk_ceiling"], "prerequisites": prerequisites,
+            "delivery": plan["delivery"],
             "audit": plan.get("audit")}  # None for a batch approved before audit backends existed
 
 
@@ -614,6 +643,9 @@ def _advance_awaiting(cfg, db, plan, entry, *, gh_json, clock) -> list[str]:
                            (entry["batch_id"], entry["issue"])).fetchone()
     repo = plan["repository"]
     rec = delivery_autopilot.record(db, repo, number, head) if isinstance(head, str) else None
+    if rec is not None and not delivery_autopilot.same_execution(rec, item):
+        return _block(cfg, db, entry, "AUDIT_EXECUTION_MISMATCH: the audit at this head belongs to another execution",
+                      url=item.get("pr_url"))
     if item.get("delivery") == "merged":
         if rec is None or rec["status"] != "merged":
             return _block(cfg, db, entry, "MERGED_WITHOUT_AUDIT: the PR merged without the autopilot's passing audit",
@@ -645,6 +677,14 @@ def _advance_awaiting(cfg, db, plan, entry, *, gh_json, clock) -> list[str]:
     return []
 
 
+def _still_active(db, entry, clock) -> bool:
+    """Inside the approval transaction, check for operator controls that raced the GitHub reads."""
+    return db.execute(
+        "SELECT 1 FROM delivery_batch_entries e JOIN delivery_batches b USING (batch_id) "
+        "WHERE b.batch_id=? AND b.state='active' AND b.deadline>? AND e.issue=? AND e.execution_id=? AND e.state=?",
+        (entry["batch_id"], clock(), entry["issue"], entry["execution_id"], entry["state"])).fetchone() is not None
+
+
 def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, clock) -> list[str]:
     """Relaunch the same issue to update the same PR, within the batch's repair allowance and budget task."""
     used, allowed = entry["repairs_used"], plan["limits"]["max_repairs_per_issue"]
@@ -668,7 +708,8 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     db.execute("BEGIN IMMEDIATE")
     try:
         row = db.execute("SELECT * FROM approvals WHERE number=?", (entry["issue"],)).fetchone()
-        if row is None or row["execution_id"] != entry["execution_id"] or row["state"] != "completed":
+        if (row is None or row["execution_id"] != entry["execution_id"] or row["state"] != "completed"
+                or not _still_active(db, entry, clock)):
             db.rollback()
             return []
         db.execute("UPDATE approvals SET execution_id=?, state='approved', reported=NULL WHERE number=?",
@@ -686,6 +727,18 @@ def _repair(cfg, db, plan, entry, code: str, detail: str, *, gh_json, item, cloc
     return [f"repair:{entry['issue']}"]
 
 
+def delivery_drift(cfg, repository: str, delivery: dict) -> str | None:
+    """The same delivery contract applies at launch and when the PR is ready, possibly after a restart."""
+    import delivery_autopilot
+    checks = (cfg.get("delivery_expected_checks") or {}).get(repository.casefold()) or []
+    if sorted(checks) != delivery["expected_checks"]:
+        return "PLAN_INPUTS_CHANGED: the expected checks changed"
+    options = delivery_autopilot.settings(cfg, repository)
+    if not options or options["merge_method"] != delivery["merge_method"] or "target_gh_config_dir" not in cfg:
+        return "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed"
+    return None
+
+
 def _conditions(cfg, db, batch_id: str, plan: dict, entry, task, *, gh_json) -> tuple[str, object]:
     """Everything a launch of this entry rests on, read live. One implementation for promotion and for the launch gate.
 
@@ -696,16 +749,16 @@ def _conditions(cfg, db, batch_id: str, plan: dict, entry, task, *, gh_json) -> 
     import delivery_autopilot
     limits, delivery = plan["limits"], plan["delivery"]
     current = {"duration": cfg.get("duration"), "calls": cfg.get("calls"),
-               "checks": sorted((cfg.get("delivery_expected_checks") or {}).get(plan["repository"].casefold()) or []),
                "checkout": (cfg.get("targets") or {}).get(plan["repository"].casefold()),
                "ledger": str(cfg["aggregate_ledger"]) if cfg.get("aggregate_ledger") else None}
     if (current["duration"] != limits["max_duration_seconds"] or current["calls"] != limits["max_lead_calls"]
-            or current["checks"] != delivery["expected_checks"] or current["checkout"] != plan["checkout"]
+            or current["checkout"] != plan["checkout"]
             or current["ledger"] != limits["aggregate_ledger"]):
         return "pause", "PLAN_INPUTS_CHANGED: the dispatcher configuration no longer matches the plan"
+    changed = delivery_drift(cfg, plan["repository"], delivery)
+    if changed:
+        return "pause", changed
     options = delivery_autopilot.settings(cfg, plan["repository"])
-    if not options or options["merge_method"] != delivery["merge_method"] or "target_gh_config_dir" not in cfg:
-        return "pause", "TARGET_OPT_IN_CHANGED: delivery_autopilot or target credentials changed"
     drift = delivery_autopilot.audit_drift(options, {"audit": plan.get("audit")})
     if drift:
         return "drift", drift
@@ -728,6 +781,11 @@ def _conditions(cfg, db, batch_id: str, plan: dict, entry, task, *, gh_json) -> 
     return "ok", authority
 
 
+def _prior_execution(entry) -> str:
+    root, used = entry["execution_id"].rsplit("-r", 1)
+    return root if int(used) == 1 else f"{root}-r{int(used) - 1}"
+
+
 def _withdraw_unlaunched(db, entry) -> None:
     """Take back the approval a batch wrote for this entry if it has not launched. No commit.
 
@@ -740,10 +798,8 @@ def _withdraw_unlaunched(db, entry) -> None:
     if row is None:
         return
     if entry["repairs_used"] and re.fullmatch(r".+-r[0-9]+", entry["execution_id"]):
-        used = int(entry["execution_id"].rsplit("-r", 1)[1])
-        root = entry["execution_id"].rsplit("-r", 1)[0]
         db.execute("UPDATE approvals SET execution_id=?, state='completed' WHERE number=?",
-                   (root if used == 1 else f"{root}-r{used - 1}", entry["issue"]))
+                   (_prior_execution(entry), entry["issue"]))
     else:
         db.execute("DELETE FROM approvals WHERE number=?", (entry["issue"],))
     release(db, entry["issue"])
@@ -799,7 +855,7 @@ def launch_gate(cfg, db, row, task, *, gh_json, clock=time.time) -> tuple[str, s
     try:
         entry = _owned_entry(db, row)
     except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc):
+        if _legacy_database(db, exc):
             return "launch", "no batch tables"
         return "hold", f"BATCH_STATE_UNREADABLE: {type(exc).__name__}"
     if entry is None:
@@ -836,6 +892,8 @@ def launch_gate(cfg, db, row, task, *, gh_json, clock=time.time) -> tuple[str, s
     still = db.execute("SELECT state FROM delivery_batch_entries WHERE batch_id=? AND issue=?", (batch_id, entry["issue"])).fetchone()
     if again["state"] not in BATCH_OPEN or still["state"] != "dispatched":
         return "withdraw", f"BATCH_{again['state'].upper()}: changed while the launch was being verified"
+    if clock() >= again["deadline"]:
+        return "withdraw", "BATCH_TIME_EXHAUSTED: the batch's time limit has passed"
     if again["state"] == "paused":
         return hold("BATCH_PAUSED: paused while the launch was being verified")
     if kind == "ok":
@@ -882,6 +940,9 @@ def _promote(cfg, db, batch, plan, entry, *, gh_json, read_issue, clock) -> list
     authority, deps = detail, json.loads(entry["depends_on"])
     db.execute("BEGIN IMMEDIATE")
     try:
+        if not _still_active(db, entry, clock):
+            db.rollback()
+            return []
         if db.execute("SELECT 1 FROM approvals WHERE number=?", (entry["issue"],)).fetchone():
             db.rollback()
             return _block(cfg, db, entry, "DISPATCHED_OUTSIDE_BATCH: the issue already has a dispatcher approval")
@@ -910,9 +971,13 @@ def pause_for_drift(cfg, db, batch_id: str, drift: str) -> list[str]:
                                      "or plan and authorize a new batch")
 
 
-def _pause(cfg, db, batch_id: str, reason: str) -> list[str]:
-    _set_batch(db, batch_id, state="paused", reason=reason[:300])
-    activity.emit(cfg, "batch", f"Batch paused: {batch_id}", reason[:1200], None, garden=True)
+def _pause(cfg, db, batch_id: str, reason: str, *, garden=True) -> list[str]:
+    with db:
+        changed = db.execute("UPDATE delivery_batches SET state='paused', reason=? WHERE batch_id=? AND state='active'",
+                             (reason[:300], batch_id))
+    if not changed.rowcount:
+        return []
+    activity.emit(cfg, "batch", f"Batch paused: {batch_id}", reason[:1200], None, garden=garden)
     return ["paused"]
 
 
@@ -923,10 +988,14 @@ def report(db, batch_id: str, *, clock=time.time) -> dict:
     plan = json.loads(batch["plan"])
     repo = plan["repository"]
     entries, tokens = [], {"input": 0, "output": 0}
+    roots = {item["number"]: item["execution_id"] for item in plan["issues"]}
     for entry in _entries(db, batch_id):
         if entry["pr_number"] is not None:
+            root = roots[entry["issue"]]
+            executions = [root] + [f"{root}-r{i}" for i in range(1, entry["repairs_used"] + 1)]
             for audit in db.execute("SELECT input_tokens, output_tokens FROM delivery_audits WHERE repository=? "
-                                    "AND pr_number=?", (repo.casefold(), entry["pr_number"])).fetchall():
+                                    f"AND pr_number=? AND issue=? AND execution_id IN ({','.join('?' * len(executions))})",
+                                    (repo.casefold(), entry["pr_number"], entry["issue"], *executions)):
                 tokens["input"] += audit["input_tokens"]
                 tokens["output"] += audit["output_tokens"]
         entries.append({"issue": entry["issue"], "state": entry["state"], "reason": entry["reason"],
