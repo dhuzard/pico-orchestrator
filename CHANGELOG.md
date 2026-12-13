@@ -365,6 +365,9 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Fixed
 
+- Worker admission now stops on definitive lease loss or expiry during
+  preflight. Status reads cannot reattach a detached run, and subagent
+  handles stay scoped to the parent that launched them (#40, #48).
 - Workspace preflight and scheduling preserve repository refusals through
   retries, resumes and qualification. Dispatch checks for changed targets,
   and status preserves known parent IDs across recovery (#85, #87).

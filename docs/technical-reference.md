@@ -1931,6 +1931,13 @@ behaves the same way. The lease guards who may continue and write a run; it
 does not add idempotency keys at GitHub or other external mutation
 boundaries.
 
+The lifecycle checks ownership again after asynchronous worker admission
+steps. A definitive lease refusal during a retry check, telemetry write,
+workspace binding or settlement detaches the run even when an ordinary
+telemetry failure would be advisory. Reading status cannot restore access.
+Each new parent starts without the preceding run's subagent handles. A
+late spawn result without a corresponding in-flight call grants no handle.
+
 **Resume checkpoint (audit A10).** `parent_orchestration.checkpoint` holds the
 parent checkout's resolved `worktree`, `branch` (null when detached), `head`,
 the `phase`, a `reason` and a `sequence`. It is written at run start and

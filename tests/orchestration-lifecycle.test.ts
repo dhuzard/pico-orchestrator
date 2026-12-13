@@ -22,6 +22,7 @@ const labelDigest = (label: string) => createHash("sha256").update(label).digest
 function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk = true,
                  options: { scopeOk?: boolean; worktreeOk?: boolean; worktreeBlocker?: string; entries?: any[];
                    parentStatus?: string; sessionId?: string; settleFails?: boolean; completionDetail?: string;
+                   contextFailure?: string; settleFailure?: string;
                    completionError?: string; limits?: Record<string, unknown>; executable?: string;
                    routeConflict?: boolean; reroutePhases?: string[]; waveEventResult?: Record<string, unknown>;
                    workerRestatementResult?: Record<string, unknown>;
@@ -73,6 +74,7 @@ function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk
       return { ok: true, worker_sandbox_effective: { allowed_domains: keep("allowed_domains"), cache_directories: keep("cache_directories") } };
     }
     if (script.endsWith("context_budget.py")) {
+      if (args[0] === "start" && options.contextFailure) return { ok: false, blocker_code: options.contextFailure };
       if (args[0] === "policy") return { ok: true, policy: { schema_version: 1, checkpoint: { max_output_tokens: 4096 } } };
       if (args[0] === "checkpoint") return { ok: true, reference: "checkpoints/o__r/parent-test/0001.json",
         checkpoint: { schema_version: 1, run_id: "parent-test", sequence: 1, ...input } };
@@ -91,7 +93,8 @@ function harness(preflight: Record<string, unknown>, failEvent = false, verifyOk
       const refusal = options.eventRefusal(input ?? {});
       if (refusal) return refusal;
     }
-    if (args[0] === "settle" && options.settleFails) return { ok: false, error_code: "PARENT_STORAGE_UNAVAILABLE" };
+    if (args[0] === "settle" && (options.settleFails || options.settleFailure))
+      return { ok: false, error_code: options.settleFailure ?? "PARENT_STORAGE_UNAVAILABLE" };
     if (args[0] === "event" && input?.kind === "retry_gate" && options.failKind !== "retry_gate") {
       const refusal = options.gateRefusal?.(input) ?? null;
       return { ok: true, retry_gate: refusal ? { refused: true, ...refusal } : { refused: false } };
@@ -2912,6 +2915,124 @@ const codexStep = async (h: ReturnType<typeof harness>, id: string, label: strin
   return { guard, after };
 };
 const eventsOfKind = (h: ReturnType<typeof harness>, kind: string) => eventsOf(h).filter((input: any) => input.kind === kind);
+
+for (const stage of ["retry_gate", "wave", "checkpoint", "activity", "worker"]) {
+  test(`lease loss during ${stage} refuses the pending worker and keeps the run detached`, async () => {
+    let armed = false;
+    await withFailureBudget({}, { eventRefusal: (input) => armed && input.kind === stage
+      ? { ok: false, error_code: "RUN_LEASE_LOST" } : null }, async (h) => {
+      await routeMutating(h, ["A"]);
+      armed = true;
+      const guard = await h.handlers.get("tool_call")!({ toolName: "spawn_subagent", toolCallId: "pending",
+        input: { task: wtTask("A"), label: "A:codex_specifier" } });
+      assert.equal(guard?.block, true);
+      assert.equal(eventsOf(h).at(-1)?.kind, stage, "stop writing to a run we no longer own");
+      const status = await h.tools.get("orchestration_record").execute("s", { action: "status" });
+      assert.equal(status.details.active, false);
+      assert.match(status.content[0].text, /RUN_LEASE_LOST/);
+      await h.handlers.get("session_shutdown")!({ reason: "quit" });
+      assert.equal(h.parentCalls("settle").length, 0);
+    });
+  });
+}
+
+test("a lease lapse during the final worker event blocks dispatch", async () => {
+  let now = 1000;
+  let armed = false;
+  await withFailureBudget({}, { clock: () => now, eventRefusal: (input) => {
+    if (armed && input.kind === "worker") now += 241_000;
+    return null;
+  } }, async (h) => {
+    await h.handlers.get("tool_result")!(routeFor("A"));
+    armed = true;
+    const pending = await h.handlers.get("tool_call")!({ toolName: "spawn_subagent", toolCallId: "late",
+      input: { task: "review", label: "A:codex_reviewer" } });
+    assert.equal(pending?.block, true);
+    const status = await h.tools.get("orchestration_record").execute("s", { action: "status" });
+    assert.match(status.content[0].text, /RUN_LEASE_SELF_EXPIRED/);
+  });
+});
+
+test("a direct recorder lease refusal cannot be cleared with a status read", async () => {
+  await withFailureBudget({}, { eventRefusal: (input) => input.kind === "phase"
+    ? { ok: false, error_code: "RUN_LEASE_NOT_HELD" } : null }, async (h) => {
+    const recorder = h.tools.get("orchestration_record");
+    const refused = await recorder.execute("e", { action: "event",
+      event: { kind: "phase", phase: "inspection", status: "in_progress" } });
+    assert.equal(refused.details.ok, false);
+    const status = await recorder.execute("s", { action: "status" });
+    assert.equal(status.details.active, false);
+    assert.match(status.content[0].text, /RUN_LEASE_NOT_HELD/);
+    assert.equal(h.parentCalls("status").length, 0);
+  });
+});
+
+for (const stage of ["context_start", "worker_sandbox", "settle"]) {
+  test(`lease loss during ${stage} leaves the session detached, even after status`, async () => {
+    const h = harness({ ok: true }, false, true, {
+      contextFailure: stage === "context_start" ? "RUN_LEASE_NOT_HELD" : undefined,
+      settleFailure: stage === "settle" ? "RUN_LEASE_LOST" : undefined,
+      failKind: stage, eventRefusal: input => input.kind === stage ? { ok: false, error_code: "RUN_LEASE_LOST" } : null,
+    });
+    const start = () => h.handlers.get("before_agent_start")!({ prompt: "PI_ORCHESTRATION_RUN_V1" });
+    await start();
+    if (stage === "settle") await start();
+    const status = await h.tools.get("orchestration_record").execute("s", { action: "status" });
+    assert.equal(status.details.active, false);
+    assert.equal(h.parentCalls("start").length, 1);
+    if (stage === "context_start") assert.equal(h.parentCalls("event").length, 0);
+    assert.equal((await h.handlers.get("tool_call")!({ toolName: "read", toolCallId: "t", input: {} }))?.block, true);
+  });
+}
+
+for (const stage of ["lead_call_warning", "lead_limit", "worker"]) {
+  test(`lease loss during lead limit handling at ${stage} stops further writes`, async () => {
+    await withLeadLimit({ PI_ORCHESTRATION_MAX_LEAD_CALLS: stage === "lead_call_warning" ? "2" : "1" },
+      { eventRefusal: input => input.kind === stage && (stage === "lead_limit" ? input.state === "reached"
+        : stage === "worker" ? input.status === "blocked" : true) ? { ok: false, error_code: "RUN_LEASE_LOST" } : null },
+      async h => {
+        if (stage === "worker") {
+          await h.handlers.get("tool_result")!(routeFor("A"));
+          assert.equal(await h.handlers.get("tool_call")!({ toolName: "spawn_subagent", toolCallId: "first",
+            input: { task: "go", label: "A:codex_reviewer" } }), undefined);
+          await leadCall(h); await leadCall(h);
+        }
+        await leadCall(h);
+        const status = await h.tools.get("orchestration_record").execute("s", { action: "status" });
+        assert.equal(status.details.active, false);
+        assert.equal(limitEvents(h).some(e => e.kind === "lead_call_limit_reached"), false);
+        assert.equal(h.messages.length, 0);
+      });
+  });
+}
+
+test("lease loss during workspace binding cannot report success", async () => {
+  await withFailureBudget({}, { eventRefusal: input => input.kind === "checkpoint" && input.workspace_bound
+    ? { ok: false, error_code: "RUN_LEASE_LOST" } : null }, async h => {
+    await h.handlers.get("tool_result")!(routeFor("A"));
+    const bound = await h.tools.get("orchestration_record").execute("b",
+      { action: "bind_workspace", task_id: "A", step_id: "codex_specifier", path: "/tmp/wt" });
+    assert.equal(bound.details.ok, false);
+    assert.equal(bound.details.active, false);
+  });
+});
+
+for (const late of [false, true]) test(`a new parent cannot message the previous run's subagent (late result: ${late})`, async () => {
+  await withFailureBudget({}, {}, async (h) => {
+    await h.handlers.get("tool_result")!(routeFor("A"));
+    if (late) assert.equal(await h.handlers.get("tool_call")!({ toolName: "spawn_subagent", toolCallId: "first",
+      input: { task: "go", label: "A:codex_reviewer" } }), undefined);
+    else assert.equal((await codexStep(h, "first", "A:codex_reviewer")).guard, undefined);
+    const finish = await h.tools.get("orchestration_record").execute("f", { action: "finish", status: "PARTIAL" });
+    assert.equal(finish.details.ok, true);
+    await h.handlers.get("before_agent_start")!({ prompt: "PI_ORCHESTRATION_RUN_V1" });
+    if (late) await h.handlers.get("tool_result")!({ toolName: "spawn_subagent", toolCallId: "first",
+      isError: false, content: [], details: { subagent_id: "s-first" } });
+    const guard = await h.handlers.get("tool_call")!({ toolName: "message_subagent", toolCallId: "next",
+      input: { subagent_id: "s-first", message: "continue" } });
+    assert.match(guard?.reason ?? "", /SESSION_SCOPE_VIOLATION/);
+  });
+});
 
 test("the retry budget comes from the launcher, else the repository policy, else the default of 2", async () => {
   const gateBudget = async (env: Record<string, string | undefined>, options: Parameters<typeof harness>[3] = {}) => {
