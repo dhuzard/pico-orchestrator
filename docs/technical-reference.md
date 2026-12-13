@@ -1021,6 +1021,12 @@ publication, through the same API path, before any write:
 | `comment_pr` | `comment_on_pr` |
 | `update_pr` (title or body) | `create_pr` |
 
+`comment_issue` and `comment_pr` include a `body_sha256` in the plan. It
+covers the proposed string encoded as UTF-8, including whitespace and line
+breaks. Exact duplicate detection still uses `comment_present`. A changed
+comment or a preview from before this field was added requires a new dry
+run. The adapter rejects the old hash before any batch write.
+
 `execute` checks every write in the plan, the dry run included, so a reviewer
 never approves a batch that cannot run; a no-op batch needs nothing. A missing
 default branch or policy, or a permission that is not `true`, is

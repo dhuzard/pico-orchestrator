@@ -566,7 +566,10 @@ no-ops, conflicts, and a `plan_hash`. After reviewing authorization, the parent
 repeats with `--apply --plan-hash <reviewed plan_hash>`; closing an issue or removing a label also requires
 `--allow-destructive`. Supported writes are issue create/title-body update/comment/close/reopen,
 PR title/body update and comment, plus label create/add/remove. Exact duplicate
-comment bodies are treated as no-ops. PR merge/checkout/ready and arbitrary
+comment bodies are treated as no-ops. The plan binds the exact UTF-8 bytes
+of each comment with `body_sha256`. Review the proposal text alongside the
+dry run. Regenerate older comment previews before applying them.
+PR merge/checkout/ready and arbitrary
 `gh api` remain unavailable. The adapter uses the parent's
 authenticated `gh` CLI (`gh auth login`), always passes `--repo`, and never
 provides workers a generic GitHub command. Every batch outcome writes a record to the orchestrator's configured runtime
