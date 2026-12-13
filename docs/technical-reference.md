@@ -2584,8 +2584,12 @@ validate` checks are not recorded as signatures.
 branch (or detached `HEAD`) and its linked worktrees. After the child exits it
 keeps and reports newly observed worktrees, because their appearance during a
 run does not establish that the run owns them. It does not prune worktrees. If
-the parent checkout moved and has no uncommitted tracked changes, the runner
-switches it back to where it started. Branches
+the parent checkout moved, the runner requires a successful Git status with
+no uncommitted tracked changes before trying to switch back. It uses
+`git switch --no-overwrite-ignore` for both a branch and a detached commit.
+An ignored file that would be overwritten prevents restoration. Inspect
+`checkout.left_reason`, preserve the local files and reconcile the checkout
+before the next task. Branches
 are never deleted, since they hold the work. The result is recorded as the
 execution's `checkout` block (`restored`, `removed_worktrees`,
 `kept_worktrees`, `left_reason`, and `dirty_files`/`dirty_count`: the tracked

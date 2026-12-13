@@ -582,18 +582,21 @@ def restore_checkout(checkout: Path, before: dict) -> dict:
     result["kept_worktrees"] = sorted(set(after["worktrees"]) - set(before["worktrees"]))
     moved = (after["branch"] != before["branch"]) if before["branch"] else (after["head"] != before["head"])
     if moved:
-        if _git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        changes = tracked_changes(checkout)
+        if changes is None:
+            result["left_reason"] = "git status failed"
+        elif changes:
             result["left_reason"] = "uncommitted changes in the checkout"
         else:
-            target = ["switch", "--quiet", before["branch"]] if before["branch"] else ["switch", "--quiet", "--detach", before["head"]]
-            switched = _git(checkout, *target)
+            target = [before["branch"]] if before["branch"] else ["--detach", before["head"]]
+            switched = _git(checkout, "switch", "--quiet", "--no-overwrite-ignore", *target)
             result["restored"] = switched.returncode == 0
             if not result["restored"]:
                 result["left_reason"] = "git switch failed"
-        result["branch_after"] = checkout_state(checkout)["branch"]
     # Where HEAD and the local branches ended up, so a commit the run made on the checkout's own branch (or on
     # a branch it never switched to) is visible; None when Git cannot answer.
     final = checkout_state(checkout)
+    result["branch_after"] = final["branch"]
     result["head_before"], result["head_after"] = before.get("head"), final["head"]
     old, new_refs = before.get("branches"), final["branches"]
     result["branches_changed"] = (None if old is None or new_refs is None
