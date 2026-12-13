@@ -365,6 +365,9 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Fixed
 
+- Batch merge consent now requires an unambiguous batch-wide directive or
+  explicit flag. Refusals override the flag. Recreate old 4,000-character
+  requests and review stale approvals before submission (#143).
 - Worker admission now stops on definitive lease loss or expiry during
   preflight. Status reads cannot reattach a detached run, and subagent
   handles stay scoped to the parent that launched them (#40, #48).

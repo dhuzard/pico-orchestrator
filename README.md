@@ -738,8 +738,10 @@ without writing queue issues or dispatcher commands:
 Preparation is read-only and proposed by the session lead; deterministic code
 validates the proposal (acceptance criteria are the issue's own words, no added
 issues, no widened limits, valid dependencies, no work an open pull request or
-earlier plan already covers) and you authorize the exact plan, shown in full. Automatic merging has to be asked for in the request;
-silence is not consent. Execution is the existing dispatcher batch with all its gates. A
+earlier plan already covers) and you authorize the exact plan, shown in full.
+Give one explicit batch-wide directive such as `#42 #43, low risk, automatic merge`.
+Use individual dispatcher approvals for PR-only work. Ambiguous merge
+instructions block approval. Execution uses the dispatcher batch with all its gates. A
 prompt is never authorization. `/batch prepare` without issue numbers proposes
 a batch from the open backlog. The same operations exist as `pico batch ...`
 in a terminal. See the [planner guide](docs/batch-planner.md) for refusal codes
