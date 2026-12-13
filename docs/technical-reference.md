@@ -2403,6 +2403,15 @@ to SIGKILL after a grace period, and finishes the parent run `BLOCKED` with
 is bound to one repository: using it from another checkout fails with
 `EXECUTION_UNKNOWN` or `EXECUTION_TARGET_MISMATCH`.
 
+An interrupted launch before parent assignment can still create its first
+parent. Once an execution records a parent ID, resume needs a matching
+in-progress trace and active Pi session marker. A missing or inconsistent
+parent blocks the launch with `PARENT_PROVENANCE_UNAVAILABLE`, including
+when evidence disappears during preflight. Unknown execution states and
+conflicting parent identities yield `EXECUTION_RECORD_UNREADABLE`. Preserve
+the execution, session and trace together and reconcile them before retrying.
+Taking over a stale lease does not repair missing evidence.
+
 **Run lease.** Each launch gets a fresh lease owner id, stored as the
 execution's `lease_owner` and passed to Pi as `PI_ORCHESTRATION_LEASE_OWNER`.
 The launched lifecycle therefore takes the run lease under it, and removes

@@ -510,7 +510,8 @@ def inflight_usage(plan: dict, task_ids, cache: dict | None = None) -> tuple[lis
             continue
         try:
             execution = headless.load_record(headless.execution_path(
-                Path(repo["git_common_dir"]), current_execution_id(plan["workspace_id"], tid, entries.get(tid))))
+                Path(repo["git_common_dir"]), current_execution_id(plan["workspace_id"], tid, entries.get(tid))),
+                for_accounting=True)
         except (headless.HeadlessError, OSError, ValueError) as exc:
             problems.append(f"{tid}: execution record unreadable ({getattr(exc, 'code', type(exc).__name__)})")
             continue

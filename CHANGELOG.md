@@ -365,6 +365,8 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Fixed
 
+- Resume now verifies the recorded parent and the active session before
+  admitting another launch. A missing assigned parent requires reconciliation (#40).
 - Headless checkout restoration now preserves colliding ignored files and
   refuses to switch when Git cannot verify tracked changes (#96).
 - Issue and PR comment previews now bind the exact proposed text. Repeat

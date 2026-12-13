@@ -198,7 +198,7 @@ def execution_path(common_dir: Path, execution_id: str) -> Path:
     return state_root() / "executions" / repository_key(common_dir) / f"{execution_id}.json"
 
 
-def load_record(path: Path) -> dict | None:
+def load_record(path: Path, *, for_accounting: bool = False) -> dict | None:
     if not path.is_file():
         return None
     try:
@@ -207,6 +207,17 @@ def load_record(path: Path) -> dict | None:
         raise HeadlessError("EXECUTION_RECORD_UNREADABLE", str(exc)) from exc
     if not isinstance(data, dict) or data.get("record_version") != RECORD_VERSION:
         raise HeadlessError("EXECUTION_RECORD_UNREADABLE", "unsupported execution record")
+    # A same-ID start excludes this path from the global scan. Both must reject unknown states.
+    # In-flight cost accounting can still discover and charge a session from a partial
+    # record without a status. No launch, status reconciliation or signal may use it.
+    if not (for_accounting and "status" not in data) and data.get("status") not in (
+            "created", "launching", "launch_uncertain", "launched", "exited", "interrupted", "cancelled"):
+        raise HeadlessError("EXECUTION_RECORD_UNREADABLE", "unknown execution status")
+    if data.get("status") == "created" and (data.get("launches") or data.get("run_id") is not None):
+        raise HeadlessError("EXECUTION_RECORD_UNREADABLE", "initial execution already has launch evidence")
+    parent = data.get("run")
+    if parent is not None and (not isinstance(parent, dict) or parent.get("run_id", data.get("run_id")) != data.get("run_id")):
+        raise HeadlessError("EXECUTION_RECORD_UNREADABLE", "conflicting execution parent identities")
     return data
 
 
@@ -235,8 +246,7 @@ def global_execution_barriers(root: Path | None = None) -> list[dict]:
                 record = load_record(path)
                 status = (record or {}).get('status')
                 legacy_interrupted = status == 'interrupted' and not (record or {}).get('supervision_version')
-                if status not in {'created', 'launching', 'launch_uncertain', 'launched', 'exited',
-                                  'interrupted', 'cancelled'}:
+                if record is None:
                     barriers.append({'path': str(path), 'status': 'unreadable', 'execution_id': None})
                     continue
                 if status in {'launching', 'launch_uncertain', 'launched'} or legacy_interrupted:
@@ -440,23 +450,34 @@ def execution_alive(record: dict) -> bool:
     return recorded is not None and current is not None and recorded == current
 
 
-def discover_run_id(session_dir: Path, session_id: str) -> str | None:
-    """The lifecycle extension stores the parent run id in a custom session entry."""
+def discover_run_id(session_dir: Path, session_id: str, *, require_active: bool = False) -> str | None:
+    """Find the parent marker. Resume also needs an unambiguous active session for Pi to restore."""
+    files = sorted(session_dir.glob(f"*_{session_id}.jsonl"))
+    if require_active and len(files) != 1:
+        return None
     run_id = None
-    for file in sorted(session_dir.glob(f"*_{session_id}.jsonl")):
+    for file in files:
         try:
-            lines = file.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if (isinstance(entry, dict) and entry.get("type") == "custom" and entry.get("customType") == SESSION_ENTRY
-                    and isinstance(entry.get("data"), dict) and isinstance(entry["data"].get("run_id"), str)
-                    and provenance.RUN_ID_PATTERN.fullmatch(entry["data"]["run_id"])):
-                run_id = entry["data"]["run_id"]
+            with file.open(encoding="utf-8") as lines:
+                for line in lines:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (not isinstance(entry, dict) or entry.get("type") != "custom"
+                            or entry.get("customType") != SESSION_ENTRY):
+                        continue
+                    data = entry.get("data")
+                    if require_active:
+                        run_id = None  # The latest marker wins, including a deactivation or malformed marker.
+                        if not isinstance(data, dict) or data.get("session_id") != session_id or data.get("active") is not True:
+                            continue
+                    if (isinstance(data, dict) and isinstance(data.get("run_id"), str)
+                            and provenance.RUN_ID_PATTERN.fullmatch(data["run_id"])):
+                        run_id = data["run_id"]
+        except (OSError, UnicodeError):
+            if require_active:
+                return None
     return run_id
 
 
@@ -466,6 +487,8 @@ def run_status(run_id: str | None) -> dict | None:
     try:
         record = provenance.get_run(ROOT, run_id)
         parent = record.get("parent_orchestration") or {}
+        if record.get("run_id") != run_id or parent.get("final_status") not in {"IN_PROGRESS", *parent_orchestration.STATUSES}:
+            raise provenance.ProvenanceError("invalid parent identity or status")
         summary = {"run_id": run_id, "status": parent.get("final_status"), "blocker_code": parent.get("blocker_code"),
                    "trace_path": str(provenance.run_path(ROOT, run_id)), "lease": run_lease.summary(run_id)}
         lead_stop = parent.get("lead_stop")
@@ -481,7 +504,7 @@ def run_status(run_id: str | None) -> dict | None:
                                           "reached": limit.get("calls_at_limit") is not None,
                                           "stopped": bool(limit.get("stopped"))}
         return summary
-    except (provenance.ProvenanceError, OSError, KeyError, TypeError):
+    except (provenance.ProvenanceError, OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"run_id": run_id, "status": None, "blocker_code": "PARENT_PROVENANCE_UNAVAILABLE", "trace_path": None}
 
 
@@ -709,7 +732,7 @@ def start(*, target: Path, explicit_repo: str, execution_id: str, objective: str
     provider_config = os.environ.get(provider_budget.CONFIG_ENV)
     budget_task = aggregate_task_id or f'{identity}:{common}'
     admission_id = None
-    def admit():
+    def admit(record):
         nonlocal admission_id
         if serialize_global:
             blockers = describe_barriers(exclude=path)
@@ -723,6 +746,13 @@ def start(*, target: Path, explicit_repo: str, execution_id: str, objective: str
                                     state_dir=str(state_root()))
         if before_spawn is not None:
             before_spawn()
+        # A caller's workspace checks can take time. Revalidate before consuming a launch slot.
+        if resume and record.get("run_id") is not None:
+            marker = discover_run_id(Path(record["session_dir"]), record["session_id"], require_active=True)
+            if _finished_on_resume(path, record, recheck=True):
+                return False
+            if marker != record["run_id"]:
+                raise HeadlessError("PARENT_PROVENANCE_UNAVAILABLE", "cannot verify the active parent session before resume")
         if provider_config and not ledger_path:
             raise HeadlessError("PROVIDER_BUDGET_UNSUPPORTED", "provider mode requires an aggregate ledger")
         if ledger_path:
@@ -737,13 +767,14 @@ def start(*, target: Path, explicit_repo: str, execution_id: str, objective: str
                     provider_contract=provider_contract)
             except budget_ledger.BudgetError as exc:
                 raise HeadlessError(exc.code, exc.detail) from exc
+        return True
     # Deciding and launching happen under the record lock, so two starts with
     # the same id cannot both see "not running" and both start Pi.
     with global_launch_lock(), locked_record(path):
         launched = _launch_locked(path, worktree=worktree, identity=identity, common=common,
                                   execution_id=execution_id, objective=objective, allow_mutation=allow_mutation,
                                   resume=resume, pi_executable=pi_executable, python=python,
-                                  before_spawn=admit, takeover=takeover,
+                                  admit=admit, takeover=takeover,
                                   max_duration_seconds=max_duration_seconds, max_lead_calls=max_lead_calls,
                                   max_lead_calls_source=max_lead_calls_source, lead_calls_warn_at=lead_calls_warn_at,
                                   failure_retry_budget=failure_retry_budget,
@@ -799,8 +830,24 @@ def _wait_for_child(child, path: Path, record: dict) -> int:
     return child.wait()
 
 
+def _finished_on_resume(path: Path, record: dict, *, recheck: bool = False) -> bool:
+    """Only a launch interrupted before parent assignment can resume with a fresh orchestration prompt."""
+    if record.get("run_id") is None:
+        return False
+    if recheck:
+        record["run"] = run_status(record["run_id"])
+    status = (record.get("run") or {}).get("status")
+    if status is None:
+        raise HeadlessError("PARENT_PROVENANCE_UNAVAILABLE", "cannot verify the recorded parent run before resume")
+    if status == "IN_PROGRESS":
+        return False
+    record.update(status="exited", outcome="already_finished")
+    save_record(path, record)
+    return True
+
+
 def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, execution_id: str, objective: str,
-                   allow_mutation: bool, resume: bool, pi_executable: str, python: str, before_spawn=None,
+                   allow_mutation: bool, resume: bool, pi_executable: str, python: str, admit=None,
                    takeover: bool = False, max_duration_seconds: int | None = None,
                    max_lead_calls: int | None = None, max_lead_calls_source: str | None = None,
                    lead_calls_warn_at: int | None = None, failure_retry_budget: int | None = None,
@@ -823,6 +870,8 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
             raise HeadlessError("EXECUTION_OBJECTIVE_MISMATCH",
                                 "execution id has a different recorded objective; use a new task id for changed instructions")
         refresh(record)
+        if record["status"] == "created" and record.get("run_id") is not None:
+            raise HeadlessError("EXECUTION_RECORD_UNREADABLE", "initial execution already has a parent session")
         enforce_time_limit(record)  # a repeat start past the deadline stops the child rather than report it running
         if record["status"] in {"launching", "launch_uncertain"}:
             record["outcome"] = "launch_uncertain"
@@ -854,10 +903,7 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
                                 f"the run has made {exhausted['calls']} lead calls against a limit of {exhausted['max_lead_calls']}; "
                                 f"resume with a limit above {exhausted['calls']} (a resume without a limit is refused too; --max-lead-calls, or a higher task/manifest "
                                 "max_lead_calls) or finish the run")
-        if resume and run.get("status") not in {None, "IN_PROGRESS"}:
-            record["status"] = "exited"
-            record["outcome"] = "already_finished"
-            save_record(path, record)
+        if resume and _finished_on_resume(path, record):
             return record
         if resume and record.get("deadline_epoch") is not None:
             if max_duration_seconds is not None and max_duration_seconds != record.get("max_duration_seconds"):
@@ -906,8 +952,7 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
             env[LEAD_WARN_ENV] = str(lead_calls_warn_at)
     env.update({"PI_TARGET_REPOSITORY": identity, "PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY": identity_env,
                 provenance.STATE_ENV: str(state_root()), "PI_ORCHESTRATION_EXECUTION_ID": execution_id})
-    run = run_status(record.get("run_id")) or {}
-    continuing = resume and run.get("status") == "IN_PROGRESS"
+    continuing = resume and record.get("run_id") is not None
     argv = [pi_executable, "--print", "--mode", "json", "--session-id", record["session_id"],
             "--session-dir", record["session_dir"]]
     if benchmark is not None:
@@ -927,13 +972,16 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
         argv = [python, str(ROOT / "tools" / "provider_budget.py"), "--config", provider_config,
                 "--ledger", env[budget_ledger.ENV], "--task", aggregate_task_id, "--attempt", execution_id, "--", *argv]
     before = checkout_state(worktree)
+    # A slow preflight can outlive the parent record. Never reinterpret that as a first launch.
+    if continuing and _finished_on_resume(path, record, recheck=True):
+        return record
     # The launched Pi takes the run lease under this owner id: on start for a
     # new run, and on resume through the lifecycle's restore. For a resume the
     # run id is already known, so the lease is claimed here, before anything
     # launches; a live or stale lease of another owner refuses the resume.
     owner = lease_owner(execution_id)
-    if before_spawn is not None:
-        before_spawn()  # admission runs after preflight, while the global launch lock is held
+    if admit is not None and not admit(record):
+        return record
     if continuing:
         claim_run_lease(record["run_id"], owner, takeover=takeover)
     env[LEASE_OWNER_ENV] = owner

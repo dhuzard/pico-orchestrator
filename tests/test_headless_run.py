@@ -369,6 +369,103 @@ class HeadlessRunTest(HeadlessFixture):
         self.assertEqual(final["outcome"], "already_finished")
         self.assertEqual(final["launches"], 2)
 
+    def test_resume_refuses_a_missing_or_malformed_known_parent_before_admission(self):
+        first = self.start(behavior="crash")
+        trace = Path(first["run"]["trace_path"])
+        original = json.loads(trace.read_text())
+        trace.unlink()
+        admit = unittest.mock.Mock()
+        for contents in (None, "{", "[]", "{}", json.dumps(dict(original, run_id="run-other"))):
+            with self.subTest(contents=contents and contents[:2]):
+                if contents is not None:
+                    trace.write_text(contents)
+                with self.assertRaises(hr.HeadlessError) as refused:
+                    self.start(resume=True, takeover=True, before_spawn=admit)
+                self.assertEqual(refused.exception.code, "PARENT_PROVENANCE_UNAVAILABLE")
+                admit.assert_not_called()
+                self.assertEqual(self.status()["launches"], 1)
+        trace.write_text(json.dumps(original))
+        recovered = self.start(resume=True, takeover=True)
+        self.assertEqual((recovered["outcome"], recovered["run_id"]), ("resumed", first["run_id"]))
+
+    def test_resume_cannot_fall_back_to_a_fresh_launch_during_preflight(self):
+        first = self.start(behavior="crash")
+        trace = Path(first["run"]["trace_path"])
+        backend = hr._backend_identity
+
+        def lose_trace(*args):
+            trace.unlink()
+            return backend(*args)
+
+        admit = unittest.mock.Mock()
+        with unittest.mock.patch.object(hr, "_backend_identity", side_effect=lose_trace):
+            with self.assertRaises(hr.HeadlessError) as refused:
+                self.start(resume=True, takeover=True, before_spawn=admit)
+        self.assertEqual(refused.exception.code, "PARENT_PROVENANCE_UNAVAILABLE")
+        admit.assert_not_called()
+        self.assertEqual(self.status()["launches"], 1)
+
+    def test_parent_lost_during_admission_refuses_before_charging_or_claiming(self):
+        first = self.start(behavior="crash")
+        trace = Path(first["run"]["trace_path"])
+        run_lease.lease_path(first["run_id"], hr.ROOT).unlink()
+        with unittest.mock.patch.object(hr.budget_ledger, "reserve_launch", return_value=None) as reserve:
+            with self.assertRaises(hr.HeadlessError) as refused:
+                self.start(resume=True, before_spawn=trace.unlink, aggregate_ledger=self.state / "ledger")
+        self.assertEqual(refused.exception.code, "PARENT_PROVENANCE_UNAVAILABLE")
+        reserve.assert_not_called()
+        self.assertEqual(self.status()["launches"], 1)
+
+    def test_known_parent_needs_the_matching_active_session_before_launch(self):
+        first = self.start(behavior="crash")
+        session, = Path(first["session_dir"]).glob(f"*_{first['session_id']}.jsonl")
+        marker = json.loads(session.read_text())
+        session.unlink()
+        for change in (None, {"run_id": "run-000000000000"}, {"active": False}, {"session_id": "other"}):
+            with self.subTest(change=change):
+                if change:
+                    session.write_text(json.dumps(dict(marker, data={**marker["data"], **change})))
+                with self.assertRaises(hr.HeadlessError) as refused:
+                    self.start(resume=True, takeover=True)
+                self.assertEqual(refused.exception.code, "PARENT_PROVENANCE_UNAVAILABLE")
+                self.assertEqual(self.status()["launches"], 1)
+
+    def test_resume_before_parent_assignment_still_starts_a_first_run(self):
+        # A supervisor failure can leave an interrupted execution before Pi created its session.
+        self.pi.write_text("#!/bin/sh\nexit 3\n")
+        first = self.start()
+        self.assertIsNone(first["run_id"])
+        path = hr.execution_path(session_scope.common_dir(self.target), "exec-1")
+        hr.save_record(path, dict(first, status="interrupted"))
+        self.pi.write_text(FAKE_PI)
+        recovered = self.start(resume=True)
+        self.assertEqual(recovered["session_id"], first["session_id"])
+        self.assertEqual((recovered["outcome"], recovered["run"]["status"]), ("launched", "PARTIAL"))
+
+    def test_contradictory_execution_cannot_hide_a_previous_launch(self):
+        first = self.start(behavior="crash")
+        path = hr.execution_path(session_scope.common_dir(self.target), "exec-1")
+        Path(first["run"]["trace_path"]).unlink()
+        for change in ({"status": "created"}, {"run_id": None}, {"run_id": "run-000000000000"}):
+            with self.subTest(change=change):
+                hr.save_record(path, dict(first, **change))
+                with self.assertRaises(hr.HeadlessError) as refused:
+                    self.start(resume="run_id" in change)
+                self.assertEqual(refused.exception.code, "EXECUTION_RECORD_UNREADABLE")
+                self.assertEqual(json.loads(path.read_text())["launches"], 1)
+
+    def test_unknown_execution_state_blocks_same_id_and_global_admission(self):
+        first = self.start()
+        path = hr.execution_path(session_scope.common_dir(self.target), "exec-1")
+        for value in ("invalid", None, []):
+            with self.subTest(status=value):
+                hr.save_record(path, dict(first, status=value))
+                with self.assertRaises(hr.HeadlessError) as refused:
+                    self.start(serialize_global=True)
+                self.assertEqual(refused.exception.code, "EXECUTION_RECORD_UNREADABLE")
+                self.assertEqual(hr.global_execution_barriers(self.state)[0]["status"], "unreadable")
+                self.assertEqual(json.loads(path.read_text())["launches"], 1)
+
     def test_takeover_never_displaces_a_running_holder(self):
         crashed = self.start(behavior="crash")
         path = run_lease.lease_path(crashed["run_id"], hr.ROOT)
