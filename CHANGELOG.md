@@ -368,6 +368,11 @@ All notable changes to PICO are recorded here. The format follows
 - Batch submission now links the plan and authorizes the batch in one transaction
   (#132). Cancellation follows a concurrent submission and preserves receipts for
   queue tickets created while cancellation was in progress.
+- The dispatcher now checks batch controls again before launching, auditing,
+  marking ready, posting reports and merging (#130). Cancelled repairs cannot
+  restart their predecessors. A different execution cannot inherit a batch
+  audit at the same PR head. Startup refuses to recreate a missing core batch
+  table when its counterpart contains records.
 
 - Missing usage records and incomplete prices now hold applicable workspace
   budget gates; publication intent is persisted before remote side effects.

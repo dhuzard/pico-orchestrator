@@ -1152,7 +1152,8 @@ def status(cfg: dict | None, db, repository: str | None = None, *, root: Path | 
             pr = entry.get("pr_url")
             audit = db.execute(
                 "SELECT status, verdict, risk, model, input_tokens, output_tokens FROM delivery_audits WHERE repository=? "
-                "AND pr_number=? AND head_sha=?", (repo.casefold(), int(pr.rsplit("/", 1)[1]), entry.get("head_sha"))
+                "AND pr_number=? AND head_sha=? AND issue=? AND execution_id=?",
+                (repo.casefold(), int(pr.rsplit("/", 1)[1]), entry.get("head_sha"), number, entry["execution_id"])
             ).fetchone() if pr and entry.get("head_sha") else None
             trace.append({
                 "task": task_id, "title": task["title"],

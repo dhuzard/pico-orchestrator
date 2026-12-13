@@ -443,6 +443,16 @@ class TransformationTest(PlannerBase):
 
 
 class IdentityTest(PlannerBase):
+    def test_trace_excludes_audits_owned_by_another_execution(self):
+        plan = self.prepared()
+        self.approve(plan)
+        done = self.run_plan(plan)
+        self.run_until_final(done["batch_id"])
+        self.db.execute("UPDATE delivery_audits SET execution_id='other' WHERE issue=?", (done["queue_issues"]["A"],))
+        item = planner.status(self.cfg, self.db, REPO, root=self.root)["plans"][0]
+        self.assertIsNone(next(t for t in item["trace"] if t["task"] == "A")["audit"])
+        self.assertEqual(item["usage"]["audit_tokens"], {"input": 2000, "output": 400})
+
     def test_source_and_queue_issue_numbers_never_mix(self):
         plan = self.prepared()
         self.approve(plan)

@@ -53,6 +53,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 import jsonschema
@@ -294,6 +295,17 @@ def record(db, repository: str, pr_number: int, head_sha: str):
     return dict(row) if row is not None else None
 
 
+def same_execution(rec: dict, item: dict) -> bool:
+    """The audit evaluated this queue issue's criteria as well as the diff at a particular head."""
+    return rec["issue"] == item["issue"] and rec["execution_id"] == item["execution_id"]
+
+
+def _foreign_batch_audit(db, rec, item) -> bool:
+    """Keep the per-head key, but never transfer a batch audit to or from another execution."""
+    return (rec is not None and not same_execution(rec, item)
+            and (delivery_batch.grant(db, item) is not None or delivery_batch.grant(db, rec) is not None))
+
+
 def _write(db, item: dict, **fields) -> dict:
     key = (item["repository"].casefold(), item["pr_number"], item["head_sha"])
     stamp = _now_iso()
@@ -324,6 +336,11 @@ def overlay(cfg: dict, db, item: dict) -> dict:
             or not isinstance(item.get("head_sha"), str):
         return item
     rec = record(db, item["repository"], item["pr_number"], item["head_sha"])
+    if _foreign_batch_audit(db, rec, item):
+        if candidate(item):
+            item.update(delivery="needs_decision", reason="AUDIT_EXECUTION_MISMATCH: another execution owns this audit",
+                        next_action="Inspect the PR binding and the audited queue issue", actor="operator")
+        return item
     evidence = dict(item.get("evidence") or {})
     if rec is not None:
         evidence["audit_status"] = rec["status"]
@@ -741,7 +758,7 @@ def report_comment(rec: dict, passed: bool, reasons: list[str], report: dict | N
     return "\n".join(lines)[:60000]
 
 
-def post_comment(gh_json, repository: str, number: int, head: str, body: str) -> None:
+def post_comment(gh_json, repository: str, number: int, head: str, body: str, *, check_grant) -> None:
     """Post once per head: an existing comment with the same marker is not repeated."""
     marker = comment_marker(head)
     pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repository}/issues/{number}/comments?per_page=100"])
@@ -749,6 +766,7 @@ def post_comment(gh_json, repository: str, number: int, head: str, body: str) ->
         raise AutopilotError("GitHub returned an invalid comment list")
     if any(isinstance(c, dict) and str(c.get("body", "")).startswith(marker + "\n") for page in pages for c in page):
         return
+    check_grant()
     gh_json(["api", "--method", "POST", f"repos/{repository}/issues/{number}/comments", "-f", f"body={body}"])
 
 
@@ -771,6 +789,28 @@ def _save_projection(cfg: dict, db, item: dict) -> None:
         delivery_store.save(db, overlay(cfg, db, dict(item)))
     except Exception as exc:  # noqa: BLE001 - the next poll re-observes and saves again
         _notice(f"delivery projection not refreshed ({type(exc).__name__})")
+
+
+class GrantSuspended(Exception):
+    """Keep the saved audit and receipts. No new operation was attempted."""
+
+
+def _check_grant(cfg, db, item, approval, grant, clock) -> None:
+    """Recheck locally after any slow operation, immediately before spending or writing on behalf of a batch."""
+    if grant is None:
+        return
+    try:
+        current = _approval_ok(db, item)
+        if (current is None or current["digest"] != approval["digest"]
+                or delivery_batch.grant(db, item, clock()) != grant):
+            raise GrantSuspended
+    except sqlite3.Error as exc:
+        _notice(f"batch authority unavailable ({type(exc).__name__})")
+        raise GrantSuspended from exc
+    drift = delivery_batch.delivery_drift(cfg, item["repository"], grant["delivery"])
+    if drift:
+        delivery_batch.pause(cfg, db, grant["batch_id"], drift)
+        raise GrantSuspended
 
 
 def step(cfg: dict, db, *, gh_json, gh_text, read_issue, opener=urllib.request.urlopen,
@@ -796,16 +836,21 @@ def step(cfg: dict, db, *, gh_json, gh_text, read_issue, opener=urllib.request.u
             continue
         # A batch entry is written to only while its batch is active and the entry awaits its merge.
         grant = delivery_batch.grant(db, item, now)
-        if grant is not None and not grant["writable"]:
+        if (grant is not None and not grant["writable"]) or _foreign_batch_audit(db, rec, item):
+            continue
+        check_grant = partial(_check_grant, cfg, db, item, approval, grant, clock)
+        try:
+            check_grant()
+        except GrantSuspended:
             continue
         if rec is None or rec["status"] in ("retry", "ineligible"):
             done = _audit(cfg, db, item, approval, options, rec, gh_json=gh_json, gh_text=gh_text,
-                          read_issue=read_issue, opener=opener, sender=sender, now=now, grant=grant)
+                          read_issue=read_issue, opener=opener, sender=sender, now=now, grant=grant, check_grant=check_grant)
         elif rec["status"] == "passed":
             done = _merge(cfg, db, item, approval, options, rec, gh_json=gh_json, gh_text=gh_text,
-                          read_issue=read_issue, sender=sender, now=now, grant=grant)
+                          read_issue=read_issue, sender=sender, now=now, grant=grant, check_grant=check_grant)
         elif rec["status"] == "failed" and not rec["comment_posted"] and rec["comment_attempts"] < MAX_ATTEMPTS:
-            done = _retry_failure_comment(db, item, rec, gh_json=gh_json, now=now)
+            done = _retry_failure_comment(db, item, rec, gh_json=gh_json, now=now, check_grant=check_grant)
         else:
             continue
         if done is None:
@@ -847,7 +892,7 @@ def _paused_for_drift(cfg, db, options, grant, label, rec=None) -> bool:
 
 
 def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, opener, sender, now,
-           grant=None) -> str | None:
+           grant, check_grant) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = (rec["attempts"] if rec else 0) + 1
@@ -887,6 +932,7 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         require_eligible(again, repo, head, allow_draft=draft_ok)  # the diff belongs to the audited head
         require_default_base(gh_json, again, repo)
         prompt = build_prompt(task, pr, diff, ci_summary(item))
+        check_grant()
         started = time.monotonic()
         if backend == audit_backends.API:
             report, usage = call_model(key, model, prompt, opener=opener)
@@ -894,6 +940,8 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         else:
             report, usage = call_cli(session, prompt)
             observed = int(usage.pop("observed", False))
+    except GrantSuspended:
+        return None
     except Ineligible as exc:
         _write(db, item, status="ineligible", reason=str(exc)[:300])
         return None
@@ -914,7 +962,7 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         reason = f"no audit after {MAX_ATTEMPTS} attempts: {exc}"
         saved = _write(db, item, status="failed", attempts=attempt, reason=reason[:300], verdict="error",
                        model=model, **totals)
-        _fail(cfg, db, item, saved, [reason], None, None, gh_json=gh_json, sender=sender, now=now)
+        _fail(cfg, db, item, saved, [reason], None, None, gh_json=gh_json, sender=sender, now=now, check_grant=check_grant)
         return "failed"
     totals = dict(input_tokens=(rec["input_tokens"] if rec else 0) + usage["input_tokens"],
                   output_tokens=(rec["output_tokens"] if rec else 0) + usage["output_tokens"])
@@ -927,15 +975,15 @@ def _audit(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
                   **totals)
     if not passed:
         saved = _write(db, item, status="failed", reason="; ".join(reasons)[:300], **common)
-        _fail(cfg, db, item, saved, reasons, report, blocked, gh_json=gh_json, sender=sender, now=now)
+        _fail(cfg, db, item, saved, reasons, report, blocked, gh_json=gh_json, sender=sender, now=now, check_grant=check_grant)
         return "failed"
     saved = _write(db, item, status="passed", reason="audit passed", next_attempt_at=0, **common)
     _emit(cfg, "audit_passed", f"Audit passed: {label}", report.get("summary", ""), item, sender)
     return "passed+" + (_merge(cfg, db, item, approval, options, saved, gh_json=gh_json, gh_text=gh_text,
-                               read_issue=read_issue, sender=sender, now=now, grant=grant) or "waiting")
+                               read_issue=read_issue, sender=sender, now=now, grant=grant, check_grant=check_grant) or "waiting")
 
 
-def _fail(cfg, db, item, rec, reasons, report, blocked, *, gh_json, sender, now) -> None:
+def _fail(cfg, db, item, rec, reasons, report, blocked, *, gh_json, sender, now, check_grant) -> None:
     label = f"{item['repository']}#{item['pr_number']}"
     summary = "; ".join(reasons)
     if report and report.get("summary"):
@@ -943,27 +991,31 @@ def _fail(cfg, db, item, rec, reasons, report, blocked, *, gh_json, sender, now)
     _emit(cfg, "audit_failed", f"Audit failed: {label}", summary, item, sender)
     try:
         post_comment(gh_json, item["repository"], item["pr_number"], item["head_sha"],
-                     report_comment(rec, False, reasons, report, blocked))
+                     report_comment(rec, False, reasons, report, blocked), check_grant=check_grant)
         _write(db, item, comment_posted=1, comment_attempts=rec["comment_attempts"] + 1)
+    except GrantSuspended:
+        return
     except Exception as exc:  # noqa: BLE001 - the failure is recorded; the comment is retried
         _write(db, item, comment_attempts=rec["comment_attempts"] + 1, next_attempt_at=now + BACKOFF_SECONDS)
         _notice(f"{label}: audit report comment not posted ({type(exc).__name__})")
 
 
-def _retry_failure_comment(db, item, rec, *, gh_json, now) -> str:
+def _retry_failure_comment(db, item, rec, *, gh_json, now, check_grant) -> str | None:
     report = json.loads(rec["report"]) if rec["report"] else None
     reasons = [rec["reason"]] if rec["reason"] else []
     try:
         post_comment(gh_json, item["repository"], item["pr_number"], item["head_sha"],
-                     report_comment(rec, False, reasons, report, None if report else rec["reason"]))
+                     report_comment(rec, False, reasons, report, None if report else rec["reason"]), check_grant=check_grant)
         _write(db, item, comment_posted=1, comment_attempts=rec["comment_attempts"] + 1)
+    except GrantSuspended:
+        return None
     except Exception as exc:  # noqa: BLE001
         _write(db, item, comment_attempts=rec["comment_attempts"] + 1, next_attempt_at=now + BACKOFF_SECONDS)
         _notice(f"{item['repository']}#{item['pr_number']}: audit report comment not posted ({type(exc).__name__})")
     return "comment"
 
 
-def _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr) -> dict:
+def _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr, check_grant) -> dict:
     """Batch entries only: re-read the live authority, check risk and prerequisites, then mark the draft ready.
 
     Runs after a passing audit of this exact head and immediately before the merge gates. Returns the
@@ -984,6 +1036,7 @@ def _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr) -> dict:
     again = live_pr(gh_json, repo, number)
     require_eligible(again, repo, head, allow_draft=True)
     if again.get("draft") is True:
+        check_grant()
         gh_text(["pr", "ready", str(number), "--repo", repo])
         again = live_pr(gh_json, repo, number)
     if again.get("draft") is not False or again["head"]["sha"] != head:
@@ -992,10 +1045,14 @@ def _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr) -> dict:
 
 
 def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issue, sender, now,
-           grant=None) -> str | None:
+           grant, check_grant) -> str | None:
     repo, number, head = item["repository"], item["pr_number"], item["head_sha"]
     label = f"{repo}#{number}"
     attempt = rec["merge_attempts"] + 1
+    try:
+        check_grant()
+    except GrantSuspended:
+        return None
     if _paused_for_drift(cfg, db, options, grant, label, rec):
         return None  # nothing is marked ready or merged; the operator authorizes the changed audit or restores it
     try:
@@ -1005,7 +1062,7 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
         else:
             approved_task(read_issue, item["issue"], approval["digest"])
             if grant is not None:
-                pr = _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr)
+                pr = _ready_batch_draft(cfg, gh_json, gh_text, item, rec, grant, pr, check_grant)
             require_eligible(pr, repo, head)  # never merge a head that moved since the audit
             require_default_base(gh_json, pr, repo)
             require_fresh_checks(gh_json, cfg, item)
@@ -1019,18 +1076,21 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
             require_no_review_requests(final_pr)
             if not rec["comment_posted"]:
                 report = json.loads(rec["report"]) if rec["report"] else None
-                post_comment(gh_json, repo, number, head, report_comment(rec, True, [], report, None))
+                post_comment(gh_json, repo, number, head, report_comment(rec, True, [], report, None), check_grant=check_grant)
                 rec = _write(db, item, comment_posted=1)
             approved_task(read_issue, item["issue"], approval["digest"])
             if grant is not None:  # the authority is read once more right before the merge
                 authority = _batch_gate(lambda: delivery_batch.live_authority(gh_json, repo))
                 _batch_gate(lambda: delivery_batch.require_permissions(authority, ("merge",), risk=rec["risk"],
                                                                        ceiling=grant["risk_ceiling"]))
+            check_grant()
             gh_text(["pr", "merge", str(number), "--repo", repo, MERGE_FLAGS[options["merge_method"]],
                      "--match-head-commit", head])
             merged = live_pr(gh_json, repo, number)
         if not merged.get("merged_at") or merged["head"]["sha"] != head:
             raise AutopilotError("GitHub does not report the pull request as merged at the audited head")
+    except GrantSuspended:
+        return None
     except (Ineligible, Blocked) as exc:
         # A moved head needs a new audit; closed/unapproved work stays with people.
         _write(db, item, status="failed", reason=f"not merged: {exc}"[:300], merge_attempts=attempt)
