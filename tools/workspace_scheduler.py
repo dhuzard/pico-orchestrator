@@ -228,7 +228,7 @@ def _record_session(workspace_id: str, manifest: Path, plan: dict, session: dict
 
 def _qualify(manifest: Path, plan: dict, task_id: str) -> dict:
     import workspace_contracts
-    workspace_contracts.validate(manifest=manifest, task_id=task_id)
+    workspace_contracts.validate(manifest=manifest, task_id=task_id, scheduled_plan=plan)
     record = workspace_run.load_workspace(workspace_run.workspace_record_path(plan["workspace_id"])) or {"tasks": {}}
     return {"task": record["tasks"].get(task_id) or {}}
 
@@ -280,11 +280,20 @@ def run(manifest: Path, *, max_parallel: int | None = None, allow_mutation: bool
                     if tid in running or tid in attempted or tid in by_failure or repo_of[tid] in busy:
                         continue
                     resume = resume_interrupted and states[tid] == "needs_reconciliation"
-                    retry = (states[tid] == AWAITING and task["dispatchable"] and tid not in refused
-                             and workspace_run.retry_due(entries.get(tid), verdicts[tid]))
-                    if not resume and not retry and not (states[tid] == "not_launched" and task["dispatchable"]):
+                    retry = states[tid] == AWAITING and tid not in refused
+                    if not resume and not (task["dispatchable"] and (states[tid] == "not_launched" or retry)):
                         continue
-                    if not resume and verdicts[tid]["status"] == "awaiting":
+                    # The child and qualification paths recompute local checks only. Preserve the plan's
+                    # access decision before recording a dispatch, including retries and explicit resumes.
+                    verdict = verdicts[tid]
+                    if verdict["status"] == "unresolved":
+                        refused[tid] = {"code": verdict["code"], "detail": verdict.get("detail"), "awaiting": False}
+                        session["refused"][tid] = verdict["code"]
+                        by_failure.update(dependents_closure(plan["tasks"], {tid}))
+                        continue
+                    if retry and not workspace_run.retry_due(entries.get(tid), verdict):
+                        continue
+                    if not resume and verdict["status"] == "awaiting":
                         # Missing or insufficient mutation authorization: launch nothing, spend nothing.
                         awaiting.add(tid)
                         continue
@@ -304,7 +313,7 @@ def run(manifest: Path, *, max_parallel: int | None = None, allow_mutation: bool
                             session.setdefault("new_attempts", []).append(tid)
                         owned[tid] = pool.submit(workspace_run.launch, manifest=manifest, task_id=tid,
                                                  allow_mutation=allow_mutation, resume=resume, wait=True,
-                                                 access_check=None, pi_executable=pi_executable,
+                                                 access_check=None, scheduled_plan=plan, pi_executable=pi_executable,
                                                  aggregate_ledger=aggregate_ledger,
                                                  budget_checked=True,  # observed usage gated above; aggregate admission always runs
                                                  takeover_stale_lease=resume)

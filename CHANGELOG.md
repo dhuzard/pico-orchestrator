@@ -365,6 +365,9 @@ All notable changes to PICO are recorded here. The format follows
 
 ### Fixed
 
+- Workspace preflight and scheduling preserve repository refusals through
+  retries, resumes and qualification. Dispatch checks for changed targets,
+  and status preserves known parent IDs across recovery (#85, #87).
 - Resume now verifies the recorded parent and the active session before
   admitting another launch. A missing assigned parent requires reconciliation (#40).
 - Headless checkout restoration now preserves colliding ignored files and

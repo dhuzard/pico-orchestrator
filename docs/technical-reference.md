@@ -2715,7 +2715,11 @@ id, run status, blocker code and trace path. It never contains the objective,
 prompts, transcripts or secrets. `status` reconciles each task against the
 live process and provenance; `cancel` delegates to the headless cancel.
 Relaunching a finished task returns `already_finished`; a crashed child is
-`interrupted` and `--resume` continues the same parent run.
+`interrupted` and `--resume` continues the same parent run. Once a workspace
+attempt has a parent, a status refresh cannot erase or replace that identity.
+A missing or contradictory execution record blocks a same-attempt launch
+with `EXECUTION_RECORD_UNREADABLE`. An authorized retry after a clean stop
+for mutation approval still has its own execution ID.
 
 Coverage: `tests/test_workspace_run.py` launches three children in three
 temporary repositories with the fake `pi` and asserts every checkout is
@@ -2803,7 +2807,16 @@ policy came from and the next steps. The same requests are in `--json`
 (`approval_requests`) and in the Garden. Its status is
 `AWAITING_AUTHORIZATION` (exit 3) when nothing else needs attention.
 `pico workspace preflight <manifest> [--allow-mutation]` reports every
-verdict without launching or writing anything.
+verdict without launching or writing anything. A denied, unverified or
+unresolved repository makes preflight `BLOCKED` (exit 1). The scheduler
+checks access once per repository per invocation, including the targets
+of qualification checks. A refusal covers read-only tasks, retries and
+resumes. Independent tasks can still run. Child and qualification dispatch
+verify that their task, repository targets and evidence bindings match
+preflight. Changed inputs yield `WORKSPACE_MANIFEST_CHANGED`. A successful
+read check cannot establish publish permissions or detect later remote
+revocation. The explicit offline option `--no-access-check` skips the remote
+read check and retains local policy and checkout checks.
 
 Approval goes through the Garden's guarded controls (`pico watch --workspace
 <manifest> --controls`). `approve_mutation` previews the exact diff and is

@@ -290,6 +290,13 @@ interrupted child is reported as needing reconciliation and is resumed into
 its existing run only with `--resume-interrupted`. Only one scheduler can run a
 workspace at a time.
 
+Run `pico workspace preflight workspace.yaml --allow-mutation` before a
+mutating schedule. A denied or unverified repository returns `BLOCKED`.
+Scheduling refuses affected tasks, including retries, resumes and checks in
+other repositories. Independent tasks may still run. Resolve the access
+failure before retrying. Use `--no-access-check` only for deliberate offline
+operation. The local mutation policy still applies.
+
 Before it launches anything, the scheduler checks that each implementation
 task may mutate its repository: the `.pi/autonomy.yaml` committed at the
 pinned commit must grant `create_worktrees` and `commit`, and you must pass
