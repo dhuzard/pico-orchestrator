@@ -732,8 +732,9 @@ earlier plan already covers) and you authorize the exact plan, shown in full. Au
 silence is not consent. Execution is the existing dispatcher batch with all its gates. A
 prompt is never authorization. `/batch prepare` without issue numbers proposes
 a batch from the open backlog. The same operations exist as `pico batch ...`
-in a terminal. Details, refusal codes and the not-yet-performed live pilot:
-[docs/batch-planner.md](docs/batch-planner.md).
+in a terminal. See the [planner guide](docs/batch-planner.md) for refusal codes
+and the [first live pilot](docs/audits/backlog-to-batch-live-pilot-2026-11-30.md)
+for the three low-risk deliveries and remaining qualification work.
 
 ### Tips for effective requests
 

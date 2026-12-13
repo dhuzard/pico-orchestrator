@@ -51,8 +51,8 @@ All notable changes to PICO are recorded here. The format follows
   the plan and the existing batch planner's dry-run result; `run` creates the tickets idempotently,
   requires the real batch to equal that binding and hands over to the #130 batch engine. Source and
   queue issue numbers are separate everywhere and source issues are never closed by the batch. New
-  additive tables `batch_plans` and `batch_plan_tickets`. Deterministic offline tests only; the live
-  pilot in `docs/batch-planner.md` has not been run.
+  additive tables `batch_plans` and `batch_plan_tickets`. The first live pilot and its limits are
+  recorded in `docs/audits/backlog-to-batch-live-pilot-2026-11-30.md`.
 - Multi-issue delivery batches (#130): `issue_dispatcher.py batch plan|approve|status|pause|resume|cancel`.
   One terminal confirmation of a digest-bound plan (issues and digests, dependency DAG, limits,
   expected checks, policy blob) authorizes a bounded batch for one target. Entries launch one at a
@@ -364,6 +364,10 @@ All notable changes to PICO are recorded here. The format follows
   `retry_succeeded`) within the existing bounds.
 
 ### Fixed
+
+- Batch submission now links the plan and authorizes the batch in one transaction
+  (#132). Cancellation follows a concurrent submission and preserves receipts for
+  queue tickets created while cancellation was in progress.
 
 - Missing usage records and incomplete prices now hold applicable workspace
   budget gates; publication intent is persisted before remote side effects.

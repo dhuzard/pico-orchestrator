@@ -767,6 +767,94 @@ class DependencyTest(PlannerBase):
 
 
 class MaterializationTest(PlannerBase):
+    def test_cancel_during_create_keeps_receipt_but_stops_submission(self):
+        plan = self.prepared()
+        self.approve(plan)
+        create = self.queue.create
+
+        def cancel_during_create(title, body):
+            number = create(title, body)
+            if number == 201:
+                with contextlib.closing(planner.open_db(self.cfg)) as other:
+                    self.assertEqual(planner.control(self.cfg, other, REPO, "cancel")["state"], "cancelled")
+            return number
+
+        self.queue.create = cancel_during_create
+        self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)
+        self.assertEqual((self.queue.created, self.plan_state(plan)), ([201], "cancelled"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM batch_plan_tickets").fetchone()[0], 1)
+        self.assertEqual(planner.status(self.cfg, self.db, REPO)["plans"][0]["queue_tickets_created"], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM delivery_batches").fetchone()[0], 0)
+
+    def test_cancel_after_final_validation_rolls_back_batch_authorization(self):
+        plan = self.prepared()
+        self.approve(plan)
+        authorize = batch.authorize
+
+        def cancel_then_authorize(*args, **kwargs):
+            with contextlib.closing(planner.open_db(self.cfg)) as other:
+                cancelled = planner.control(self.cfg, other, REPO, "cancel")
+                self.assertEqual(cancelled["queue_issues_left_open"], [201, 202, 203])
+            return authorize(*args, **kwargs)
+
+        with patch.object(batch, "authorize", side_effect=cancel_then_authorize):
+            self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)
+        self.tick(3)
+        self.assertEqual((self.plan_state(plan), self.world.started), ("cancelled", []))
+        for table in ("delivery_batches", "delivery_batch_entries"):
+            self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_cancel_that_read_an_unsubmitted_plan_follows_concurrent_submission(self):
+        plan = self.prepared()
+        self.approve(plan)
+        current = planner._current_batch
+
+        def submit_after_read(*args):
+            selected = current(*args)
+            self.run_plan(plan)
+            return selected
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, \
+                patch.object(planner, "_current_batch", side_effect=submit_after_read):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+        self.assertEqual(self.plan_state(plan), "submitted")
+
+    def test_cancel_adopts_the_same_batch_if_submission_wins_during_lookup(self):
+        plan = self.prepared()
+        self.approve(plan)
+        link = planner._link
+
+        def submit_before_link(db, row):
+            self.run_plan(plan)
+            return link(db, row)
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, patch.object(planner, "_link", side_effect=submit_before_link):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+
+    def test_cancel_rechecks_for_manual_authorization_before_changing_plan_state(self):
+        plan = self.prepared()
+        self.approve(plan)
+        self.run_plan(plan, materialize_only=True)
+        current = planner._current_batch
+
+        def authorize_after_selection(*args):
+            selected = current(*args)
+            self.authorize(issues=(201, 202, 203), depends={203: [201]})
+            return selected
+
+        with contextlib.closing(planner.open_db(self.cfg)) as other, \
+                patch.object(planner, "_current_batch", side_effect=authorize_after_selection):
+            cancelled = planner.control(self.cfg, other, REPO, "cancel")
+        self.tick(2)
+        self.assertEqual(self.world.started, [])
+        self.assertEqual(self.state(cancelled["batch_id"]), "cancelled")
+
     def test_retry_after_a_crash_adopts_the_ticket_instead_of_duplicating_it(self):
         plan = self.prepared()
         self.approve(plan)

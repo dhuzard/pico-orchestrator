@@ -372,8 +372,8 @@ def digest(plan: dict) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time) -> str:
-    """Record the batch once `confirm(plan, digest)` returns the exact digest. Returns the batch id."""
+def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time, link_plan=None) -> str:
+    """Record a confirmed batch. An optional planner link runs in this same transaction, before dispatch is possible."""
     expected = digest(plan)
     confirmed = confirm(plan, expected)
     if not isinstance(confirmed, str) or not hmac.compare_digest(confirmed.encode(), expected.encode()):
@@ -399,6 +399,8 @@ def authorize(cfg: dict, db, plan: dict, confirm, *, actor: str, clock=time.time
                        "execution_id, updated_at) VALUES (?,?,?,?,?, 'pending', ?,?)",
                        (batch_id, number, position, entry["digest"], json.dumps(entry["depends_on"]),
                         entry["execution_id"], now))
+        if link_plan is not None:
+            link_plan(batch_id)
         db.commit()
     except BaseException:
         db.rollback()
