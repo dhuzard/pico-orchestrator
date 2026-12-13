@@ -516,6 +516,54 @@ class ReadOnlyTest(PlannerBase):
 
 
 class AuthorizationTest(PlannerBase):
+    def test_validate_selected_sources_before_checking_ownership(self):
+        plan = self.prepared()
+        del plan["selected"][0]["source_issue"]
+        plan["digest"] = planner.digest(plan)
+        self.refused("PLAN_SCHEMA_INVALID", self.approve, plan)
+        self.assertEqual(self.confirmed, [])
+
+    def test_another_operator_claiming_sources_during_confirmation_wins(self):
+        first = self.prepared()
+        other = self.prepared(summary="Another plan for the same three issues.")
+        operator = disp.database(self.cfg)
+        self.addCleanup(operator.close)
+
+        def confirm(plan, ready, digest):
+            planner.approve(self.cfg, operator, other, lambda p, r, d: d, actor="other", adapter=self.source,
+                            gh_json=self.world.gh_json, root=self.root, checkout=self.checkout)
+            return digest
+
+        self.refused("PLAN_SOURCE_IN_FLIGHT", planner.approve, self.cfg, self.db, first, confirm, actor="first",
+                     adapter=self.source, gh_json=self.world.gh_json, root=self.root, checkout=self.checkout)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual([p["plan_id"] for p in planner.open_plans(self.db, REPO)], [other["plan_id"]])
+        self.refused("PLAN_NOT_APPROVED", self.run_plan, first)
+        self.run_plan(other)
+        self.assertEqual(len(self.queue.created), 3)
+
+    def test_prepared_plan_cannot_claim_sources_delivered_since_preparation(self):
+        first = self.prepared()
+        stale = self.prepared(summary="Another plan for the same three issues.")
+        self.approve(first)
+        self.run_until_final(self.run_plan(first)["batch_id"])
+        self.refused("PLAN_DUPLICATE_WORK", self.approve, stale)
+
+    def test_approval_displays_the_limits_being_confirmed(self):
+        self.cfg["aggregate_ledger"] = self.root / "old-ledger"
+        plan = self.prepared()
+        self.cfg.update(aggregate_ledger=None, duration=750, calls=13)
+        ready = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)
+        self.assertFalse(ready["blockers"])
+        preview = planner.render(plan, ready)
+        self.assertNotIn("old-ledger", preview)
+        self.assertIn("no aggregate ledger", preview)
+        self.assertIn("750 s and 13 lead calls", preview)
+        self.cfg["aggregate_ledger"] = self.root / "new-ledger"
+        changed = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)
+        self.assertNotEqual(changed["approval_digest"], ready["approval_digest"])
+        self.assertIn("new-ledger", planner.render(plan, changed))
+
     def test_nothing_runs_without_the_operators_exact_confirmation(self):
         plan = self.prepared()
         self.refused("PLAN_NOT_APPROVED", self.run_plan, plan)

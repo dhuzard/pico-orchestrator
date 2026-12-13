@@ -226,6 +226,13 @@ ticket digests, criteria, dependencies, limits, per-run caps, aggregate ledger,
 expected checks, merge method, the policy blob and the audit settings (backend,
 resolved model id, login kind, diff ceiling; shown on the `Audit:` line).
 
+The confirmation screen reads the per-run limits and aggregate ledger from
+this binding, even if the configuration changed after preparation. After
+confirmation the planner rechecks source ownership inside the approval
+transaction. If a competing plan in this dispatcher claimed or delivered a
+source issue, approval stops with `PLAN_SOURCE_IN_FLIGHT` or
+`PLAN_DUPLICATE_WORK`. Separate dispatcher databases do not share these checks.
+
 You confirm the **approval digest** = SHA-256 of the plan digest and that
 binding, by typing `approve batch <first 12 characters>`:
 

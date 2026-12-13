@@ -368,6 +368,9 @@ All notable changes to PICO are recorded here. The format follows
 - Batch submission now links the plan and authorizes the batch in one transaction
   (#132). Cancellation follows a concurrent submission and preserves receipts for
   queue tickets created while cancellation was in progress.
+- Batch approval now shows the per-run limits and aggregate ledger from the
+  execution binding. It refuses overlapping claims made during confirmation
+  and sources already delivered by another plan in the same dispatcher (#132).
 - The dispatcher now checks batch controls again before launching, auditing,
   marking ready, posting reports and merging (#130). Cancelled repairs cannot
   restart their predecessors. A different execution cannot inherit a batch

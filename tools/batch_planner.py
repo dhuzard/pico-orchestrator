@@ -819,19 +819,31 @@ def phrase(action: str, value: str) -> str:
     return f"{action} {value[:12]}"
 
 
-def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sync, gh_json, root: Path | None = None,
-            checkout: Path | None = None, clock=time.time) -> dict:
-    """Record the operator's one approval of the plan and its execution binding. Creates nothing on GitHub."""
+def _require_unclaimed(db, plan: dict) -> set[int]:
+    """Local source ownership can change while the operator is reading a preview."""
     repository = plan["source"]["repository"]
     existing = db.execute("SELECT * FROM batch_plans WHERE plan_id=?", (plan["plan_id"],)).fetchone()
     if existing is not None:
         raise PlanError("PLAN_ALREADY_APPROVED", f"{plan['plan_id']} is {existing['state']}; a changed plan is a new plan")
-    verify_plan(plan, verify_fresh(plan, adapter), checkout=checkout)
     selected = {x["source_issue"] for x in plan["selected"]}
     for other in open_plans(db, repository):
         if selected & set(other["source_issues"]):
             raise PlanError("PLAN_SOURCE_IN_FLIGHT", f"{other['plan_id']} ({other['state']}) already owns source "
                             + ", ".join(f"#{n}" for n in sorted(selected & set(other["source_issues"]))))
+    delivered = delivered_sources(db, repository)
+    if already_done := selected & delivered.keys():
+        number = min(already_done)
+        raise PlanError("PLAN_DUPLICATE_WORK", f"#{number} was already delivered by {delivered[number]}")
+    return selected
+
+
+def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sync, gh_json, root: Path | None = None,
+            checkout: Path | None = None, clock=time.time) -> dict:
+    """Record the operator's one approval of the plan and its execution binding. Creates nothing on GitHub."""
+    _check_schema(plan, None)  # The ownership and freshness checks both read selected source IDs.
+    repository = plan["source"]["repository"]
+    _require_unclaimed(db, plan)
+    verify_plan(plan, verify_fresh(plan, adapter), checkout=checkout)
     ready = readiness(cfg, db, plan, gh_json=gh_json)
     if ready["blockers"]:
         first = ready["blockers"][0]
@@ -840,12 +852,14 @@ def approve(cfg: dict, db, plan: dict, confirm, *, actor: str, adapter=github_sy
     confirmed = confirm(plan, ready, value)
     if not isinstance(confirmed, str) or not hmac.compare_digest(confirmed.encode(), value.encode()):
         raise PlanError("PLAN_APPROVAL_CANCELLED", "approval cancelled")
-    now = clock()
-    db.execute("INSERT INTO batch_plans (plan_id, repository, digest, approval_digest, plan, binding, state, "
-               "approved_by, approved_at, updated_at) VALUES (?,?,?,?,?,?, 'approved', ?,?,?)",
-               (plan["plan_id"], repository.casefold(), plan["digest"], value, json.dumps(plan, sort_keys=True),
-                json.dumps(ready["binding"], sort_keys=True), actor[:100], now, now))
-    db.commit()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        selected = _require_unclaimed(db, plan)
+        now = clock()
+        db.execute("INSERT INTO batch_plans (plan_id, repository, digest, approval_digest, plan, binding, state, "
+                   "approved_by, approved_at, updated_at) VALUES (?,?,?,?,?,?, 'approved', ?,?,?)",
+                   (plan["plan_id"], repository.casefold(), plan["digest"], value, json.dumps(plan, sort_keys=True),
+                    json.dumps(ready["binding"], sort_keys=True), actor[:100], now, now))
     _mark(root, plan, "approved")
     activity.emit(cfg, "batch", f"Batch plan approved: {len(plan['tasks'])} tasks for {repository}",
                   f"{plan['plan_id']}, source issues {', '.join('#' + str(n) for n in sorted(selected))}, approval "
@@ -1287,11 +1301,18 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
     lines += ["", "Independent planning review: " + (
         f"{review['verdict']} by {review['reviewer']}" + (f"; findings: {'; '.join(review['findings'])[:400]}" if review["findings"] else "")
         if review else "not required (every task maps one source issue unchanged, coverage complete)")]
-    per_run = plan["budgets"]["per_run"]
+    # Confirm the live limits that went into the approval digest. Preparation may have used another profile.
+    binding = (ready or {}).get("binding")
+    per_run = binding["limits"] if binding else plan["budgets"]["per_run"]
+    token_note = plan["budgets"]["tokens"]["note"]
+    if binding:
+        ledger = per_run["aggregate_ledger"]
+        token_note = "The dispatcher enforces no token limit per batch. " + (
+            f"Aggregate ledger configured at {ledger}." if ledger else "There is no aggregate ledger configured.")
     lines += ["", f"Limits: {limits['max_hours']} h for the batch, {limits['max_repairs_per_issue']} repairs per issue, "
               f"risk ceiling {limits['risk_ceiling']}, failure policy {plan['failure_policy']}; per run "
               f"{per_run['max_duration_seconds'] or 'unknown'} s and {per_run['max_lead_calls'] or 'unknown'} lead calls.",
-              f"Tokens: {plan['budgets']['tokens']['note']}",
+              f"Tokens: {token_note}",
               "Automatic merge: " + (
                   ("requested in the operator's request text." if parse_request(plan["source"]["request"])["merge"] is True
                    else "authorized with --allow-merge when the snapshot was taken (recorded in the local plan).")
@@ -1532,6 +1553,7 @@ def main(argv: list[str] | None = None) -> int:
             need_cfg()
             plan = load_plan(args.state_dir, repository, args.plan)
             if args.preview:
+                _check_schema(plan, None)
                 verify_plan(plan, verify_fresh(plan), checkout=args.target)
                 ready = readiness(cfg, db, plan, gh_json=gh_json)
                 value = ready["approval_digest"]
