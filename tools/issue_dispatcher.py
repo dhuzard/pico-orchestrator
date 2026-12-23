@@ -975,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         q = bsub.add_parser(name, help=text)
         q.add_argument("--issues", required=True, help="comma-separated queue issue numbers, e.g. 101,102,103")
         q.add_argument("--depends", action="append", default=[], help="ISSUE:PREREQUISITE[,...], e.g. 102:101")
-        q.add_argument("--max-repairs", type=int, default=delivery_batch.MAX_REPAIRS)
+        q.add_argument("--max-repairs", type=int, default=delivery_batch.DEFAULT_REPAIRS)
         q.add_argument("--max-hours", type=float, default=6)
         q.add_argument("--risk-ceiling", choices=delivery_batch.CEILINGS, default="medium")
         q.add_argument("--failure-policy", choices=delivery_batch.FAILURE_POLICIES, default="stop")

@@ -64,6 +64,7 @@
           ]
         },
         "execution_profile": {"const": "trio"},
+        "repair_limit": {"type": "integer", "minimum": 0},
         "lead_stop": {
           "description": "Why the lead process stopped without recording an outcome, classified from the lead model's final error. Provider text is never stored.",
           "type": "object",
@@ -557,6 +558,8 @@
                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
                 "description": "The wave this routed task (phase) last ran in. Absent for tasks never declared in a wave."
               },
+              "repairs_used": {"type": "integer", "minimum": 0},
+              "last_repair_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
               "reviewed_epoch": {
                 "type": "integer",
                 "minimum": 0,

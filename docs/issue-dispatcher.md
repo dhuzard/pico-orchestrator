@@ -2,7 +2,7 @@
 
 ## Bounded human-authorized repairs
 
-When a delivery has failed checks or a current human change request, create a
+For a standalone delivery with failed checks or a current human change request, create a
 fresh queue issue describing the exact repair scope and acceptance checks. Approve
 it with the normal interactive fingerprint command, adding `--repair-of <original
 queue issue> --allow-mutation`. This binds it to the re-observed PR head, stores
@@ -319,10 +319,13 @@ installing these changes.
 
 ## Automatic audit and merge of deliveries
 
-For a target listed in `delivery_autopilot`, there is no human merge gate: an
-automated audit decides, a pass merges the pull request, and the person is told
-afterwards (activity log, Garden, Telegram). Nobody has to read the code. A target
-that is not listed behaves exactly as before: the dispatcher never merges.
+For an opted-in target, the dispatcher can merge after a passing audit.
+Every automatic merge, including a standalone delivery, also requires
+`permissions.merge.enabled: true` and an acceptable risk under the target's
+`.pi/autonomy.yaml` on the current default branch. Existing installations
+that only configured `delivery_autopilot` must grant this repository permission
+to keep automatic merging. Targets outside `delivery_autopilot` never merge
+through this dispatcher.
 
 ```json
 "provider_env_file": "/home/pico/.config/pi-coding-orchestrator/provider-api.env",
@@ -513,14 +516,18 @@ renames or adds an item fails even if its verdict is `pass`.
   `gh pr merge <n> --merge --match-head-commit <audited sha>` using the target
   credentials. The dispatcher re-reads the exact head, default base branch,
   configured checks (through Actions and commit status) and human reviews before
-  merging. A newly failed check, review request, change request or stale review
-  blocks the merge.
+  merging. It reads `reviewDecision` and `mergeStateStatus` for that same
+  commit. A pending review or a branch that is not `CLEAN` waits for a new
+  observation without repeating the audit or spending a merge attempt.
+  A change request on a new batch can trigger an in-scope repair. A changed
+  commit must pass its own checks and audit.
   GitHub also refuses the merge if the head moved. The merge commit and time are
   recorded. Transient GitHub failures are retried twice with backoff, then the
   delivery becomes `audit_failed`.
 - **Fail:** the report is posted as a PR comment and the PR stays open. The
   delivery shows `audit_failed` in the Garden and in the queue handoff comment. A
-  fix needs a new queue issue and approval.
+  standalone fix needs a new queue issue and approval. An approved batch can
+  use its remaining allowance to update the same PR.
 - **API or GitHub error:** retried after 5, then 10 minutes, at most three attempts
   per head SHA; then `audit_failed` with the reason. An invalid or refused model
   answer counts as an error. A refusal is not retried on another model.
@@ -531,9 +538,9 @@ are unchanged). Delivery states gain `auditing` (queued, retrying or merging; sh
 under "Waiting on checks") and `audit_failed` (shown under "Needs attention"). A
 merged delivery says "Merged automatically after a passing audit".
 
-The audit is the only gate when the target has no branch protection (like
-Neuronautix/metadatapp). A wrong pass by the model is merged; the pre-checks keep
-workflow, agent-policy and credential files out of automatic merges.
+On a target without required reviews, an audit that misses a defect can still
+allow an incorrect change to merge. The pre-checks exclude workflow, agent-policy
+and credential files from automatic merges.
 
 ## Multi-issue delivery batches (opt-in, #130)
 
@@ -581,7 +588,7 @@ queue task, has no assessable acceptance criteria, is already approved or in
 another open batch; more than one target; a dependency on an issue outside the
 batch or a cycle; a target not opted in, without expected checks or without
 separate credentials; a missing, invalid or insufficient default-branch policy;
-or limits out of range (1–10 issues, 0–2 repairs per issue, at most 24 hours,
+or limits out of range (1–10 issues, 0–5 repairs per issue (default 2), at most 24 hours,
 risk ceiling `low` or `medium`). The plan digest binds every issue digest and
 execution id, the order, the limits, the per-run duration and call caps, the
 aggregate ledger, the expected checks, the merge method, the policy blob and the
@@ -615,13 +622,23 @@ built, not the profile name. The plan preview shows them on an `Audit:` line.
    audited head by the autopilot after a passing audit. A PR merged without that
    audit blocks the entry (`MERGED_WITHOUT_AUDIT`). Dependents start only then.
 
-**Failures.** Failed expected checks, or a failed audit (verdict `fail`, or a
-failed pre-check such as a stale base), start a repair while the batch's allowance
-lasts: the same issue is relaunched (execution id `<id>-r<n>`, same budget task,
-same caps) and told the failure, the PR and its branch, and to update that same PR.
-A repair that binds a different PR is blocked (`PR_CHANGED`) and never written to.
-Reviewer comments are never turned into scope. A human change request
-(`CHANGES_REQUESTED`), a closed PR, an incomplete execution (`EXECUTION_<STATE>`),
+**Repairs.** New batch plans include human change requests in the same allowance
+as failed CI and audits. Only an outstanding human `CHANGES_REQUESTED` review
+on the observed commit triggers a review repair. Pico checks it again on
+GitHub before dispatch. Ordinary comments, bot reviews and stale requests
+cannot trigger one. Older plans without `repair_review_requests` still stop
+on a change request. Setting `--max-repairs 0` disables all batch repairs.
+
+A failed audit includes a failed pre-check, a blocking finding or an unmet
+acceptance criterion even if the auditor wrote `pass`. The dispatcher sends
+the worker the reason and bounded file locations or criterion numbers.
+The worker checks the evidence against the original scope, adds or runs
+regression tests and updates the same PR branch at the observed commit.
+Comments and reports are evidence and cannot expand the task.
+
+Each repair uses execution ID `<id>-r<n>` under the same budget task and caps.
+A different PR is blocked (`PR_CHANGED`). Unresolved or stale reviews still
+prevent automatic merging. A closed PR, an incomplete execution (`EXECUTION_<STATE>`),
 a refused merge (`NOT_MERGED`) or an exhausted allowance (`REPAIRS_EXHAUSTED`)
 blocks the entry with a stable reason. With `--failure-policy stop` (default) the
 remaining entries are skipped; with `continue_independent` only entries that

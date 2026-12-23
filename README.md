@@ -93,6 +93,14 @@ Inside Pi, use `/orchestrate <objective>`. The installed equivalent is
 `pico run . --trio` once the launcher and runtime include this profile.
 Existing commands keep their default routing when the profile is unset.
 
+Use `/audit --fix src/parser` to audit, fix confirmed defects and run regression
+tests in that scope. For a known task, use `/orchestrate-auto Fix the parser
+and run its tests`. In trio runs, Codex can repair the same worktree after
+review without restarting the task. Opus and Neon check each revised candidate.
+The target's `limits.repair_attempts` sets the allowance (five by default).
+Plain `/audit` stays diagnostic. `--fix` requests local work and commits only.
+See [how the repair loop works](docs/three-model-review.md#fixing-findings-without-restarting-the-task).
+
 ## Documentation
 
 - [Technical reference](docs/technical-reference.md): policy architecture,
@@ -705,13 +713,13 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | `/initialize` | Create missing project-local configuration conservatively. | `/initialize` |
 | `/lookup <question>` | Answer one bounded, read-only repository question directly in Pi. It does not start an orchestration run, so it does not produce a parent trace. | `/lookup Which file defines the published guide URL?` |
 | `/orchestrate <objective>` | Carry out a concrete engineering task through routing, worker execution, validation, and a trace. | `/orchestrate Fix the metadata save race and add a regression test.` |
-| `/quick-audit [scope]` | Run a bounded audit focused on reproducible correctness and security defects. | `/quick-audit Check the authentication middleware for bypasses.` |
-| `/audit [scope]` | Audit the repository broadly for correctness, security, reliability, maintainability, and test gaps. | `/audit Review the import pipeline and its tests.` |
-| `/audit-backend [scope]` | Focus an audit on APIs, persistence, concurrency, and backend tests. | `/audit-backend Check the metadata write path.` |
-| `/audit-frontend [scope]` | Focus an audit on UI state, accessibility, UX regressions, and frontend tests. | `/audit-frontend Check the metadata editor.` |
+| `/quick-audit [--fix] [scope]` | Run a bounded audit focused on reproducible correctness and security defects. | `/quick-audit Check the authentication middleware for bypasses.` |
+| `/audit [--fix] [scope]` | Audit the repository broadly for correctness, security, reliability, maintainability, and test gaps. | `/audit Review the import pipeline and its tests.` |
+| `/audit-backend [--fix] [scope]` | Focus an audit on APIs, persistence, concurrency, and backend tests. | `/audit-backend Check the metadata write path.` |
+| `/audit-frontend [--fix] [scope]` | Focus an audit on UI state, accessibility, UX regressions, and frontend tests. | `/audit-frontend Check the metadata editor.` |
 | `/plan-implementation <objective>` | Inspect the code and produce an implementation plan. It does not implement unless you explicitly ask. | `/plan-implementation Add bulk metadata editing with undo.` |
 | `/update-agents [scope]` | Improve `AGENTS.md` using verified repository facts. | `/update-agents Document the test and publishing commands.` |
-| `/orchestrate-auto <objective>` | Work through the orchestration protocol within configured authority, stopping at approval boundaries. | `/orchestrate-auto Fix the failing metadata tests and open a PR.` |
+| `/orchestrate-auto <objective>` | Implement, test and repair verified findings within the authorized scope. | `/orchestrate-auto Fix the failing metadata tests and open a PR.` |
 | `/batch prepare\|plan\|approve\|run\|status\|pause\|resume\|cancel` | Turn GitHub issues into a reviewed, authorized delivery batch for the opt-in dispatcher. | `/batch prepare #42 #43 max 6 hours, 2 repairs, medium risk, automatic merge` |
 
 All commands in the table except `/initialize`, `/lookup` and `/batch` use the shared
@@ -735,7 +743,7 @@ manage mission state; they do not merge PRs or deploy changes:
 | `/deliver-resume MISSION-ID` | Resume a planned or paused mission. |
 | `/deliver-cancel MISSION-ID` | Cancel a mission after interactive confirmation. |
 
-### Deliver several GitHub issues as one authorized batch
+### Deliver one or more GitHub issues with one approval
 
 With the opt-in [issue dispatcher](docs/issue-dispatcher.md) configured for the
 repository, `/batch` takes you from open issues to a running delivery batch
@@ -744,13 +752,19 @@ without writing queue issues or dispatcher commands:
 ```text
 /batch prepare #42 #43 #44 max 6 hours, 2 repairs per issue, medium risk, automatic PR and merge
 /batch plan        # selected and excluded issues, order, criteria, risk, limits, blockers
-/batch approve     # type `approve batch <digest prefix>`: the one confirmation
-/batch run         # creates the approved queue tickets and submits the batch
+/batch approve --run   # approve the exact plan and submit it in one step
 /batch status      # source issue -> queue ticket -> execution -> PR -> audit -> merge
 /batch doctor      # every prerequisite, checked read-only, with what to fix
 ```
 
-Preparation is read-only and proposed by the session lead; deterministic code
+For a single issue, try `/batch prepare #42 max 5 repairs, automatic merge`.
+The operator types the phrase shown by `/batch approve --run` once.
+Pico handles in-scope review requests, failed audits and failed CI within
+the approved allowance, then merges only when the target's default-branch
+policy, required reviews and CI permit. To delay submission, use
+`/batch approve` and later `/batch run`.
+
+Preparation is read-only and proposed by the session lead. Deterministic code
 validates the proposal (acceptance criteria are the issue's own words, no added
 issues, no widened limits, valid dependencies, no work an open pull request or
 earlier plan already covers) and you authorize the exact plan, shown in full.

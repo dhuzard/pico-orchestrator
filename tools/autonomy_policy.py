@@ -13,6 +13,8 @@ The parent orchestrator reads these values from it:
   resumable only with a raised limit, `stopped_reason: LEAD_CALL_LIMIT`).
   `limits.lead_calls_warn_at` (optional) is the call at which the lead is told
   once to converge (default 80% of the limit). Absent means no limit;
+- `limits.repair_attempts`: authorized in-place repair rounds per task after a
+  successful review cycle. An absent policy allows up to five rounds; 0 disables them.
 - `limits.failure_retry_budget` (optional): how many retries a worker step gets
   after the same structured failure before the extension blocks it with
   `REPEATED_INEFFECTIVE_ACTION` (default 2);
@@ -48,7 +50,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schemas" / "autonomy.schema.json"
 RELATIVE_PATH = Path(".pi") / "autonomy.yaml"
-DEFAULTS = {"parallel_tasks": 3, "open_prs": 2, "pr_granularity": "batch", "issue_reference": "refs"}
+DEFAULTS = {"repair_attempts": 5, "parallel_tasks": 3, "open_prs": 2, "pr_granularity": "batch", "issue_reference": "refs"}
 
 
 class AutonomyPolicyError(Exception):
@@ -87,6 +89,7 @@ def limits(worktree: Path) -> dict:
     configured = data.get("limits", {})
     optional = {name: configured[name] for name in ("max_lead_calls", "lead_calls_warn_at", "failure_retry_budget") if name in configured}
     return {"ok": True, "source": str(RELATIVE_PATH), **optional,
+            "repair_attempts": configured["repair_attempts"],
             "parallel_tasks": configured.get("parallel_tasks", DEFAULTS["parallel_tasks"]),
             "open_prs": configured.get("open_prs", DEFAULTS["open_prs"]),
             "pr_granularity": data.get("pr_granularity", DEFAULTS["pr_granularity"]),

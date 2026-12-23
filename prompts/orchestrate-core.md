@@ -26,7 +26,7 @@ GitHub remotes, ask the launcher to rerun with the parent-authorized
 $ARGUMENTS
 </engineering_request>
 
-If the request is empty or has no concrete engineering objective, respond:
+For an empty or vague request respond:
 `Usage: /orchestrate <engineering request>`. Do not inspect, classify, or
 spawn.
 
@@ -96,10 +96,10 @@ phases completed, then dry-run and apply the reviewed publication plan with
 `--parent-run-id` while the parent is active. Its applied run reports
 `parent_linked`; record the child link yourself only when that is false.
 
-The user's objective and target `.pi/autonomy.yaml` govern local mutation.
-An objective that says PICO checked mutation authorization already approves
-repository-local worktrees and commits; do not ask again. It does not
-authorize push, PR, merge, deployment, or target data changes. If mutation
+The objective and `.pi/autonomy.yaml` govern mutation. Explicit local
+authorization or a PICO-checked grant covers worktrees and commits through
+repairs. Do not ask again. It grants no push, PR, merge, deployment or
+target data changes. If mutation
 is needed but not granted, finish `BLOCKED` with
 `MUTATION_AUTHORIZATION_REQUIRED` before routing or launching a worker.
 
@@ -153,18 +153,17 @@ worker or prepare a mutation worktree until routing and preflight succeed.
 
 ## Execution plan
 
-With `execution_profile: trio`, follow the returned steps over default
-route descriptions. Use fresh Codex calls for all heavy work and required
-Codex reviews. After production call `review_packet` with `task_id`,
-`evidence` (diff or analysis, invariants, gaps) and `verification` (tests
-and results). Keep it under 24 KiB and remove secrets and opinions.
-Call `OpusReview` and `GeminiReview` together with only `task_id` and
-`step_id`. Resolve disagreements by testing. Reroute and repeat on changes.
-Stop PARTIAL or BLOCKED on missing reviews or unresolved blockers. Before
-integration or completion record the decision with `orchestration_record`
-(substitute task ID and evidence, summary up to 180 characters).
+In trio use Codex for heavy work. After production call `review_packet`
+with `task_id`, `evidence` (diff, invariants, gaps) and `verification`
+(tests and results). Under 24 KiB, no secrets. Call `OpusReview` and
+`GeminiReview` together with `task_id` and `step_id`. After all reviews,
+verify findings. For in-scope fixes repeat `spawn_subagent` with the same
+`task_id:codex_worker` label and bound path, test, then repeat the packet
+and reviews. Reroute on scope or risk changes. Two clear peers with no
+extra reviewer are recorded automatically. Otherwise record disposition
+before integration via `orchestration_record` (summary up to 180 chars).
 
-`{"action":"event","event":{"kind":"interaction","type":"decision","task_id":"T1","step_id":"review_synthesis","summary":"Both boundary tests passed. No open blockers."}}`
+`{"action":"event","event":{"kind":"interaction","type":"decision","task_id":"T1","step_id":"review_synthesis","summary":"Boundary tests ruled out the reported issue."}}`
 
 Use the successful `route_task` result verbatim. For each ordered step,
 wait for `depends_on`; match `capacity_assignments[step_id]` to the

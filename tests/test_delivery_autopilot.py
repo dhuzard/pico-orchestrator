@@ -1,4 +1,5 @@
 """Automatic delivery audit and merge: opt-in, eligibility, pre-checks, pass rule, retries, idempotence."""
+import base64
 import contextlib
 import hashlib
 import io
@@ -10,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import delivery_autopilot as ap  # noqa: E402
@@ -90,9 +93,20 @@ class FakeGitHub:
         self.check_conclusion = "success"
         self.reviews = []
         self.move_head_after_review = False
+        self.merge_enabled = True
 
     def gh_json(self, args):
         self.calls.append(("json", args))
+        if args[:2] == ["pr", "view"]:
+            return {"headRefOid": self.pr["head"]["sha"], "baseRefName": self.pr["base"]["ref"],
+                    "reviewDecision": "", "mergeStateStatus": "CLEAN"}
+        if args == ["api", f"repos/{REPO}/branches/main"]:
+            return {"commit": {"sha": OTHER}}
+        if args == ["api", f"repos/{REPO}/contents/.pi/autonomy.yaml?ref={OTHER}"]:
+            policy = yaml.safe_load((Path(__file__).resolve().parents[1] / "templates/autonomy.yaml").read_text())
+            policy["permissions"]["merge"]["enabled"] = self.merge_enabled
+            content = base64.b64encode(yaml.safe_dump(policy).encode()).decode()
+            return {"type": "file", "encoding": "base64", "sha": OTHER, "content": content}
         if args == ["api", f"repos/{REPO}/pulls/42"]:
             return json.loads(json.dumps(self.pr))
         if args == ["api", f"repos/{REPO}"]:
@@ -428,7 +442,7 @@ class AuditTest(AutopilotBase):
         self.github.reviews = [{"user": {"login": "reviewer", "type": "User"},
                                 "state": "CHANGES_REQUESTED", "commit_id": HEAD}]
         model = FakeModel(report())
-        self.assertEqual(self.step(model), "passed+merge_refused")
+        self.assertEqual(self.step(model), "passed+waiting")
         self.assertEqual(self.github.merges(), [])
         self.assertEqual(self.github.comments, [])
         self.assertIn("changes_requested", self.rec()["reason"])
@@ -442,11 +456,17 @@ class AuditTest(AutopilotBase):
                 self.github.comments.clear()
                 self.github.pr[field] = requested
                 model = FakeModel(report())
-                self.assertEqual(self.step(model), "passed+merge_refused")
+                self.assertEqual(self.step(model), "passed+waiting")
                 self.assertEqual(self.github.merges(), [])
                 self.assertEqual(self.github.comments, [])
                 self.assertIn("human review is requested", self.rec()["reason"])
                 self.github.pr[field] = []
+
+    def test_repository_can_disable_merging_even_when_the_dispatcher_is_enabled(self):
+        self.github.merge_enabled = False
+        self.assertEqual(self.step(FakeModel(report())), "passed+merge_refused")
+        self.assertEqual(self.github.merges(), [])
+        self.assertIn("merge not granted", self.rec()["reason"])
 
     def test_head_moving_during_final_checks_blocks_merge(self):
         self.github.move_head_after_review = True

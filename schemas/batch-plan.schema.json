@@ -128,6 +128,7 @@
       "additionalProperties": false,
       "properties": {
         "pull_requests": {"const": "one per task"},
+        "repair_review_requests": {"type": "boolean"},
         "merge": {"const": true, "description": "The #130 engine merges every eligible PR; there is no PR-only batch."},
         "source_issue_reference": {"const": "refs", "description": "PRs reference source issues with `Refs #N`; a source issue is never closed by the batch."}
       }
@@ -256,7 +257,7 @@
       "additionalProperties": false,
       "properties": {
         "max_hours": {"type": "number", "exclusiveMinimum": 0, "maximum": 24},
-        "max_repairs_per_issue": {"type": "integer", "minimum": 0, "maximum": 2},
+        "max_repairs_per_issue": {"type": "integer", "minimum": 0, "maximum": 5},
         "risk_ceiling": {"enum": ["low", "medium"]}
       }
     },

@@ -313,6 +313,13 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
     lease = None
     try:
         parent["target_repository"] = github_integration.resolve_target(worktree, explicit_repo)
+        if parent.get("execution_profile") == "trio":
+            import autonomy_policy
+            try:
+                parent["repair_limit"] = autonomy_policy.limits(worktree)["repair_attempts"]
+            except autonomy_policy.AutonomyPolicyError:
+                # A malformed policy cannot authorize extra work. Keep read-only diagnostics available.
+                parent["repair_limit"] = 0
         _checkpoint(parent, reason="run_start", phase="start", worktree=worktree)
         provenance.update_parent_orchestration(repo_root, record["run_id"], parent)
         if owner_id is not None:
@@ -1298,6 +1305,29 @@ def record_event(run_id: str, event: dict, *, owner_id: str | None = None, repo_
         return _record_event_unlocked(run_id, event, repo_root=repo_root)
 
 
+def _repair_round(parent: dict, event: dict) -> None:
+    """Reopen only the producer and its reviews. Activity and usage survive the reset."""
+    phase = _phase(parent, event["phase"])
+    revision = event["revision"]
+    if (parent.get("execution_profile") != "trio" or phase["status"] != "in_progress"
+            or not phase.get("workspace_bound") or not phase.get("route")
+            or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+            or _missing_reviews([phase], "trio")):
+        raise ParentRunError("repair needs a bound, reviewed implementation", error_code="REPAIR_NOT_READY")
+    used = phase.get("repairs_used", 0)
+    if used >= parent.get("repair_limit", 0):
+        raise ParentRunError("in-place repair allowance exhausted", error_code="REPAIRS_EXHAUSTED")
+    if phase.get("last_repair_revision") == revision:
+        raise ParentRunError("the last repair left the candidate unchanged", error_code="REPAIR_NO_PROGRESS")
+    epoch = len(phase.get("escalations") or [])
+    for worker in phase["workers"]:
+        if worker.get("route_epoch", 0) == epoch and worker["step_id"] != "codex_specifier":
+            worker.update(status="not_started", blocker_code=None)
+            worker.pop("auto_recorded", None)
+    phase.pop("reviewed_epoch", None)
+    phase.update(repairs_used=used + 1, last_repair_revision=revision)
+
+
 def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) -> dict:
     if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
         raise ParentRunError("event must have a kind")
@@ -1305,6 +1335,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
     allowed = {
         "phase": {"kind", "phase", "status", "route", "routing", "policy_version", "blocker_code", "escalation_reason",
                   "route_task_result"},
+        "repair_round": {"kind", "phase", "revision"},
         "escalation": {"kind", "phase", "from_route", "to_route", "reason"},
         "worker": {"kind", "phase", "step_id", "only_if_open", "model", "backend", "backend_model", "reasoning_effort", "status", "blocker_code", "installed_backend_version", "required_backend_version"},
         "child": {"kind", "phase", "run_id"},
@@ -1332,6 +1363,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
     }
     required = {
         "phase": {"kind", "phase", "status"},
+        "repair_round": {"kind", "phase", "revision"},
         "escalation": {"kind", "phase", "from_route", "to_route", "reason"},
         "worker": {"kind", "phase", "step_id", "status"},
         "child": {"kind", "phase", "run_id"},
@@ -1362,7 +1394,9 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
     if record["outcome"] != "in_progress":
         raise ParentRunError("parent run is terminal")
     parent = _parent(record)
-    if kind == "escalation":
+    if kind == "repair_round":
+        _repair_round(parent, event)
+    elif kind == "escalation":
         phase = _phase(parent, event["phase"])
         current = (phase.get("escalations") or [{}])[-1].get("to_route") or phase["route"]
         if (phase["status"] in {"completed", "blocked", "failed", "partial"}

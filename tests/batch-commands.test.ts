@@ -160,6 +160,28 @@ test("/batch prepare snapshots read-only, then hands the lead the planning promp
   assert.match(failed.state.notices[0], /TARGET_REPOSITORY_AMBIGUOUS/);
 });
 
+test("/batch approve --run binds submission to one explicit confirmation", async () => {
+  const digest = "ab".repeat(32);
+  const phrase = "approve and run batch " + digest.slice(0, 12);
+  const responses = {
+    "approve:preview": ok({ text: "One task", digest, phrase, blockers: [] }),
+    approve: ok({ plan_id: "plan-1234567890abcdef", state: "running" }),
+  };
+  for (const typed of [phrase, "approve batch " + digest.slice(0, 12)]) {
+    const h = harness(responses, { typed });
+    registerBatchCommands(h.pi, h.run);
+    await h.state.commands.get("batch")!("approve --run", h.ctx);
+    assert.equal(h.state.prompts.length, 1);
+    assert.match(h.state.prompts[0], /immediately submit/);
+    assert.ok(h.calls.every(c => c.args.includes("--run")));
+    assert.equal(h.calls.length, typed === phrase ? 2 : 1);
+    if (typed === phrase) {
+      assert.deepEqual(JSON.parse(h.calls[1].stdin!), { digest, phrase });
+      assert.match(h.state.notices[0], /submitted/);
+    }
+  }
+});
+
 test("/batch approve needs the operator to type the digest phrase in a dialog", async () => {
   const digest = "ab".repeat(32);
   const preview = ok({ text: "Prepared batch plan-1", digest, phrase: `approve batch ${digest.slice(0, 12)}`, blockers: [] });

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -203,6 +204,33 @@ class PlannerBase(BatchBase):
 
 
 class LifecycleTest(PlannerBase):
+    def test_approve_and_run_submits_only_the_plan_confirmed_in_the_dialog(self):
+        plan = self.prepared()
+        args = ["--target", str(self.checkout), "--dispatcher-config", str(self.root / "dispatcher.json"),
+                "--state-dir", str(self.root), "--json", "approve", "--run"]
+        value = planner.readiness(self.cfg, self.db, plan, gh_json=self.world.gh_json)["approval_digest"]
+        self.assertIsNotNone(value)
+        with (patch.object(disp, "load_config", return_value=self.cfg),
+              patch.object(planner, "open_db", return_value=self.db),
+              patch.object(planner, "approve", partial(planner.approve, adapter=self.source)),
+              patch.object(planner, "run", partial(planner.run, adapter=self.source, queue=self.queue,
+                           read_issue=lambda n: self.world.issue_view(self.cfg, n))),
+              contextlib.redirect_stderr(io.StringIO())):
+            for action, expected in (("approve batch", 1), ("approve and run batch", 0)):
+                typed = json.dumps({"digest": value, "phrase": planner.phrase(action, value)}) + "\n"
+                out = io.StringIO()
+                with patch.object(sys, "stdin", io.StringIO(typed)), contextlib.redirect_stdout(out):
+                    result = planner.main([*args, "--dialog-confirmation"])
+                self.assertEqual(result, expected, out.getvalue())
+                if expected:
+                    self.assertEqual(self.queue.created, [])
+                else:
+                    done = json.loads(out.getvalue())
+                    self.assertEqual(done["plan_id"], plan["plan_id"])
+                    self.assertTrue(done["batch_id"])
+                    self.run_until_final(done["batch_id"])
+                    self.assertEqual(len(self.world.merges()), 3)
+
     def test_three_source_issues_become_one_approved_batch_delivered_in_order(self):
         plan = self.prepared()
         self.assertEqual(plan["order"], ["A", "C", "B"])
@@ -504,7 +532,8 @@ class ReadOnlyTest(PlannerBase):
 
     def test_limits_outside_the_engines_range_and_unscannable_pull_requests_fail_closed(self):
         self.refused("LIMIT_INVALID", self.snap, "#42 30 hours")
-        self.refused("LIMIT_INVALID", self.snap, "#42 3 repairs")
+        self.assertEqual(self.snap("#42 5 repairs")["operator"]["limits"]["max_repairs_per_issue"], 5)
+        self.refused("LIMIT_INVALID", self.snap, "#42 6 repairs")
         self.source.prs = [{"number": n, "headRefName": "x", "body": "", "isDraft": False} for n in range(1, 101)]
         self.refused("SOURCE_TOO_MANY", self.snap)
 

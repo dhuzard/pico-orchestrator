@@ -154,7 +154,10 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
         ? "The plan is blocked; see the plan above." : failure(preview)}`.slice(0, 600), "error");
       return;
     }
-    const typed = await ctx.ui.input(`Type '${data.phrase}' to ${action === "approve" ? "authorize this exact batch" : "resume this batch"}`);
+    const submit = action === "approve" && extra.includes("--run");
+    const purpose = submit ? "authorize and immediately submit this exact batch" :
+      action === "approve" ? "authorize this exact batch" : "resume this batch";
+    const typed = await ctx.ui.input(`Type '${data.phrase}' to ${purpose}`);
     if ((typed ?? "").trim() !== data.phrase) {
       ctx.ui.notify(`/batch ${action} cancelled: the confirmation was not typed`, "info");
       return;
@@ -165,7 +168,8 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
       ctx.ui.notify(`/batch ${action} refused: ${failure(result)}`.slice(0, 600), "error");
       return;
     }
-    ctx.ui.notify(action === "approve" ? "Batch approved. Submit it with /batch run." : "Batch resumed.", "info");
+    ctx.ui.notify(submit ? "Batch approved and submitted. Follow it with /batch status." :
+      action === "approve" ? "Batch approved. Submit it with /batch run." : "Batch resumed.", "info");
     show(JSON.stringify(parse(result) ?? {}, null, 2));
   }
 
@@ -176,10 +180,11 @@ export function registerBatchCommands(pi: ExtensionAPI, run: PlannerRunner = run
         const parsed = parseBatchArgs(args);
         if ("error" in parsed) { ctx.ui.notify(parsed.error, "error"); return; }
         const { action, rest } = parsed;
-        // Only `prepare` takes free text. Elsewhere: an optional plan id, and for `run` --materialize-only.
+        // Only prepare takes free text. Keep approval and submission flags action-specific.
         const extra: string[] = [];
         for (const word of action === "prepare" || !rest ? [] : rest.split(/\s+/)) {
           if (/^plan-[0-9a-f]{16}$/.test(word) && !extra.includes("--plan")) extra.push("--plan", word);
+          else if (word === "--run" && action === "approve" && !extra.includes(word)) extra.push(word);
           else if (word === "--materialize-only" && action === "run") extra.push(word);
           else { ctx.ui.notify(`/batch ${action} does not take '${word.slice(0, 60)}'. ${BATCH_USAGE}`, "error"); return; }
         }
