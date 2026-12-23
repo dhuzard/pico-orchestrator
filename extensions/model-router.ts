@@ -141,6 +141,7 @@ function compactContentEnvelope(parsed: RouteTaskEnvelope): RouteTaskEnvelope {
 		return {
 			ok: true,
 			policy_version: parsed.policy_version,
+			execution_profile: parsed.execution_profile,
 			selected_route: parsed.selected_route,
 			execution_plan: parsed.execution_plan,
 			capacity_assignments: parsed.capacity_assignments,
@@ -480,6 +481,15 @@ export default function modelRouterExtension(pi: ExtensionAPI) {
 						};
 					}
 
+					if (parsed.execution_profile === "trio") {
+						const models = (parsed.backend_bindings as Record<string, {capacity_models: Record<string, {model: string}>}>).codex.capacity_models;
+						if (!ctx.model || !ctx.modelRegistry.isUsingOAuth(ctx.model) ||
+							Object.values(models).some(m => m.model !== ctx.model!.provider + "/" + ctx.model!.id)) {
+							return preflightBlocked({ blocker_code: "MODEL_BACKEND_MISMATCH",
+								remediation: "Launch trio with the configured Codex lead and use the Pi ChatGPT subscription login." },
+								availabilityBlockers, routingTelemetry());
+						}
+					}
 					if (!availabilityPreflightEnabled) {
 						resolved = true;
 						break;
@@ -519,7 +529,7 @@ export default function modelRouterExtension(pi: ExtensionAPI) {
 					// Only "this candidate cannot run here" blockers may exclude a
 					// route and re-select. Identity mismatch, an uninitialized launcher
 					// pin, invalid routes, or invalid configuration stop the run.
-					if (REROUTABLE_BLOCKERS.has(preflightResult.blocker_code) && selectedRoute && !unavailableRoutes.includes(selectedRoute)) {
+					if (parsed.execution_profile !== "trio" && REROUTABLE_BLOCKERS.has(preflightResult.blocker_code) && selectedRoute && !unavailableRoutes.includes(selectedRoute)) {
 						unavailableRoutes.push(selectedRoute);
 						continue;
 					}

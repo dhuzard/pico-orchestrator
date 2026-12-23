@@ -59,6 +59,8 @@ class ValidationIssue:
 # ---------------------------------------------------------------------------
 
 ROUTES = frozenset({"CODEX", "CLAUDE", "CLAUDE_CODEX", "CODEX_CLAUDE_CODEX"})
+PROFILE_ENV = "PICO_PROFILE"
+TRIO_REVIEWERS = {"claude": "claude_reviewer", "gemini": "gemini_reviewer"}
 MODEL_RUNTIME_ENV = "PI_ORCHESTRATOR_MODEL_CONFIG"
 
 ORDERED_OVERRIDE_FIELDS = (
@@ -659,6 +661,8 @@ def validate_execution_plan_semantics(plan: dict, issues: list[ValidationIssue],
 
     for i, step in enumerate(steps):
         sid = step["id"]
+        if step["family"] == "gemini" and not step["independent_review"]:
+            issues.append(ValidationIssue(message=f"{context}: Gemini is restricted to independent review"))
         order = step["order"]
         role = step["role"]
         intent = step["intent"]
@@ -2204,6 +2208,66 @@ class PolicyAssets:
     field_info: dict
 
 
+def execution_profile() -> str | None:
+    name = os.environ.get(PROFILE_ENV, "")
+    if name not in ("", "trio"):
+        raise RoutingAssetError(f"unknown {PROFILE_ENV}, expected trio or unset")
+    return name or None
+
+
+def apply_trio_profile(policy: dict, schema: dict) -> dict:
+    """Materialize an operator-selected execution profile on a validated v7 policy.
+
+    Keep the classifier, project floors, assignment rules and all independent
+    Codex steps. Bind a single model per family across tiers. No repository or
+    tool argument can turn on a new provider.
+    """
+    result = copy.deepcopy(policy)
+    config = result.get("trio")
+    tools = {"claude": "OpusReview", "gemini": "GeminiReview"}
+    prefixes = {"codex": "openai-codex/", "claude": "anthropic/", "gemini": "google/"}
+    if not isinstance(config, dict) or set(config) != set(prefixes):
+        raise RoutingAssetError("invalid trio profile")
+    for family, prefix in prefixes.items():
+        spec = config[family]
+        if (not isinstance(spec, dict) or set(spec) != ({"model", "ambiguity_capacity"}
+                | ({"tool"} if family in tools else set()))
+                or spec.get("tool") != tools.get(family)
+                or not isinstance(spec.get("model"), str)
+                or not re.fullmatch(prefix + r"[A-Za-z0-9._-]+", spec["model"])
+                or type(spec.get("ambiguity_capacity")) is not int
+                or not TIER_AMBIGUITY_FLOORS["max"] <= spec["ambiguity_capacity"] <= AMBIGUITY_MAX):
+            raise RoutingAssetError(f"invalid trio binding for {family}")
+        if family in tools:
+            result["execution_backends"][family] = {"tool": spec["tool"], "model_profile_ref": family}
+        result["model_profiles"][family] = {
+            "family": family, "reasoning_efforts": ["high"] if family in tools else ["low", "medium", "high"],
+            "context_strategies": ["focused"] if family in tools else ["focused", "full"],
+            "capacity_models": {tier: {"model": spec["model"], "context_window_tier": "extended",
+                                       "ambiguity_capacity": spec["ambiguity_capacity"]}
+                                for tier in CAPACITY_TIER_ORDER},
+        }
+    for route in result["execution"].values():
+        for plan in route["primary_intents"].values():
+            steps = plan["steps"]
+            producer = next(s for s in steps if s["role"] == "worker")
+            old = producer["id"]
+            producer.update(family="codex", id="codex_worker")
+            for step in steps:
+                step["depends_on"] = [producer["id"] if dep == old else dep for dep in step["depends_on"]]
+            for family, step_id in TRIO_REVIEWERS.items():
+                steps.append({"id": step_id, "order": len(steps) + 1, "role": "reviewer", "family": family,
+                              "intent": "review", "capacity_tier": "high", "reasoning_effort": "high",
+                              "context_strategy": "focused", "fresh_context": True, "mutation_permission": "forbidden",
+                              "depends_on": [*producer["depends_on"], producer["id"]], "independent_review": True})
+            plan["independent_review_required"] = True
+            errors = validate_execution_plan(plan, schema, label="trio")
+            if errors:
+                raise RoutingAssetError("; ".join(str(error) for error in errors))
+    result["execution_profile"] = "trio"
+    return result
+
+
 def load_policy_assets(repo_root: Path, model_config_path: Path | None = None) -> PolicyAssets:
     """Load and structurally validate the task/project/delegation schemas,
     top-level routing policy, nested delegation policy, and every embedded
@@ -2281,6 +2345,10 @@ def load_policy_assets(repo_root: Path, model_config_path: Path | None = None) -
         joined = "; ".join(str(i) for i in issues)
         raise RoutingAssetError(f"routing/delegation policy assets are structurally invalid: {joined}")
 
+    if execution_profile() == "trio":
+        policy = apply_trio_profile(policy, execution_plan_schema)
+        load_backend_compatibility(repo_root, model_config=model_config, effective_policy=policy)
+
     return PolicyAssets(
         repo_root=repo_root,
         task_schema=task_schema,
@@ -2343,6 +2411,8 @@ def resolve_route(
             raise ValueError(f"unknown unavailable route {route!r}")
         if route not in observed_unavailable:
             observed_unavailable += (route,)
+    if observed_unavailable and policy.get("execution_profile") == "trio":
+        raise NoAvailableRouteError((), observed_unavailable)
     base_matched = match_routes(task, policy)
     base_route = select_route(base_matched, policy)
 
@@ -2407,6 +2477,10 @@ def validate_route_task_result(result: Any, assets: PolicyAssets) -> list[Valida
                      "belongs only in provenance run records"),
         ))
 
+    if result.get("execution_profile") != assets.policy.get("execution_profile"):
+        issues.append(ValidationIssue(path="result.execution_profile", message="operator profile mismatch"))
+    if assets.policy.get("execution_profile") and "route_availability" in result:
+        issues.append(ValidationIssue(path="result.route_availability", message="trio cannot drop a backend"))
     if result.get("policy_version") != assets.policy.get("version"):
         issues.append(ValidationIssue(
             path="result.policy_version",
@@ -2596,6 +2670,8 @@ def build_result(
         "backend_bindings": backend_bindings,
         "project_constraints": project_routing or {},
     }
+    if "execution_profile" in policy:
+        result["execution_profile"] = policy["execution_profile"]
     if resolution.route_availability is not None:
         result["route_availability"] = resolution.route_availability
     return result

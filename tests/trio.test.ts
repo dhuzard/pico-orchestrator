@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import lifecycle from "../extensions/orchestration-lifecycle.ts";
+import router from "../extensions/model-router.ts";
+import { makePacket, runPeerReview, type PeerPlan } from "../extensions/peer-review.ts";
+
+const root = join(import.meta.dirname, "..");
+const astra = "openai-codex/gpt-6.3-astra";
+const opus = "claude-opus-5-6";
+const neon = "gemini-4-neon-high";
+const answer = { verdict: "clear", coverage: "Checked both branches", findings: [] };
+const result = { status: "SUCCESS", response: JSON.stringify(answer), num_turns: 1,
+  usage: { input_tokens: 45, output_tokens: 12, total_tokens: 57 } };
+const init = { event: "init", init: { model: neon, permission_mode: "request-review" } };
+function executable(dir: string, name: string, body: string) {
+  const path = join(dir, name);
+  writeFileSync(path, "#!/usr/bin/env python3\nimport os, sys, json\n" + body + "\n", { mode: 0o755 });
+  return path;
+}
+
+for (const mutate of [false, true]) test(
+  "launcher, router and lifecycle require two fresh reviews before " + (mutate ? "integration" : "completion"),
+  async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "trio-test-")));
+  const home = join(dir, "home"), target = join(dir, "target"), state = join(dir, "state");
+  mkdirSync(home);
+  const old = { ...process.env };
+  t.after(() => {
+    for (const k in process.env) if (!(k in old)) delete process.env[k];
+    Object.assign(process.env, old);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const env = process.env;
+  Object.assign(env, { HOME: home, PI_CODING_AGENT_DIR: join(home, "agent"), PATH: dir + ":" + old.PATH,
+    PI_ORCHESTRATOR_STATE_DIR: state, ANTHROPIC_API_KEY: "not-forwarded", GEMINI_API_KEY: "not-forwarded",
+    GH_TOKEN: "not-forwarded" });
+  delete env.PI_TARGET_REPOSITORY;
+  delete env.PI_ORCHESTRATOR_MODEL_CONFIG;
+  execFileSync("git", ["init", "-q", target]);
+  execFileSync("git", ["-C", target, "-c", "user.name=Pico", "-c", "user.email=pico@example.org",
+    "commit", "-q", "--allow-empty", "-m", "fixture"]);
+  execFileSync("git", ["-C", target, "remote", "add", "origin", "git@github.com:Examplecorp/examplelab.git"]);
+  const launcher = [join(root, "scripts/run-local.sh"), target, "--trio"];
+  executable(dir, "pi", "print(json.dumps([sys.argv[1:], os.environ['PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY'], os.environ['PI_ORCHESTRATOR_AGY_IDENTITY'], os.environ['PICO_PROFILE']]))");
+  const check = [
+    "assert not any(k in os.environ for k in ('GH_TOKEN','GEMINI_API_KEY','ANTHROPIC_API_KEY'))",
+    "assert not os.path.exists('.git') and os.path.basename(os.getcwd()).startswith('pico-review-')",
+    "assert 'diff evidence' not in str(sys.argv)",
+    "assert '--disable-slash-commands' in sys.argv and '--dangerously-skip-permissions' not in sys.argv",
+    "body = sys.stdin.read()",
+    "assert 'diff evidence' in body and 'one branch' in body and 'both branches' not in body",
+  ].join("\n");
+  executable(dir, "claude", [
+    "if sys.argv[1] == '--version': print('2.1.354 (Claude Code)'); sys.exit(0)",
+    "if sys.argv[1] == 'auth': print(json.dumps(dict(loggedIn=True, authMethod='claude.ai'))); sys.exit(0)",
+    check, "assert sys.argv[sys.argv.index('--model')+1]=='claude-opus-5-6'",
+    "assert sys.argv[sys.argv.index('--tools')+1]=='' and '--strict-mcp-config' in sys.argv",
+    "assert 'counterexamples' in body",
+    "print(json.dumps(dict(type='result', is_error=False, subtype='success', num_turns=1, modelUsage={'claude-opus-5-6':{}}, usage={'input_tokens':22}, result=" + JSON.stringify(JSON.stringify(answer)) + ")))",
+  ].join("\n"));
+  executable(dir, "agy", [
+    "if sys.argv[1]=='models': print('gemini-4-neon-high  Gemini Neon (High)'); sys.exit(0)",
+    check, "assert sys.argv[sys.argv.index('--mode')+1]=='plan' and sys.argv[sys.argv.index('--model')+1]=='gemini-4-neon-high'",
+    "assert '--sandbox' in sys.argv and 'verdict' in json.loads(sys.argv[sys.argv.index('--json-schema')+1])['required']",
+    "assert 'interfaces' in json.loads(body)['message']['content']",
+    "print(" + JSON.stringify(JSON.stringify(init)) + ")",
+    "print(" + JSON.stringify(JSON.stringify({ event: "result", result })) + ")",
+  ].join("\n"));
+  assert.notEqual(spawnSync("bash", [...launcher, "--", "--model", "wrong"]).status, 0);
+  const [argv, claudePin, agyPin, profile] = JSON.parse(execFileSync("bash", launcher, { encoding: "utf8" }));
+  assert.equal(argv[argv.indexOf("--model") + 1], astra);
+  assert.equal(profile, "trio");
+  Object.assign(env, { PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY: claudePin, PI_ORCHESTRATOR_AGY_IDENTITY: agyPin, PICO_PROFILE: profile });
+  const hooks = new Map<string, (...args: any[]) => any>(), tools = new Map<string, any>();
+  const pi = {
+    on(name: string, handler: (...args: any[]) => any) { hooks.set(name, handler); },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    getActiveTools() { return [...tools.keys(), "spawn_subagent"]; },
+  } as unknown as ExtensionAPI;
+  lifecycle(pi);
+  router(pi);
+  const ctx = { cwd: target, ui: { notify() {} }, model: { provider: "openai-codex", id: "gpt-6.3-astra" },
+    modelRegistry: { isUsingOAuth: () => true } };
+  const hook = (name: string, e: any) => hooks.get(name)!(e, ctx);
+  const call = (name: string, id: string, input: any) => hook("tool_call", { toolName: name, toolCallId: id, input });
+  const report = (name: string, id: string, outcome: any) => hook("tool_result", { toolName: name, toolCallId: id, ...outcome });
+  const exec = (name: string, id: string, input: any) => tools.get(name).execute(id, input, undefined, undefined, ctx);
+  const record = (input: any) => exec("orchestration_record", "record", input);
+  const task_id = "T1";
+  const args = { classified_task: { id: task_id, goal: "Explain one branch", task_type: "review", ambiguity: 2,
+    failure_cost: "low", semantic_correctness: "normal", implementation_scope: "small", implementation_required: false,
+    dependencies: [], acceptance_criteria: ["Check the result"], files_or_areas: ["app.py"],
+    cross_layer: false, behavior_preservation: "not_required", diagnosis_required: false, assumptions_must_be_explicit: false,
+    many_routine_decisions: false, production_feature: false, security_sensitive: false, destructive_operation: false } };
+  if (mutate) Object.assign(args.classified_task, {
+    goal: "Add one branch", task_type: "plumbing", behavior_preservation: "preferred",
+    implementation_required: true, many_routine_decisions: true,
+  });
+  const gemini = { task_id, step_id: "gemini_reviewer" }, claude = { task_id, step_id: "claude_reviewer" };
+  assert.ok((await call("GeminiReview", "x", gemini)).block);
+  await hook("before_agent_start", { prompt: "PI_ORCHESTRATION_RUN_V1" });
+  const started = (await record({ action: "status" })).details;
+  assert.equal(started.ok, true, JSON.stringify(started));
+  ctx.modelRegistry.isUsingOAuth = () => false;
+  assert.equal((await exec("route_task", "bad", args)).details.blocker_code, "MODEL_BACKEND_MISMATCH");
+  ctx.modelRegistry.isUsingOAuth = () => true;
+  await call("route_task", "route", args);
+  const route = await exec("route_task", "route", args);
+  assert.equal(route.details.ok, true, JSON.stringify(route.details));
+  const ready = await report("route_task", "route", route);
+  assert.match(JSON.stringify(ready), /preflight READY/);
+  assert.equal((await call("GeminiReview", "early", gemini)).block, true);
+  assert.equal((await call("ClaudeWorker", "bypass", { prompt: "[pico-task T1:claude_reviewer] review" })).block, true);
+  const producer = { label: "T1:codex_worker", task: "check changes", model: astra };
+  const candidate = mutate ? join(dir, "worker") : target;
+  const integrate = { action: "integrate_begin", wave_id: "auto", path: join(dir, "integration") };
+  if (mutate) {
+    assert.equal(route.details.result.selected_route, "CLAUDE");
+    assert.equal((await call("spawn_subagent", "unbound", producer)).block, true);
+    for (const path of [candidate, integrate.path])
+      execFileSync("git", ["-C", target, "worktree", "add", "-q", "--detach", path]);
+    const bind = { action: "bind_workspace", task_id, step_id: "codex_worker", path: candidate };
+    assert.equal((await record({ ...bind, step_id: "gemini_reviewer" })).details.ok, false);
+    assert.equal((await record(bind)).details.ok, true);
+    producer.task += " in " + candidate;
+  }
+  ctx.modelRegistry.isUsingOAuth = () => false;
+  assert.equal((await call("spawn_subagent", "changed", producer)).block, true);
+  ctx.modelRegistry.isUsingOAuth = () => true;
+  assert.equal(await call("spawn_subagent", "timeout", producer), undefined);
+  const timeout = await report("spawn_subagent", "timeout", { details: { subagent_id: "old", model: astra },
+    content: [{ type: "text", text: "subagent_id: old\n[hard timeout - session summarized] incomplete" }] });
+  assert.equal(timeout.isError, true);
+  assert.equal((await exec("review_packet", "tooSoon", { task_id, evidence: "x", verification: "y" })).details.ok, false);
+  assert.equal(await call("spawn_subagent", "producer", producer), undefined);
+  if (mutate) {
+    writeFileSync(join(candidate, "app.py"), "x = 1\n");
+    execFileSync("git", ["-C", candidate, "add", "app.py"]);
+    execFileSync("git", ["-C", candidate, "-c", "user.name=Pico", "-c", "user.email=pico@example.org",
+      "commit", "-q", "-m", "candidate"]);
+  }
+  await report("spawn_subagent", "producer", { details: { subagent_id: "codex1", model: astra }, content: [{ type: "text", text: "done" }] });
+  assert.match((await call("GeminiReview", "nopacket", gemini)).reason, /REVIEW_PACKET_REQUIRED/);
+  const input = { task_id, evidence: "diff evidence", verification: "1 test passed" };
+  assert.equal((await exec("review_packet", "packet", input)).details.ok, true);
+  assert.equal((await exec("review_packet", "dup", input)).details.ok, false);
+  const complete = { action: "event", event: { kind: "phase", phase: task_id, status: "completed" } };
+  const decision = { action: "event", event: { kind: "interaction", type: "decision", task_id,
+    step_id: "review_synthesis", summary: "Both checks covered the inputs. Local test passed." } };
+  assert.equal((await record(decision)).details.ok, false);
+  const reviews = [["OpusReview", claude], ["GeminiReview", gemini]] as const;
+  const outcomes = await Promise.all(reviews.map(async ([name, params]) => {
+    assert.equal(await call(name, name, params), undefined);
+    const out = await exec(name, name, params);
+    assert.equal(out.isError, false, JSON.stringify(out));
+    await report(name, name, out);
+    return out;
+  }));
+  assert.equal(outcomes[0].details.packet_digest, outcomes[1].details.packet_digest);
+  assert.equal((await call("GeminiReview", "duplicate", gemini)).block, true);
+  assert.equal((await record(complete)).details.ok, false);
+  if (mutate) assert.match((await record(integrate)).content[0].text, /PARENT_REVIEW_MISSING/);
+  assert.equal((await record(decision)).details.ok, true);
+  writeFileSync(join(candidate, "drift"), "later revision");
+  assert.match((await record(mutate ? integrate : complete)).content[0].text, /REVIEW_STALE/);
+  rmSync(join(candidate, "drift"));
+  if (mutate) {
+    const begin = await record(integrate);
+    assert.equal(begin.details.ok, true, JSON.stringify(begin));
+    const commit = execFileSync("git", ["-C", candidate, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    execFileSync("git", ["-C", integrate.path, "merge", "--ff-only", commit]);
+    const end = await record({ action: "integrate_end", wave_id: "auto" });
+    assert.equal(end.details.ok, true, JSON.stringify(end));
+    assert.equal(readFileSync(join(integrate.path, "app.py"), "utf8"), "x = 1\n");
+  }
+  assert.equal((await record(complete)).details.ok, true);
+  const finished = await record({ action: "finish", status: "COMPLETED" });
+  assert.equal(finished.details.ok, true, JSON.stringify(finished));
+  const raw = readFileSync(join(state, "runs", started.run_id + ".json"), "utf8");
+  const parent = JSON.parse(raw).parent_orchestration;
+  assert.equal(parent.execution_profile, "trio");
+  assert.equal(parent.context.worker_usage["antigravity-cli"].total_tokens, 57);
+  assert.equal(parent.context.worker_usage["claude-code"].input_tokens, 22);
+  assert.equal(parent.phases[0].workers.length, 3);
+  assert.equal(parent.phases[0].reviewed_epoch, 0);
+  assert.ok(!raw.includes("diff evidence"));
+});
+
+test("bounded review packets and a failing CLI never imply approval", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "trio-blocked-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => makePacket({}, "é".repeat(15000), "passed", dir, "rev"));
+  assert.throws(() => makePacket({}, '{"password":"verysecretpassword"}', "passed", dir, "rev"));
+  assert.throws(() => makePacket({}, "Bearer aaaaaaaaaaaaaaaaaaaa", "passed", dir, "rev"));
+  const packet = makePacket({}, "diff", "tests", dir, "rev");
+  const plan: PeerPlan = { tool: "GeminiReview", phase: "t", taskId: "t", stepId: "gemini_reviewer",
+    canonical: "google/" + neon, backendModel: neon, packet, effort: "high", executable: join(dir, "agy") };
+  for (const [body, code] of [
+    ["print('bad json')", "REVIEW_INVALID"],
+    ["print('quota exhausted',file=sys.stderr);sys.exit(1)", "MODEL_QUOTA_EXCEEDED"],
+    ["print('{}')", "MODEL_BACKEND_MISMATCH"],
+    ["import time; time.sleep(20)", "WORKER_TIMEOUT"],
+  ]) {
+    executable(dir, "agy", body);
+    const outcome = await runPeerReview(plan, new AbortController().signal, code === "WORKER_TIMEOUT" ? 50 : 5000);
+    assert.equal(outcome.details.blocker_code, code);
+    assert.equal(outcome.isError, true);
+  }
+  for (const [status, response, tool] of [["WAITING", answer, false], ["SUCCESS", {}, false],
+    ["SUCCESS", { ...answer, verdict: "insufficient" }, false], ["SUCCESS", answer, true]]) {
+    const events = [init, ...(tool ? [{ event: "step_update", step_update: { step_type: "tool" } }] : []),
+      { event: "result", result: { ...result, status, response: JSON.stringify(response) } }];
+    executable(dir, "agy", "print(" + JSON.stringify(events.map(e => JSON.stringify(e)).join("\n")) + ")");
+    assert.equal((await runPeerReview(plan, new AbortController().signal)).isError, true);
+  }
+  const finding = { category: "TEST_GAP", location: "parser:15", evidence: "Only positive values",
+    check: "Assert behavior at zero" };
+  const reviewed = { verdict: "findings", coverage: "Boundary tests", findings: [finding] };
+  const events = [init, { event: "result", result: { ...result, response: JSON.stringify(reviewed) } }];
+  executable(dir, "agy", "print(" + JSON.stringify(events.map(e => JSON.stringify(e)).join("\n")) + ")");
+  const found = await runPeerReview(plan, new AbortController().signal);
+  assert.equal(found.isError, false);
+  assert.deepEqual(JSON.parse(found.content[0].text), reviewed);
+  const controller = new AbortController();
+  controller.abort();
+  assert.equal((await runPeerReview(plan, controller.signal)).details.error, "WORKER_ABORTED");
+  const claude = executable(dir, "claude", "print(json.dumps(dict(type='result', subtype='success', is_error=False, num_turns=1, modelUsage={'another':{}}, result='{}')))");
+  const mismatch = await runPeerReview({ ...plan, tool: "OpusReview", backendModel: opus, executable: claude },
+    new AbortController().signal);
+  assert.equal(mismatch.details.blocker_code, "MODEL_BACKEND_MISMATCH");
+});

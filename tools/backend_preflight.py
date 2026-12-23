@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import routing_engine as engine
 import claude_backend
+import pico_trio as trio
 
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\b|$)")
 
@@ -136,6 +137,17 @@ def preflight(route: dict, available_tools: list[str], *, executable: str | None
             return _blocked("MODEL_BACKEND_UNAVAILABLE", step, model, required_tool=tool)
         evidence = {"step_id": step["id"], "backend": family, "tool": tool,
                     "model": model, "model_access": "unverified"}
+        if family == "gemini":
+            try:
+                expected = json.loads(os.environ.get(trio.PIN_ENV, "null"))
+                if not isinstance(expected, dict):
+                    return _blocked("BACKEND_IDENTITY_UNINITIALIZED", step, model)
+                actual = trio.agy_identity()
+                if actual != expected:
+                    return _blocked("MODEL_BACKEND_MISMATCH", step, model)
+                evidence.update(actual, backend_model=model.split("/", 1)[1])
+            except (OSError, ValueError):
+                return _blocked("MODEL_BACKEND_UNAVAILABLE", step, model, required_tool="agy")
         if family == "claude":
             backend_model = rules["claude_code_model_ids"].get(model)
             if backend_model is None:
@@ -193,11 +205,14 @@ def preflight(route: dict, available_tools: list[str], *, executable: str | None
                                     required_backend_version=f">={sandbox_text}",
                                     requirement="worker_sandbox")
             try:
-                auth_result = run([binary, "auth", "status", "--json"])
-                auth = json.loads(auth_result.stdout) if auth_result.returncode == 0 else {}
-            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                if route.get("execution_profile") == "trio":
+                    auth = {"loggedIn": trio.claude_subscription(binary)}
+                else:
+                    auth_result = run([binary, "auth", "status", "--json"])
+                    auth = json.loads(auth_result.stdout) if auth_result.returncode == 0 else {}
+            except (OSError, subprocess.SubprocessError, ValueError):
                 auth = {}
-            if auth.get("loggedIn") is not True:
+            if not isinstance(auth, dict) or auth.get("loggedIn") is not True:
                 return _blocked("MODEL_AUTH_UNAVAILABLE", step, model,
                                 installed_backend_version=installed_text)
             evidence["authentication"] = "available"
@@ -211,7 +226,14 @@ def main() -> int:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise TypeError("payload must be an object")
-        if payload.get("verify_backend"):
+        if payload.get("verify_backend") == "gemini":
+            try:
+                actual = trio.agy_identity()
+                ok = actual == payload["backend_identity"] == json.loads(os.environ[trio.PIN_ENV])
+            except (KeyError, OSError, ValueError):
+                ok = False
+            result = {"ok": ok, "blocker_code": None if ok else "MODEL_BACKEND_MISMATCH"}
+        elif payload.get("verify_backend"):
             expected = payload["backend_identity"]
             if not isinstance(expected, dict) or not all(key in expected for key in IDENTITY_KEYS):
                 raise TypeError("backend_identity must be a preflighted identity")

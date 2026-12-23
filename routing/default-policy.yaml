@@ -78,6 +78,15 @@ model_profiles:
         model: anthropic/claude-opus-5-5
         context_window_tier: extended
 
+# Operator opt-in only (PICO_PROFILE=trio). Classify and apply all risk
+# floors as usual, then use Codex for every producer and keep existing
+# specifier/reviewer steps. Both additional reviews depend on the producer.
+# Ambiguity ceilings are provisional policy judgements, not benchmark scores.
+trio:
+  codex: {model: openai-codex/gpt-6.3-astra, ambiguity_capacity: 10}
+  claude: {model: anthropic/claude-opus-5-6, ambiguity_capacity: 9, tool: OpusReview}
+  gemini: {model: google/gemini-4-neon-high, ambiguity_capacity: 9, tool: GeminiReview}
+
 # Post-route capacity assignment: an ordered list of graduated rules. For
 # each authored plan step the first rule whose `step_match` selects the step
 # and whose `match` guard holds wins; otherwise the authored tier is kept.

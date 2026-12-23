@@ -15,6 +15,6 @@ if (!process.env.PICO_TEST_STATE_ROOT) {
   process.env.XDG_STATE_HOME = join(root, "xdg-state");
   process.env.XDG_CONFIG_HOME = join(root, "xdg-config");
   for (const name of ["PI_ORCHESTRATOR_STATE_DIR", "PICO_DISPATCHER_CONFIG", "PICO_AGGREGATE_BUDGET_LEDGER",
-    "PICO_PROVIDER_BUDGET_CONFIG"]) delete process.env[name];
+    "PICO_PROFILE", "PI_ORCHESTRATOR_AGY_IDENTITY", "PICO_PROVIDER_BUDGET_CONFIG"]) delete process.env[name];
   process.on("exit", () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
 }

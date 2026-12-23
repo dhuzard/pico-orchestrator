@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type TObject, type TSchema } from "typebox";
+import { isPeer, makePacket, PEERS, peerBackend, runPeerReview, type Packet, type PeerPlan } from "./peer-review.ts";
 import { classifyClaudeInvocationError, resolveClaudeBackendModel } from "./claude-backend-adapter.ts";
 import { detectWorkerSandbox, inGitDirectory, runClaudeWorker, WorkerConfigError, workerSandboxConfig } from "./claude-worker.ts";
 import type { ClaudeWorkerOutcome, ClaudeWorkerPlan, SandboxProbe, WorkerSandboxConfig } from "./claude-worker.ts";
@@ -39,7 +40,7 @@ const OWNER_ENV = "PI_ORCHESTRATION_LEASE_OWNER";
 const HARMLESS_REFUSALS = new Set(["PARENT_WORKER_RECODE_REPEATED", "PARENT_WORKER_OVERRIDE_LIMIT"]);
 /** Also harmless, but only for a worker the extension itself recorded: the lead restating it the old way. */
 const RESTATEMENT_REFUSALS = new Set(["PARENT_EVENT_CONFLICT", "PARENT_WORKER_TRANSITION_INVALID"]);
-const WORKER_TOOLS = new Set(["AskClaude", "ClaudeWorker", "spawn_subagent", "message_subagent"]);
+const WORKER_TOOLS = new Set([...PEERS.keys(), "AskClaude", "ClaudeWorker", "spawn_subagent", "message_subagent"]);
 const CLAUDE_TOOLS = new Set(["AskClaude", "ClaudeWorker"]);
 function withoutAutomaticMarks(event: Json): Json {
   const { only_if_open: _a, auto_recorded: _b, ...rest } = event;
@@ -345,12 +346,14 @@ function assignedModel(route: Json, step: Json): string | null {
 
 /** One routed step the parent may launch a worker for. */
 export type StepApproval = { id: string; family: string; model: string | null; effort: string | null;
-  mode: "read" | "full" };
+  mode: "read" | "full"; dependencies?: string[]; backend?: Json };
 /** Per-task approval created by a successful route_task + preflight; replaced only by re-routing that task. */
 export type RouteApproval = { taskId: string; route: string; phase: string; worktreeReady: boolean;
   taskType: string | null; claudeBackend: Json | null; steps: Map<string, StepApproval>;
   /** The complete route_task result, re-validated by the post-diff path-floor check at integrate_begin. */
-  result: Json };
+  result: Json;
+  trio?: { done: Set<string>; packet?: Packet; decided: boolean; integrated?: boolean };
+};
 export type Attribution = { taskId: string; stepId: string };
 /** A ClaudeWorker run resolved by the guard from the task's route approval. */
 type WorkerPlan = ClaudeWorkerPlan & { taskId: string; stepId: string; phase: string; canonical: string };
@@ -406,6 +409,8 @@ export function classifyLeadStop(errorMessage: unknown, now: number): LeadStop |
  * `[pico-task <task_id>:<step_id>]`.
  */
 export function workerAttribution(toolName: string, input: Record<string, unknown>): Attribution | null {
+  if (isPeer(toolName) && typeof input.task_id === "string" && typeof input.step_id === "string")
+    return { taskId: input.task_id, stepId: input.step_id };
   const match = toolName === "spawn_subagent" && typeof input.label === "string" ? LABEL_TAG.exec(input.label.trim())
     : CLAUDE_TOOLS.has(toolName) && typeof input.prompt === "string" ? PROMPT_TAG.exec(input.prompt) : null;
   return match ? { taskId: match[1], stepId: match[2] } : null;
@@ -553,6 +558,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   const inFlight = new Map<string, { taskId: string | null; stepId: string | null; tool: string; phase?: string }>();
   // toolCallId -> ClaudeWorker run the guard resolved; consumed by the tool's execute.
   const workerPlans = new Map<string, WorkerPlan>();
+  const peerPlans = new Map<string, PeerPlan>();
+  const trioMode = process.env.PICO_PROFILE === "trio";
   // The run's worker sandbox posture and repository allowlist, resolved and recorded at run start or resume.
   let workerSandbox: WorkerSandboxConfig | null = null;
   // Latched for the rest of the run once a worker call's parent-checkout check found drift or could not verify.
@@ -780,7 +787,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   function resetRunState(): void {
     runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
     approvals.clear(); pendingRoutes.clear(); workspaces.clear(); snapshots.clear();
-    subagentTasks.clear(); inFlight.clear(); claudeCalls.clear(); workerPlans.clear();
+    subagentTasks.clear(); inFlight.clear(); claudeCalls.clear(); workerPlans.clear(); peerPlans.clear();
     scopeLatch = null; scopeBlockedPhases.clear(); activeWave = null; integrating = null; implicitOpen.clear(); routeEpochs.clear(); implicitEpoch.clear(); autoWorkers.clear(); lastPhase = "routing";
     currentTurn = null; messageStarts.clear(); leadLimit = null; leadStop = null; failureBudget = null; workerSandbox = null;
     batchStart = 0; batchPeak = 0;
@@ -1194,8 +1201,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         : approvals.size === 1 ? [...approvals.values()][0] : null;
       return { approval, step: tag && approval ? approval.steps.get(tag.stepId) ?? null : null };
     }
-    const family = CLAUDE_TOOLS.has(toolName) ? "claude" : "codex";
+    const family = isPeer(toolName) ? PEERS.get(toolName) : CLAUDE_TOOLS.has(toolName) ? "claude" : "codex";
     const tag = workerAttribution(toolName, input);
+    if (!tag && (isPeer(toolName) || trioMode))
+      return { block: "WORKER_TASK_UNATTRIBUTED: name the routed task and step explicitly" };
     const convention = CLAUDE_TOOLS.has(toolName) ? "start the prompt with [pico-task <task_id>:<step_id>]"
       : "pass label \"<task_id>:<step_id>\"";
     // ClaudeWorker has no implicit single-task fallback: it always names its step.
@@ -1232,6 +1241,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
    * Pi conversation, or continue a subagent from another repository.
    */
   async function guardOutsideRun(call: { toolName: string; input: Record<string, unknown> }, cwd: string): Promise<Guard> {
+    if (isPeer(call.toolName)) return { block: true, reason: "WORKER_TASK_UNROUTED: review needs an active trio run" };
     if (call.toolName === "ClaudeWorker") {
       return { block: true, reason: "WORKER_TASK_UNROUTED: ClaudeWorker runs only for a routed Claude step of an active /orchestrate run" };
     }
@@ -1517,7 +1527,38 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if ("block" in resolved) return { block: true, reason: resolved.block };
       const { approval, step } = resolved;
       const taskId = approval?.taskId ?? null;
-      if (approval && step && floorRerouted.has(approval.taskId)) {
+      let peer: PeerPlan | undefined;
+      if (trioMode || isPeer(call.toolName)) {
+        if (!approval?.trio || !step || !step.model || !step.effort || !step.backend ||
+            step.backend.tool !== call.toolName || !targetCwd) {
+          return { block: true, reason: "MODEL_BACKEND_MISMATCH: use the routed trio tool for a fresh step" };
+        }
+        if (!ctx.model || !ctx.modelRegistry.isUsingOAuth(ctx.model) ||
+            approval.steps.get("codex_worker")?.model !== ctx.model.provider + "/" + ctx.model.id)
+          return { block: true, reason: "MODEL_BACKEND_MISMATCH: restore the routed Codex lead and login" };
+        const state = approval.trio;
+        if (step.dependencies?.some(id => !state.done.has(id)))
+          return { block: true, reason: "PARENT_ROUTE_STEPS_REQUIRED: complete dependencies before " + step.id };
+        if (state.done.has(step.id))
+          return { block: true, reason: "REVIEW_ALREADY_RUN: route the revised candidate again before retrying" };
+        if (isPeer(call.toolName)) {
+          if (!state.packet || step.mode !== "read")
+            return { block: true, reason: "REVIEW_PACKET_REQUIRED: call review_packet after production" };
+          const backend = step.backend;
+          if (typeof backend.backend_model !== "string" || typeof backend.backend_executable !== "string")
+            return { block: true, reason: "MODEL_BACKEND_MISMATCH: missing review executable" };
+          const identity = step.family === "gemini" ? {
+            backend_executable: backend.backend_executable, backend_device: backend.backend_device,
+            backend_inode: backend.backend_inode, backend_mtime_ns: backend.backend_mtime_ns, backend_size: backend.backend_size,
+          } : approval.claudeBackend;
+          const verified = await command(PREFLIGHT, [], { verify_backend: step.family, backend_identity: identity, cwd: targetCwd });
+          if (verified.ok !== true) return { block: true, reason: "MODEL_BACKEND_MISMATCH: review CLI changed after preflight" };
+          peer = { tool: call.toolName, backendModel: backend.backend_model, executable: backend.backend_executable,
+            canonical: step.model, effort: step.effort, phase: approval.phase, taskId: approval.taskId,
+            stepId: step.id, packet: state.packet };
+        }
+      }
+      if (approval && step && floorRerouted.has(approval.taskId) && !approval.trio) {
         if ([...inFlight.values()].some((worker) => worker.taskId === approval.taskId))
           return { block: true, reason: "PARENT_ROUTE_STEPS_REQUIRED: replacement route steps must run sequentially" };
         const order = [...approval.steps.keys()];
@@ -1551,7 +1592,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         workerPlans.delete(call.toolCallId);
         return stopped;
       }
-      if (approval && step && (call.toolName === "ClaudeWorker" || call.toolName === "spawn_subagent")) {
+      if (approval && step && (peer || call.toolName === "ClaudeWorker" || call.toolName === "spawn_subagent")) {
         const refusal = await retryGate(approval.taskId, approval.phase, step.id);
         if (!canDispatch()) return stopped;
         if (refusal) {
@@ -1573,6 +1614,12 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         await observe(record);
         return { block: true, reason: `${SCOPE_UNVERIFIABLE}: could not snapshot the parent checkout before the worker call (${describeFailure(before.failure)}); the worker was not started. Retry the call; if the checkout is slow, raise ${SNAPSHOT_TIMEOUT_ENV} for the next run` };
       }
+      if (approval?.trio && step) {
+        if (approvals.get(approval.taskId) !== approval || approval.trio.done.has(step.id) ||
+            [...inFlight.values()].some(w => w.taskId === taskId && w.stepId === step.id))
+          return { block: true, reason: "TRIO_STEP_CONFLICT: approval changed or step is already running" };
+        if (peer) peerPlans.set(call.toolCallId, peer);
+      }
       snapshots.set(call.toolCallId, before.snapshot);
       // A routed task started while no worker runs and no wave is declared is a single-task wave: record it
       // here so the lead need not. Concurrent work still needs the lead's declare_wave (gate above).
@@ -1592,7 +1639,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         if (!canDispatch()) return stopped;
         recordBound.add(taskId);
       }
-      if (approval && step && floorRerouted.has(approval.taskId)) {
+      if (approval && step && floorRerouted.has(approval.taskId) && !approval.trio) {
         const order = [...approval.steps.keys()];
         const done = floorCompleted.get(approval.taskId) ?? new Set<string>();
         for (const later of order.slice(order.indexOf(step.id))) done.delete(later);
@@ -1600,7 +1647,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       }
       if (inFlight.size === 0) batchStart = Date.now();
       inFlight.set(call.toolCallId, { taskId, stepId: step?.id ?? null, tool: call.toolName,
-        phase: workerPlans.get(call.toolCallId)?.phase ?? (call.toolName === "spawn_subagent" && step ? approval?.phase : undefined) });
+        phase: peer?.phase ?? workerPlans.get(call.toolCallId)?.phase ?? (call.toolName === "spawn_subagent" && step ? approval?.phase : undefined) });
       // The activity entry carries what a lead directive event used to: task, step, route, and a digest of
       // the worker contract (never its text).
       const fields = call.input as Record<string, unknown>;
@@ -1610,12 +1657,18 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (runId) await observe({ kind: "activity", status: "started", tool: call.toolName,
         task_id: taskId, step_id: step?.id ?? null,
         ...(approval ? { route: approval.route } : {}),
+        ...(peer ? { prompt_digest: peer.packet.digest } : {}),
         ...(contract && parts ? { prompt_digest: createHash("sha256").update(contract).digest("hex"),
                                   ...(parts.excerpt ? { prompt_excerpt: rawWindow(parts.excerpt, EXCERPT_CHARS) } : {}),
                                   ...(parts.goal ? { goal: rawWindow(parts.goal, GOAL_CHARS) } : {}) } : {}) });
       if (!canDispatch()) return stopped;
       batchPeak = Math.max(batchPeak, inFlight.size);
       workerStarts.set(call.toolCallId, Date.now());
+      if (peer) {
+        autoWorkers.add(workspaceKey(peer.phase, peer.stepId));
+        await observe({ kind: "worker", phase: peer.phase, step_id: peer.stepId, status: "in_progress", only_if_open: true,
+          model: peer.canonical, backend: peerBackend(peer.tool), backend_model: peer.backendModel, reasoning_effort: peer.effort });
+      }
       const plan = workerPlans.get(call.toolCallId);
       // A routed Codex step: the validated model and reasoning effort are recorded here, so the record names
       // which model ran even when the lead records nothing. The lead's own worker event still wins.
@@ -1633,6 +1686,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     if (call.toolName === "route_task") {
       const task = (call.input.classified_task ?? {}) as Json;
       if (typeof task.id === "string") {
+        if (trioMode && [...inFlight.values()].some(w => w.taskId === task.id))
+          return { block: true, reason: "TRIO_STEP_CONFLICT: wait for all reviewers before rerouting" };
         // Re-routing a task replaces only that task's approval.
         approvals.delete(task.id);
         pendingRoutes.set(call.toolCallId, task.id);
@@ -1654,6 +1709,26 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
 
   pi.on("tool_result", async (result, ctx) => {
     const worker = inFlight.get(result.toolCallId);
+    // pi-subagent-workflows 0.2 can return a normal tool result on a CLI error or a hard timeout.
+    // Pi can also expose a peer failure in details without setting the result event's isError.
+    let rejected: string | undefined;
+    if (trioMode && worker?.taskId && worker.stepId && !result.isError) {
+      const details = (result.details ?? {}) as Json;
+      const task = approvals.get(worker.taskId);
+      if (result.toolName === "spawn_subagent") {
+        const response = result.content.filter(item => item.type === "text").map(item => item.text).join("\n")
+          .replace(/^subagent_id:[^\n]*\n/, "").trim();
+        if (typeof details.subagent_id !== "string" || !response || details.error ||
+            /^(?:ERROR \[|\[hard timeout|(?:API |Provider )?Error:)/i.test(response))
+          rejected = "MODEL_INVOCATION_FAILED";
+        else if (!task || details.model !== task.steps.get(worker.stepId)?.model)
+          rejected = "MODEL_BACKEND_MISMATCH";
+      } else if (isPeer(result.toolName) && (details.ok !== true || details.error ||
+          details.packet_digest !== task?.trio?.packet?.digest)) {
+        rejected = typeof details.error === "string" ? details.error : "REVIEW_INVALID";
+      }
+      if (rejected) result = { ...result, isError: true, details: { ...details, error: rejected, blocker_code: rejected } };
+    }
     if (result.toolName === "spawn_subagent" && !result.isError) {
       const id = ((result.details ?? {}) as Json).subagent_id;
       if (typeof id === "string") {
@@ -1671,10 +1746,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       // What the worker returned, bounded: the first part of its final text, a digest of all of it, and the
       // commit it reports. This replaces the lead's feedback events; the full text stays in the Pi transcript.
       const text = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-      const commit = reportedCommit(text);
+      const commit = isPeer(worker.tool) ? undefined : reportedCommit(text);
       await observe({ kind: "activity", status: result.isError ? "failed" : "finished",
         tool: worker.tool, task_id: worker.taskId, step_id: worker.stepId,
-        ...(text ? { result_summary: rawWindow(text, SUMMARY_CHARS),
+        ...(text ? { ...(isPeer(worker.tool) ? {} : { result_summary: rawWindow(text, SUMMARY_CHARS) }),
                      result_digest: createHash("sha256").update(text).digest("hex") } : {}),
         ...(commit ? { commit_sha: commit } : {}) });
     }
@@ -1687,6 +1762,11 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         claudeCalls.delete(result.toolCallId);
         return { content: [...result.content, { type: "text" as const, text: blocker }] };
       }
+    }
+    if (runId && worker?.taskId && worker.stepId && !result.isError && !(result.details as Json | undefined)?.error) {
+      const trio = approvals.get(worker.taskId)?.trio;
+      if (trio && (!isPeer(worker.tool) || ((result.details as Json)?.ok === true &&
+          (result.details as Json)?.packet_digest === trio.packet?.digest))) trio.done.add(worker.stepId);
     }
     if (runId && worker?.taskId && worker.stepId && !result.isError &&
         !(result.details as Json | undefined)?.error && floorRerouted.has(worker.taskId)) {
@@ -1703,12 +1783,12 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           await observe({ kind: "usage", backend: "claude-code",
             duration_ms: count(details.executionTime) ?? (started ? Date.now() - started : null) });
         }
-      } else if (result.toolName === "ClaudeWorker") {
+      } else if (result.toolName === "ClaudeWorker" || isPeer(result.toolName)) {
         // Only a run the guard resolved reports usage; a blocked call never started Claude Code.
         if (typeof details.task_id === "string") {
           const usage = (details.usage ?? {}) as Json;
           const cost = usage.cost_usd;
-          await observe({ kind: "usage", backend: "claude-code",
+          await observe({ kind: "usage", backend: isPeer(result.toolName) ? peerBackend(result.toolName) : "claude-code",
             duration_ms: count(details.elapsed_ms) ?? (started ? Date.now() - started : null),
             input_tokens: count(usage.input_tokens), output_tokens: count(usage.output_tokens),
             cached_tokens: count(usage.cached_tokens), total_tokens: count(usage.total_tokens),
@@ -1746,6 +1826,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           ...(count(usage.cacheWrite) === null ? {} : { cache_write_tokens: count(usage.cacheWrite) }) });
       }
     }
+    if (rejected) return { isError: true, content: [...result.content, { type: "text" as const,
+      text: "Trio step incomplete (" + rejected + "). Check the worker result before continuing." }] };
     if (result.toolName === "AskClaude") {
       const models = claudeCalls.get(result.toolCallId);
       claudeCalls.delete(result.toolCallId);
@@ -1818,6 +1900,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (typeof planned.id !== "string" || typeof planned.family !== "string") continue;
       const preflighted = checked.find((item) => item.step_id === planned.id);
       steps.set(planned.id, { id: planned.id, family: planned.family,
+        backend: preflighted, dependencies: planned.depends_on as string[],
         model: typeof preflighted?.model === "string" ? preflighted.model : assignedModel(route, planned),
         effort: assignedEffort(route, planned.id),
         mode: planned.mutation_permission === "allowed" ? "full" : "read" });
@@ -1827,11 +1910,16 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       claudeBackend: claude ? { backend_executable: claude.backend_executable,
         backend_version_output: claude.backend_version_output,
         backend_device: claude.backend_device, backend_inode: claude.backend_inode } : null,
+      ...(route.execution_profile === "trio" ? { trio: { done: new Set<string>(), decided: false } } : {}),
       steps, result: route });
     pendingReroutes.delete(taskId);
     // Worker approval is a resume checkpoint: the parent checkout as approved.
     await event({ kind: "checkpoint", phase, reason: "worker_approval" });
     const claudeEffort = claude ? assignedEffort(route, claude.step_id) : null;
+    const gemini = checked.find(item => item.backend === "gemini");
+    if (gemini) await event({ kind: "worker", phase, step_id: gemini.step_id, status: "not_started",
+      model: gemini.model, backend: "antigravity-cli", backend_model: gemini.backend_model,
+      reasoning_effort: assignedEffort(route, gemini.step_id) });
     if (claude) await event({ kind: "worker", phase, step_id: claude.step_id,
       status: "not_started", model: claude.model, backend: "claude-code",
       backend_model: claude.backend_model,
@@ -1994,6 +2082,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       const approval = approvals.get(taskId);
       if (!approval || !comparisonPath) {
         return reply(false, `BLOCKED: ${DIFF_UNVERIFIABLE}: task ${taskId} has a bound worktree but no route result to check its diff against.`);
+      }
+      if (approval.trio) {
+        const refusal = await trioGate(approval);
+        if (refusal) return reply(false, refusal);
       }
       if (floorRerouted.has(taskId)) {
         const completed = floorCompleted.get(taskId) ?? new Set<string>();
@@ -2204,6 +2296,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     integrationBase = null; integrationPath = null; integrationParentSnapshot = null; integrationSnapshot = null;
     for (const id of members) {
       // Integrated: the parent record no longer counts the task as bound, and its checked worktrees are covered.
+      const trio = approvals.get(id)?.trio;
+      if (trio) trio.integrated = true;
       boundPaths.delete(id); flooredPaths.delete(id); checkedChanges.delete(id); recordBound.delete(id); floorRerouted.delete(id); floorCompleted.delete(id);
     }
     implicitOpen.delete(waveId);
@@ -2266,11 +2360,37 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           return reply(false, "BLOCKED: PARENT_ESCALATION_WORKERS_IN_FLIGHT: wait for this task's workers to finish before escalating.");
         }
       }
+      if (trioMode && params.action === "event") {
+        const e = params.event;
+        if (e.kind === "phase" && e.status === "completed") {
+          const approval = approvals.get(e.phase);
+          if (!approval?.trio) return reply(false, "PARENT_ROUTE_RECHECK_REQUIRED: reroute before completing a trio task");
+          if (!approval.trio.integrated) {
+            const refusal = await trioGate(approval);
+            if (refusal) return reply(false, refusal);
+          }
+        }
+        if (e.kind === "interaction" && e.type === "decision" && e.step_id === "review_synthesis") {
+          const approval = approvals.get(e.task_id);
+          if (!approval?.trio || !approval.trio.packet || approval.trio.done.size !== approval.steps.size)
+            return reply(false, "PARENT_REVIEW_MISSING: wait for all routed results before recording the review decision");
+          const live = await snapshot(approval.trio.packet.checkout);
+          if (!live.ok || live.snapshot.digest !== approval.trio.packet.revision || approvals.get(e.task_id) !== approval)
+            return reply(false, "REVIEW_STALE: route and review the revised candidate before deciding.");
+          if (!await event(e)) return reply(false, "Review decision could not be recorded.");
+          approval.trio.decided = true;
+          return reply(true, "Review decision recorded.");
+        }
+      }
       if (params.action === "bind_workspace") {
         const taskId = params.task_id ?? (approvals.size === 1 ? [...approvals.keys()][0] : null);
         if (!taskId) {
           return reply(false, "BLOCKED: WORKER_TASK_UNATTRIBUTED: pass task_id; several (or no) tasks are routed.");
         }
+        const approved = approvals.get(taskId);
+        if (trioMode && (!approved?.trio || approved.steps.get(params.step_id)?.mode !== "full" ||
+            approved.trio.packet || workspaces.has(workspaceKey(taskId, params.step_id))))
+          return reply(false, "WORKER_WORKSPACE_INVALID: bind only the routed producer once before review");
         const checked = targetCwd
           ? await command(SESSION_SCOPE, [], { operation: "worktree", target_cwd: targetCwd, path: params.path })
           : { ok: false };
@@ -2378,6 +2498,63 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     },
   });
 
+  async function trioGate(approval: RouteApproval): Promise<string | null> {
+    const state = approval.trio;
+    if (!state?.packet || state.done.size !== approval.steps.size || !state.decided)
+      return "PARENT_REVIEW_MISSING: complete each step and record a decision interaction with step_id review_synthesis.";
+    const live = await snapshot(state.packet.checkout);
+    if (!live.ok || live.snapshot.digest !== state.packet.revision)
+      return "REVIEW_STALE: the candidate changed or cannot be verified. Route and review the revised candidate.";
+    return null;
+  }
+
+  if (trioMode) {
+    pi.registerTool({
+      name: "review_packet",
+      label: "Prepare independent reviews",
+      description: "After the Codex worker, freeze the relevant diff or analysis, invariants and test evidence once for both reviewers. No secrets, transcripts or prior opinions. 24 KiB total including the routed goal and acceptance criteria.",
+      parameters: Type.Object({ task_id: Type.String(), evidence: Type.String({ minLength: 1 }),
+        verification: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+      async execute(_id, params) {
+        const approval = approvals.get(params.task_id);
+        const state = approval?.trio;
+        if (!runId || parentBlocked || !approval || !state || !state.done.has("codex_worker"))
+          return reply(false, "PARENT_ROUTE_STEPS_REQUIRED: complete the routed Codex worker first");
+        const checkout = workspaces.get(workspaceKey(params.task_id, "codex_worker")) ?? targetCwd;
+        if (!checkout) return reply(false, "WORKER_WORKSPACE_UNBOUND");
+        const live = await snapshot(checkout);
+        if (!live.ok || approvals.get(params.task_id) !== approval) return reply(false, "REVIEW_STALE");
+        if (state.packet) return reply(false, "REVIEW_PACKET_FROZEN: both reviews already have their input");
+        try {
+          const task = (approval.result.classification as Json).effective as Json;
+          state.packet = makePacket(task, params.evidence, params.verification, checkout, live.snapshot.digest);
+        } catch (e) {
+          return reply(false, "REVIEW_PACKET_INVALID: " + (e as Error).message);
+        }
+        return reply(true, "Evidence frozen. Call OpusReview and GeminiReview together with their task_id and step_id.",
+          { packet_digest: state.packet.digest });
+      },
+    });
+    for (const name of PEERS.keys()) pi.registerTool({
+      name, label: name, executionMode: "parallel",
+      description: "Independently audit the frozen review_packet using this routed, read-only reviewer. Pass the exact task_id and step_id.",
+      parameters: Type.Object({ task_id: Type.String(), step_id: Type.String() }, { additionalProperties: false }),
+      async execute(toolCallId, _params, signal) {
+        const plan = peerPlans.get(toolCallId);
+        peerPlans.delete(toolCallId);
+        if (!plan || plan.tool !== name || !runId || parentBlocked || leaseLapsed())
+          return { content: [{ type: "text" as const, text: "WORKER_TASK_UNROUTED" }], isError: true, details: { ok: false } as Json };
+        const controller = new AbortController();
+        workerAborts.set(toolCallId, controller);
+        try {
+          return await runPeerReview(plan, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+        } finally {
+          workerAborts.delete(toolCallId);
+        }
+      },
+    });
+  }
+
   pi.registerTool({
     name: "ClaudeWorker",
     label: "Claude Code worker",
@@ -2439,7 +2616,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (runId && before) await verifyAfterWorker(worker ? { taskId: worker.taskId, stepId: worker.stepId, tool: worker.tool } : null, before);
       await workerFinished(id);
     }
-    workerPlans.clear();
+    workerPlans.clear(); peerPlans.clear();
     if (runId) await renewLease();
     if (!runId || parentBlocked || !budget) return;
     const tokens = ctx.getContextUsage()?.tokens;

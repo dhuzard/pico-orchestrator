@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import yaml  # noqa: E402
 
+import pico_trio as trio
 import model_profiles  # noqa: E402
 import routing_engine as engine  # noqa: E402
 
@@ -147,6 +148,26 @@ def build_report(target: Path) -> dict[str, Any]:
         "state_dir_absolute": state_dir is None or Path(state_dir).expanduser().is_absolute(),
         "project_pin_valid": project_pin is None or bool(re.fullmatch(r"[0-9a-fA-F]{40}", project_pin)),
     }
+    if model_summary and model_summary.get("execution_profile") == "trio":
+        checks.pop("pi_claude_bridge", None)  # trio reviews use the native CLI
+        dependencies["agy"] = _dependency("agy")
+        checks["agy_neon"] = checks["claude_subscription"] = checks["pi_astra"] = False
+        try:
+            trio.launch_pin()
+            checks["agy_neon"] = True
+        except (OSError, ValueError, subprocess.SubprocessError, engine.RoutingAssetError):
+            pass
+        try:
+            if dependencies["claude"]["path"]:
+                checks["claude_subscription"] = trio.claude_subscription(dependencies["claude"]["path"])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        if dependencies["pi"]["path"]:
+            name = model_summary["models"]["codex"]["high"].split("/", 1)[1]
+            listed = _run([dependencies["pi"]["path"], "--list-models", name], cwd=ROOT)
+            checks["pi_astra"] = bool(listed["ok"] and any(
+                "openai-codex" in line.split() and name in line.split()
+                for line in (listed["output"] or "").splitlines()))
     return {
         "schema_version": 1,
         "ok": all(checks.values()),

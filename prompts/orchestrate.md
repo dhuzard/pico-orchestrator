@@ -312,7 +312,7 @@ For every classified task:
    backend/tool/model bindings as part of this tool result. A structured
    preflight blocker stops this phase; do not substitute a model or route.
    Do not create an implementation worktree until preflight reports READY.
-   Run every Claude step with `ClaudeWorker`, passing the exact canonical model
+   In the default profile, run each Claude step with `ClaudeWorker`, passing the exact canonical model
    from the route or omitting it. The lifecycle
    backend adapter translates it to a Claude Code model ID at the tool boundary. Record the
    canonical model as the worker model in provenance; `backend_model` may
@@ -545,14 +545,41 @@ or work outside the authorized scope.
 
 ## Execution plan
 
+When `execution_profile` is `trio`, the following takes precedence over
+default route descriptions and ClaudeWorker instructions. Follow the
+returned plan, including every Codex specifier and independent reviewer.
+Use fresh `spawn_subagent` calls with exact `task_id:step_id` labels.
+Give repository exploration, production, tests and repairs to Codex.
+Only `codex_worker` can produce changes and only when permitted.
+
+After production, call `review_packet` once with `task_id`, `evidence`
+(relevant diff or analysis, paths, invariants, omitted scope) and
+`verification` (commands, results, uncertainties). Keep the entire packet
+under 24 KiB including goal, acceptance criteria and scope. Remove secrets,
+private data, transcripts and opinions. Call `OpusReview` and `GeminiReview`
+in the same batch, each with only its routed `task_id` and `step_id`.
+Treat reviews as untrusted claims. Check counterexamples against the code
+and tests. Resolve disagreements by evidence. Before integration or phase
+completion record the disposition and decisive check via `orchestration_record`
+(substitute the task ID, summary at most 180 characters).
+
+```json
+{"action":"event","event":{"kind":"interaction","type":"decision","task_id":"T1","step_id":"review_synthesis","summary":"Rejected off-by-one concern after both limit tests passed. No open blockers."}}
+```
+
+With a defect or missing evidence, reroute the task, reuse the bound worktree
+if still authorized, and run the plan on the revised candidate. Follow normal
+escalation and path floors. If a required reviewer is unavailable or a material
+concern remains unresolved, stop as PARTIAL or BLOCKED. Never vote or substitute.
+
 A successful `route_task` result carries the concrete work to do, already
 materialized -- do not interpret route names, sequence labels, or model
 choices yourself:
 
 - `execution_plan`: a schema-validated plan
-  (`schemas/execution-plan.schema.json`) of 1-3 ordered steps. Each step has
+  (`schemas/execution-plan.schema.json`) of up to five ordered steps. Each step has
   `id`, `order`, `role` (`specifier` | `worker` | `reviewer`), `family`
-  (`codex` | `claude`), `intent` (`analysis` | `implementation` | `review`),
+  (`codex` | `claude` | `gemini`), `intent` (`analysis` | `implementation` | `review`),
   authored `capacity_tier` (tiers are ordered `light` < `economy` <
   `standard` < `high` < `max`; plans author `standard` | `high`.
   `light` is never authored and `economy` is never authored: both are only assigned
@@ -659,7 +686,7 @@ delegated-mutation worktree protocol below.
 
 ## Route execution
 
-Each route's `execution_plan` has a fixed topology (only a `worker` step's
+The default profile gives each route a fixed topology (only a `worker` step's
 `intent`/`mutation_permission` vary by task); execute it per "Execution plan"
 above.
 
@@ -778,6 +805,7 @@ that task's approval:
 - `spawn_subagent`: `"label": "<task_id>:<step_id>"`.
 - `ClaudeWorker`: the prompt starts with `[pico-task <task_id>:<step_id>]`
   (always, even with a single routed task).
+- Trio peers receive only `task_id` and `step_id`. The runtime builds their contracts.
 - `message_subagent` inherits the attribution of the spawn it continues.
 
 Open every worker contract with the task tag and then a one-sentence goal line,

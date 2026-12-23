@@ -399,6 +399,11 @@ def validate_backend_compatibility(policy, errors):
         errors.add("routing/backend-compatibility.json minimums must be a mapping")
         return
     known = {entry["model"] for entry in policy["model_profiles"]["claude"]["capacity_models"].values()}
+    try:
+        trio = engine.apply_trio_profile(policy, engine.load_execution_plan_schema(REPO_ROOT))
+        known.add(trio["trio"]["claude"]["model"])
+    except engine.RoutingAssetError as exc:
+        errors.add(str(exc))
     backend_ids = data.get("claude_code_model_ids")
     if not isinstance(backend_ids, dict) or set(backend_ids) != known:
         errors.add("Claude Code backend model IDs must cover exactly the configured Claude models")

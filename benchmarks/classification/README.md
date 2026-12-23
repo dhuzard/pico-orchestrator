@@ -49,6 +49,11 @@ required fields other than the five fixed task-fact fields. Today that is:
 - `security_sensitive`
 - `destructive_operation`
 
+In the optional trio profile, cases with an expected decision supply
+`expected_trio_capacities` for the extra review steps. Classification and
+risk floors use the same labels in both runs. Replaying a gold prediction
+checks the router, without measuring any model's review quality.
+
 ## Prediction format
 
 Use JSON Lines, one object per case:

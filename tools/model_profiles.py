@@ -67,23 +67,26 @@ def _effective(config: dict | None) -> tuple[dict, dict]:
 
 def _summary(path: Path, config: dict | None) -> dict:
     policy, compatibility = _effective(config)
+    if engine.execution_profile() == "trio":
+        policy = engine.apply_trio_profile(policy, engine.load_execution_plan_schema(ROOT))
     models = {
         family: {
             tier: policy["model_profiles"][family]["capacity_models"][tier]["model"]
             for tier in TIERS
         }
-        for family in FAMILIES
+        for family in policy["model_profiles"]
     }
     ambiguity_capacities = {
         family: {
             tier: policy["model_profiles"][family]["capacity_models"][tier]["ambiguity_capacity"]
             for tier in TIERS
         }
-        for family in FAMILIES
+        for family in policy["model_profiles"]
     }
     claude_models = set(models["claude"].values())
     return {
         "schema_version": 1,
+        **({"execution_profile": "trio"} if "execution_profile" in policy else {}),
         "config_path": str(path),
         "configured": path.exists(),
         "models": models,
