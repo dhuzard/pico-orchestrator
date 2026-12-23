@@ -63,6 +63,7 @@
             "null"
           ]
         },
+        "execution_profile": {"const": "trio"},
         "lead_stop": {
           "description": "Why the lead process stopped without recording an outcome, classified from the lead model's final error. Provider text is never stored.",
           "type": "object",
@@ -460,7 +461,8 @@
                         "family": {
                           "enum": [
                             "codex",
-                            "claude"
+                            "claude",
+                            "gemini"
                           ]
                         },
                         "capacity_tier": {
@@ -554,6 +556,11 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
                 "description": "The wave this routed task (phase) last ran in. Absent for tasks never declared in a wave."
+              },
+              "reviewed_epoch": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Trio route epoch in which the lead recorded its review decision after all workers returned."
               },
               "workspace_bound": {
                 "const": true,
@@ -814,6 +821,8 @@
                   "spawn_subagent",
                   "message_subagent",
                   "ClaudeWorker",
+                  "OpusReview",
+                  "GeminiReview",
                   "AskClaude"
                 ]
               },
@@ -1221,6 +1230,9 @@
               "additionalProperties": false,
               "properties": {
                 "claude-code": {
+                  "$ref": "#/$defs/worker_usage_counters"
+                },
+                "antigravity-cli": {
                   "$ref": "#/$defs/worker_usage_counters"
                 },
                 "pi-subagent": {
@@ -1654,6 +1666,7 @@
           "enum": [
             "codex",
             "claude",
+            "gemini",
             null
           ]
         },

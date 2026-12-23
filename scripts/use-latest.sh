@@ -74,6 +74,7 @@ Environment:
   PI_CODING_ORCHESTRATOR_HOME      Cache dir (default: ~/.cache/pi-coding-orchestrator).
   PI_CODING_ORCHESTRATOR_BIN_DIR   Install dir for pico (default: ~/.local/bin).
   PI_CODING_ORCHESTRATOR_STATE_DIR Persistent runtime state dir (default: ~/.local/state/pi-coding-orchestrator).
+  PICO_PROFILE                      Set to trio for Codex production plus Opus and Neon reviews.
   PI_ORCHESTRATOR_MODEL_CONFIG      User-owned model config path (default: ~/.config/pi-coding-orchestrator/models.yaml when present).
   PI_TARGET_REPOSITORY              Explicit parent target; must match a target GitHub remote.
   PI_CODING_ORCHESTRATOR_ALLOW_UNREVIEWED_PIN
@@ -539,6 +540,19 @@ launch_pi() {
   local backend_identity
   backend_identity="$(python3 "$RUNTIME/tools/claude_backend.py" "$PWD")"
   export PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY="$backend_identity"
+  if [[ -n "${PICO_PROFILE:-}" ]]; then
+    for arg in "$@"; do
+      case "$arg" in
+        --model|--model=*|--models|--models=*|--provider|--provider=*|--api-key|--api-key=*)
+          echo "Trio pins the lead and uses the Pi Codex login. Remove model and API flags." >&2
+          exit 2 ;;
+      esac
+    done
+    agy_pin="$(python3 "$RUNTIME/tools/pico_trio.py" pin)"
+    export PI_ORCHESTRATOR_AGY_IDENTITY="$agy_pin"
+    lead_model="$(python3 "$RUNTIME/tools/pico_trio.py" lead)"
+    set -- --model "$lead_model" --thinking high "$@"
+  fi
   exec pi -e "$RUNTIME/extensions/model-router.ts" -e "$RUNTIME/extensions/workflow-commands.ts" -e "$RUNTIME/extensions/mission-controller.ts" -e "$RUNTIME/extensions/orchestration-lifecycle.ts" "$@"
 }
 
@@ -657,6 +671,7 @@ EOF
     pi_args=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
+        --trio) export PICO_PROFILE=trio; shift ;;
         --repo)
           if [[ $# -lt 2 || -z "$2" ]]; then
             echo "run --repo requires owner/repository" >&2

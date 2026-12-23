@@ -16,6 +16,7 @@ if [[ -n "${PICO_PROVIDER_BUDGET_CONFIG:-}" || -n "${PICO_AGGREGATE_BUDGET_LEDGE
 fi
 target="${1:-.}"
 if [[ $# -gt 0 ]]; then shift; fi
+if [[ "${1:-}" == "--trio" ]]; then export PICO_PROFILE=trio; shift; fi
 if [[ "${1:-}" == "--repo" ]]; then
   if [[ $# -lt 2 || -z "$2" ]]; then
     echo "run-local --repo requires owner/repository" >&2
@@ -55,4 +56,17 @@ fi
 # preflight fails closed (BACKEND_IDENTITY_UNINITIALIZED) without it.
 backend_identity="$(python3 "$ORCH_REPO/tools/claude_backend.py" "$PWD")"
 export PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY="$backend_identity"
+if [[ -n "${PICO_PROFILE:-}" ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --model|--model=*|--models|--models=*|--provider|--provider=*|--api-key|--api-key=*)
+        echo "Trio pins the lead and uses the Pi Codex login. Remove model and API flags." >&2
+        exit 2 ;;
+    esac
+  done
+  agy_pin="$(python3 "$ORCH_REPO/tools/pico_trio.py" pin)"
+  export PI_ORCHESTRATOR_AGY_IDENTITY="$agy_pin"
+  lead_model="$(python3 "$ORCH_REPO/tools/pico_trio.py" lead)"
+  set -- --model "$lead_model" --thinking high "$@"
+fi
 exec pi -e "$ORCH_REPO/extensions/model-router.ts" -e "$ORCH_REPO/extensions/workflow-commands.ts" -e "$ORCH_REPO/extensions/mission-controller.ts" -e "$ORCH_REPO/extensions/orchestration-lifecycle.ts" "$@"

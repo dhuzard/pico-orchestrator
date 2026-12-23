@@ -153,12 +153,25 @@ worker or prepare a mutation worktree until routing and preflight succeed.
 
 ## Execution plan
 
+With `execution_profile: trio`, follow the returned steps over default
+route descriptions. Use fresh Codex calls for all heavy work and required
+Codex reviews. After production call `review_packet` with `task_id`,
+`evidence` (diff or analysis, invariants, gaps) and `verification` (tests
+and results). Keep it under 24 KiB and remove secrets and opinions.
+Call `OpusReview` and `GeminiReview` together with only `task_id` and
+`step_id`. Resolve disagreements by testing. Reroute and repeat on changes.
+Stop PARTIAL or BLOCKED on missing reviews or unresolved blockers. Before
+integration or completion record the decision with `orchestration_record`
+(substitute task ID and evidence, summary up to 180 characters).
+
+`{"action":"event","event":{"kind":"interaction","type":"decision","task_id":"T1","step_id":"review_synthesis","summary":"Both boundary tests passed. No open blockers."}}`
+
 Use the successful `route_task` result verbatim. For each ordered step,
 wait for `depends_on`; match `capacity_assignments[step_id]` to the
 step and use its **assigned** tier and effort, not its authored values.
 Resolve the exact tool, model, and context-window tier through
 `backend_bindings`; do not substitute a model, effort, backend, or
-route. For Claude, pass the canonical model (or omit it) to
+route. For default Claude steps, pass the canonical model (or omit it) to
 `ClaudeWorker` and use its routed `thinking`; the lifecycle maps to
 the backend model. An ambiguous backend error is
 `MODEL_INVOCATION_FAILED`; use `MODEL_ENTITLEMENT_UNAVAILABLE`

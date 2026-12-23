@@ -46,6 +46,8 @@ import github_integration  # noqa: E402
 import launch_brief  # noqa: E402
 import budget_ledger  # noqa: E402
 import provider_budget  # noqa: E402
+import routing_engine as engine  # noqa: E402
+import pico_trio as trio  # noqa: E402
 import parent_orchestration  # noqa: E402
 import provenance  # noqa: E402
 import run_lease  # noqa: E402
@@ -860,7 +862,15 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
         raise HeadlessError("BENCHMARK_SELECTOR_INVALID", str(exc)) from exc
     if benchmark and benchmark.get("experiment") == "core_prompt" and identity != "pico-bench-sandbox/pilot":
         raise HeadlessError("BENCHMARK_SELECTOR_INVALID", "core prompt benchmark is limited to its local pilot repository")
+    try:
+        profile = engine.execution_profile()
+    except engine.RoutingAssetError as exc:
+        raise HeadlessError("EXECUTION_PROFILE_INVALID", str(exc)) from exc
+    if profile and (benchmark or provider_config or aggregate_ledger):
+        raise HeadlessError("EXECUTION_PROFILE_CONFLICT", "trio cannot share a benchmark or API budget")
     record = load_record(path)
+    if record is not None and record.get("execution_profile") != profile:
+        raise HeadlessError("EXECUTION_PROFILE_MISMATCH", "resume with the original PICO_PROFILE")
     if record is not None and record.get("benchmark") != benchmark:
         raise HeadlessError("BENCHMARK_SELECTOR_MISMATCH", "benchmark selection cannot change for an execution")
     if record is not None:
@@ -955,6 +965,13 @@ def _launch_locked(path: Path, *, worktree: Path, identity: str, common: Path, e
     continuing = resume and record.get("run_id") is not None
     argv = [pi_executable, "--print", "--mode", "json", "--session-id", record["session_id"],
             "--session-dir", record["session_dir"]]
+    if profile:
+        record["execution_profile"] = profile
+        try:
+            env[trio.PIN_ENV] = trio.launch_pin()
+            argv += ["--model", trio.lead_model(), "--thinking", "high"]
+        except (OSError, ValueError, subprocess.SubprocessError, engine.RoutingAssetError) as exc:
+            raise HeadlessError("MODEL_BACKEND_UNAVAILABLE", "check agy models and the trio profile") from exc
     if benchmark is not None:
         argv += ["--model", benchmark["lead_model"], "--thinking", benchmark["lead_effort"]]
     for extension in EXTENSIONS:

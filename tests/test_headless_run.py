@@ -333,6 +333,21 @@ class HeadlessRunTest(HeadlessFixture):
         self.assertEqual(record["run"]["status"], "BLOCKED")
         self.assertEqual(record["run"]["blocker_code"], "ORCHESTRATION_OUTCOME_UNRECORDED")
 
+    def test_trio_pins_lead_and_rejects_mixed_profile_resume(self):
+        os.environ["PICO_PROFILE"] = "trio"
+        self.pi.write_text(FAKE_PI.replace("sid = args", """
+assert args[args.index("--model") + 1] == "openai-codex/gpt-6.3-astra"
+assert os.environ["PI_ORCHESTRATOR_AGY_IDENTITY"] == "test-pin"
+sid = args"""))
+        with unittest.mock.patch.object(hr.trio, "launch_pin", return_value="test-pin"):
+            record = self.start(behavior="crash")
+        self.assertEqual(record["execution_profile"], "trio")
+        self.assertEqual(record["status"], "interrupted")
+        del os.environ["PICO_PROFILE"]
+        with self.assertRaises(hr.HeadlessError) as raised:
+            self.start(resume=True)
+        self.assertEqual(raised.exception.code, "EXECUTION_PROFILE_MISMATCH")
+
     def test_crash_requires_explicit_resume_into_same_run(self):
         crashed = self.start(behavior="crash")
         self.assertEqual(crashed["status"], "interrupted")

@@ -66,7 +66,7 @@ PICO runs on Linux and macOS, and on Windows through WSL2. You need:
 - **Python 3.10 or later** with `PyYAML` and `jsonschema` (see
   `requirements-dev.txt`). CI tests Python 3.12; older versions are not tested.
 - **Pi**, installed with `npm install -g @earendil-works/pi-coding-agent`.
-  PICO is developed against Pi 1.0. Codex workers run through the model
+  The development lockfile uses Pi 1.11.0. Codex workers run through the model
   provider configured in Pi (by default `openai-codex/...` models; see
   [`docs/model-runtime-configuration.md`](docs/model-runtime-configuration.md)).
 - **Optional: [Claude Code](https://docs.anthropic.com/en/docs/claude-code)**,
@@ -77,6 +77,21 @@ PICO runs on Linux and macOS, and on Windows through WSL2. You need:
   authenticated, for the GitHub features (issues, draft PRs, CI checks).
 
 `pico doctor .` checks these for a target repository.
+
+## Three-model runs
+
+For a Codex-led run with independent Claude Opus and Gemini Neon reviews,
+see the [setup, evidence and limits](docs/three-model-review.md). Sign in
+to Pi, Claude Code and Antigravity CLI first. Use this only for repositories
+whose code can be sent to all three providers.
+
+```sh
+bash scripts/run-local.sh ../target-repo --trio
+```
+
+Inside Pi, use `/orchestrate <objective>`. The installed equivalent is
+`pico run . --trio` once the launcher and runtime include this profile.
+Existing commands keep their default routing when the profile is unset.
 
 ## Documentation
 

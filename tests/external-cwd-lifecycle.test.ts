@@ -26,7 +26,7 @@ test("loaded lifecycle uses installed orchestrator resources from external cwd",
     for (const part of ["extensions", "tools", "schemas", "routing", "provenance/runs"]) mkdirSync(join(installed, part), { recursive: true });
     mkdirSync(target);
     for (const file of ["extensions/orchestration-lifecycle.ts", "extensions/claude-backend-adapter.ts",
-      "extensions/claude-worker.ts",
+      "extensions/claude-worker.ts", "extensions/peer-review.ts",
       "extensions/context-budget.ts", "routing/backend-compatibility.json", "routing/context-policy.yaml", "routing/default-policy.yaml",
       "tools/parent_orchestration.py", "tools/context_budget.py", "tools/session_scope.py",
       "tools/run_lease.py", "tools/atomic_io.py",

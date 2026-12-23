@@ -41,7 +41,7 @@ REQUIRED_CASE_KEYS = frozenset({"id", "request", "repository_evidence", "task_fa
 # `path_floors`): production routing applies it and the built-in path floors,
 # so `expected_decision` and the `*_with_path_floors` metrics route through
 # both; the classic metrics use neither.
-OPTIONAL_CASE_KEYS = frozenset({"notes", "expected_decision", "project_routing"})
+OPTIONAL_CASE_KEYS = frozenset({"notes", "expected_decision", "expected_trio_capacities", "project_routing"})
 
 
 class BenchmarkError(Exception):
@@ -155,6 +155,10 @@ def validate_case(
         )
     if "expected_decision" in case:
         expected = case["expected_decision"]
+        if assets.policy.get("execution_profile") == "trio":
+            if "expected_trio_capacities" not in case:
+                raise BenchmarkError(f"{case['id']}: missing expected_trio_capacities")
+            expected = {**expected, "capacities": case["expected_trio_capacities"]}
         actual = decision_signature(task, assets, case.get("project_routing"))
         actual_view = {
             "route": actual["route"],

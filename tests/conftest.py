@@ -16,7 +16,7 @@ _ROOT = tempfile.mkdtemp(prefix="pico-test-state-")
 ISOLATED = {"XDG_STATE_HOME": os.path.join(_ROOT, "xdg-state"), "XDG_CONFIG_HOME": os.path.join(_ROOT, "xdg-config")}
 for _name, _value in ISOLATED.items():
     os.environ[_name] = _value
-for _name in ("PI_ORCHESTRATOR_STATE_DIR", "PICO_DISPATCHER_CONFIG", "PICO_AGGREGATE_BUDGET_LEDGER", "PICO_PROVIDER_BUDGET_CONFIG"):
+for _name in ("PI_ORCHESTRATOR_STATE_DIR", "PICO_DISPATCHER_CONFIG", "PICO_AGGREGATE_BUDGET_LEDGER", "PICO_PROFILE", "PI_ORCHESTRATOR_AGY_IDENTITY", "PICO_PROVIDER_BUDGET_CONFIG"):
     os.environ.pop(_name, None)  # an operator's live dispatcher or budget is never a test input
 
 

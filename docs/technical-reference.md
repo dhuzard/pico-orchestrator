@@ -103,7 +103,13 @@ machine-validatable plan an orchestrating agent must follow. Both are
 computed by `tools/routing_engine.py`, and a successful `route_task` result
 always contains both.
 
-Each route's execution plan is a fixed topology of 1-3 steps in
+The optional [trio profile](three-model-review.md) preserves the selected
+risk route and materializes three to five steps. The producer uses Codex.
+All prior specification and independent Codex review steps remain. Two
+additional reviewers receive the same evidence. The parent records the
+profile and requires a review decision for the current route epoch.
+
+In the default profile each route has a fixed topology of 1-3 steps in
 `routing/default-policy.yaml`, one schema-valid variant per **primary
 intent** (`analysis`, `implementation`, `review`):
 

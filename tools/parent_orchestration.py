@@ -70,7 +70,7 @@ MAX_ESCALATION_PATHS = 200
 # refused with PARENT_ESCALATION_LIMIT, nothing changes, and the run stays IN_PROGRESS (resumable, finishable PARTIAL).
 MAX_ESCALATIONS_PER_PHASE = 8
 COMPACTION_REASONS = {"budget", "threshold", "overflow", "manual"}
-USAGE_BACKENDS = {"claude-code", "pi-subagent"}
+USAGE_BACKENDS = {"claude-code", "pi-subagent", "antigravity-cli"}
 USAGE_COUNTERS = ("duration_ms", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "total_tokens")
 # A wave groups routed tasks with disjoint write scopes that run concurrently;
 # it is integrated into the parent checkout only after all its workers return.
@@ -159,7 +159,7 @@ def required_review_steps(route: str, *, policy_path: Path = POLICY_PATH) -> set
             if step.get("independent_review") is True}
 
 
-def _missing_reviews(phases: list[dict]) -> list[str]:
+def _missing_reviews(phases: list[dict], profile: str | None = None) -> list[str]:
     """Routed phases whose mandatory independent review never completed."""
     missing = []
     for phase in phases:
@@ -170,7 +170,16 @@ def _missing_reviews(phases: list[dict]) -> list[str]:
         completed = {worker["step_id"] for worker in phase["workers"]
                      if worker["status"] == "completed" and worker.get("route_epoch", 0) == epoch}
         effective_route = (phase.get("escalations") or [{}])[-1].get("to_route") or phase["route"]
-        missing += [f"{phase['id']}:{step}" for step in sorted(required_review_steps(effective_route) - completed)]
+        required = required_review_steps(effective_route)
+        if profile == "trio":
+            # A lead-authored status cannot stand in for observed execution.
+            required.update(engine.TRIO_REVIEWERS.values())
+            required.add("codex_worker")
+            required.update(step["id"] for step in engine.CANONICAL_ROUTE_TOPOLOGY[effective_route]
+                            if step["role"] == "specifier")
+            completed &= {worker["step_id"] for worker in phase["workers"]
+                          if worker.get("auto_recorded") and worker.get("route_epoch", 0) == epoch}
+        missing += [f"{phase['id']}:{step}" for step in sorted(required - completed)]
     return missing
 
 
@@ -295,6 +304,8 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
     parent = {"target_repository": None, "policy_version": None, "phases": [],
               "mutations": {"github": 0, "code": 0}, "final_status": "IN_PROGRESS", "blocker_code": None,
               "context": empty_context(), "owner_id": _safe(owner_id, OWNER_RE, "owner id")}
+    if engine.execution_profile() == "trio":
+        parent["execution_profile"] = "trio"
     record = provenance.start_run(repo_root, backlog_id=None, github_issue=None,
                                   user_objective="Parent orchestration run",
                                   route_task_result=None, starting_commit=None,
@@ -413,6 +424,8 @@ def status(run_id: str, *, repo_root: Path = ROOT, worktree: Path | None = None,
     record = provenance.get_run(repo_root, run_id)
     parent = _parent(record)
     if worktree is not None and parent["final_status"] == "IN_PROGRESS":
+        if parent.get("execution_profile") != engine.execution_profile():
+            raise ParentRunError("resume with the original PICO_PROFILE", error_code="EXECUTION_PROFILE_MISMATCH")
         try:
             target = github_integration.resolve_target(worktree, explicit_repo)
         except github_integration.IntegrationError as exc:
@@ -1368,6 +1381,13 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         status = event.get("status")
         if status not in PHASE_STATUSES:
             raise ParentRunError("invalid phase status", error_code="PARENT_PHASE_STATUS_INVALID")
+        if parent.get("execution_profile") == "trio":
+            if status == "completed" and (phase.get("reviewed_epoch") != len(phase.get("escalations") or [])
+                                          or _missing_reviews([phase], "trio")):
+                raise ParentRunError("complete the routed steps and record review_synthesis before closing the phase",
+                                     error_code="PARENT_REVIEW_MISSING")
+            if status == "in_progress" and "route" in event:
+                phase.pop("reviewed_epoch", None)  # a new candidate always needs its own decision
         if status == "completed" and phase.get("workspace_bound"):
             raise ParentRunError("integrate the task's wave before completing its phase",
                                  error_code="PARENT_PHASE_INTEGRATION_REQUIRED")
@@ -1437,6 +1457,10 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
             phase["workers"].append(worker)
         prior = worker["status"]
         automatic = event.get("only_if_open") is True
+        if (parent.get("execution_profile") == "trio" and not automatic
+                and event["status"] == "completed" and prior != "completed"):
+            raise ParentRunError("trio completions require a successful tool result",
+                                 error_code="PARENT_WORKER_TRANSITION_INVALID")
         if worker.get("auto_recorded") and not automatic:
             # The lead restating a worker the extension already recorded (the old habit) is never an error.
             if prior in {"completed", "blocked", "failed"} and event["status"] in {"not_started", "in_progress"}:
@@ -1542,7 +1566,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
     elif kind == "spawn":
         parent.setdefault("context", empty_context())["spawned_agents"] += 1
     elif kind == "activity":
-        if event["status"] not in {"started", "finished", "failed", "spawned"} or event["tool"] not in {"spawn_subagent", "message_subagent", "ClaudeWorker", "AskClaude"}:
+        if event["status"] not in {"started", "finished", "failed", "spawned"} or event["tool"] not in {"spawn_subagent", "message_subagent", "ClaudeWorker", "AskClaude", "OpusReview", "GeminiReview"}:
             raise ParentRunError("invalid activity event")
         entry = {"at": datetime.now(timezone.utc).isoformat(), "status": event["status"], "tool": event["tool"]}
         for field in ("task_id", "step_id", "subagent_id"):
@@ -1601,6 +1625,14 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
                  "at": datetime.now(timezone.utc).isoformat(), "type": event["type"],
                  "summary": summary, "task_id": task_id, "step_id": step_id,
                  "subagent_id": subagent_id, "reply_to": reply_to}
+        if (parent.get("execution_profile") == "trio" and event["type"] == "decision"
+                and step_id == "review_synthesis"):
+            phase = _phase(parent, task_id)
+            if (not phase.get("route") or phase["status"] != "in_progress"
+                    or _missing_reviews([phase], "trio")):
+                raise ParentRunError("wait for the routed workers before review_synthesis",
+                                     error_code="PARENT_REVIEW_MISSING")
+            phase["reviewed_epoch"] = len(phase.get("escalations") or [])
         interactions.append(entry)
         parent["interactions"] = interactions[-500:]
     elif kind == "lead_usage":
@@ -1766,7 +1798,10 @@ def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = Non
                                  ". Declare a wave for it and record integrate_begin and integrate_end, "
                                  "or finish as PARTIAL",
                                  error_code="PARENT_WAVE_NOT_INTEGRATED")
-        missing = _missing_reviews(phases)
+        if parent.get("execution_profile") == "trio" and not any(
+                phase["route"] and phase["status"] == "completed" for phase in phases):
+            raise ParentRunError("no completed trio task", error_code="PARENT_REVIEW_MISSING")
+        missing = _missing_reviews(phases, parent.get("execution_profile"))
         if missing:
             raise ParentRunError("mandatory independent review not completed for phase " + ", ".join(missing[:12]) +
                                  ". Run and record the review, or finish as PARTIAL",

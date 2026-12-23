@@ -11,6 +11,11 @@ This separation is intentional: a target repository may raise routing risk
 floors through `.pi/routing.yaml`, but it cannot silently replace the models
 used for high-risk work.
 
+The [trio profile](three-model-review.md) is a separate operator choice.
+It validates the usual configuration, then binds the three models from the
+versioned policy across all tiers. Inspect it with `PICO_PROFILE=trio pico
+models show`. Tier overrides affect the default profile only.
+
 ## Inspect the effective configuration
 
 ```sh

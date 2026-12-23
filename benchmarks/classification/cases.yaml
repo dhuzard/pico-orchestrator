@@ -488,6 +488,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -525,6 +526,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -562,6 +564,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -599,6 +602,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_specifier: high, codex_worker: high, codex_reviewer: high, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CODEX_CLAUDE_CODEX
       primary_intent: implementation
@@ -639,6 +643,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: standard, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CODEX
       primary_intent: analysis
@@ -679,6 +684,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: economy, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CODEX
       primary_intent: implementation
@@ -715,6 +721,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -752,6 +759,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: economy, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -789,6 +797,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation
@@ -839,6 +848,7 @@ cases:
       escalation_evidence:
         failure_cost: The migration runs once against the production database and cannot be edited afterwards.
         behavior_preservation: Existing rows and readers of users must behave exactly as before.
+    expected_trio_capacities: {codex_specifier: high, codex_worker: high, codex_reviewer: high, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CODEX_CLAUDE_CODEX
       primary_intent: implementation
@@ -883,6 +893,7 @@ cases:
       destructive_operation: false
       escalation_evidence:
         security_sensitive: The edited workflow runs with the npm publish token.
+    expected_trio_capacities: {codex_specifier: high, codex_worker: high, codex_reviewer: high, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CODEX_CLAUDE_CODEX
       primary_intent: implementation
@@ -924,6 +935,7 @@ cases:
       production_feature: false
       security_sensitive: false
       destructive_operation: false
+    expected_trio_capacities: {codex_worker: light, claude_reviewer: high, gemini_reviewer: high}
     expected_decision:
       route: CLAUDE
       primary_intent: implementation

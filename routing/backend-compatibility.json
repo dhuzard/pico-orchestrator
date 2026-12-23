@@ -1,12 +1,14 @@
 {
   "schema_version": 1,
   "claude_code_minimum_versions": {
-    "anthropic/claude-opus-5-5": "2.1.280"
+    "anthropic/claude-opus-5-5": "2.1.280",
+    "anthropic/claude-opus-5-6": "2.1.354"
   },
   "claude_code_model_ids": {
     "haiku": "haiku",
     "sonnet": "sonnet",
-    "anthropic/claude-opus-5-5": "claude-opus-5-5"
+    "anthropic/claude-opus-5-5": "claude-opus-5-5",
+    "anthropic/claude-opus-5-6": "claude-opus-5-6"
   },
   "claude_code_worker_sandbox_minimum_version": "2.1.285"
 }
