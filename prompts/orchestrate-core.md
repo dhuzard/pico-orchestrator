@@ -84,17 +84,20 @@ Use an external integration worktree on `pico/<run-id>/delivery`. Call
 for the one implicit wave). Pass that worktree's absolute path to `integrate_begin`
 as `"path":"/absolute/integration-worktree"`. Complete phases after integration.
 
-If status shows Direct delivery, implementation requests authorize fixing,
-testing and delivering under target policy without further prompts. Honor
-narrower instructions. Read-only stays read-only. Before finishing a change
+Read-only tasks always proceed without a mutation grant. When status confirms
+Direct delivery, the objective itself covers local worktrees and commits for
+requested changes, research outputs, tests and repairs. Missing
+`.pi/autonomy.yaml` means local mode. Route now without setup or confirmation.
+Honor narrower instructions and any `local_blocker`. In local mode validate,
+finish and report the branch and commit. No remote writes. For draft or merge
 call `orchestration_record` action `deliver` with integration `path`, PR-safe
-`title`, `summary` and `criteria` array. Respect mode. On `repair`, route and
-integrate fixes on the same branch and repeat. Otherwise publication uses
-the authorized dry-run and apply plan with `--parent-run-id`.
+`title`, `summary` and `criteria` array. On `repair`, route and integrate
+fixes on the same branch and repeat.
 
-Local grants cover worktrees and commits through repairs. Do not ask again.
-They grant no remote writes. Never deploy. Without mutation authority stop
-`BLOCKED` with `MUTATION_AUTHORIZATION_REQUIRED` before routing or workers.
+Without Direct delivery keep existing grants, including audit `--fix` and
+checked workspace grants. Use `MUTATION_AUTHORIZATION_REQUIRED` only for
+unauthorized changes. Publication needs an authorized dry-run and apply
+plan with `--parent-run-id`. Never deploy.
 
 ## Classification
 

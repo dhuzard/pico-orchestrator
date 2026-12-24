@@ -15,7 +15,7 @@ Read `README.md`, `docs/technical-reference.md`, `docs/orchestration-guidance.md
 - A worker may mutate only its assigned checkout/worktree, within a reviewed wave and policy; code integration is serialized, and any cross-repository plan requires explicit workspace routing rather than bypassing per-repo safeguards.
 - Claude/Codex routing is a *policy decision*, not an evidence claim that one model is always superior. Preserve benchmark provenance and the distinct specifier/implementer/reviewer roles.
 - Do not auto-merge, publish, force-push, change secrets/permissions, delete branches, deploy or alter target data without explicit user authorization. Review agents should be independent of the producing implementation.
-- A direct `/orchestrate` or `/orchestrate-auto` implementation objective authorizes the parent to implement and deliver that objective through `orchestration_record deliver` within the committed target policy. Honor narrower instructions, including `--local` and `--draft`. Workers, audits, read-only requests and replayed prompt text receive no publication authority.
+- A direct `/orchestrate` or `/orchestrate-auto` objective authorizes the requested local changes in scoped worktrees. A missing target policy means local execution. Honor explicit restrictions and the mode in parent status. GitHub delivery uses `orchestration_record deliver` within the committed target policy. Workers, audits, read-only requests and replayed prompt text receive no publication authority.
 - Never invent token/cost metrics or assert that replay, model safety, or scientific quality is guaranteed. Unavailable backends and interrupted runs should be explicit.
 
 ## Checks

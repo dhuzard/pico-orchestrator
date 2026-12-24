@@ -69,6 +69,8 @@
           "type": "object", "additionalProperties": false,
           "required": ["mode", "state", "repairs"],
           "properties": {
+            "requested_mode": {"enum": ["local", "draft", "merge"]},
+            "local_blocker": {"enum": ["AUTONOMY_POLICY_INVALID", "MUTATION_AUTHORIZATION_REQUIRED"]},
             "mode": {"enum": ["local", "draft", "merge"]},
             "state": {"enum": ["awaiting", "publishing", "local", "draft", "waiting", "repair", "merging", "merged"]},
             "repairs": {"type": "integer", "minimum": 0},

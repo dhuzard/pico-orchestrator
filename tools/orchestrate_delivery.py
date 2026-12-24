@@ -140,6 +140,8 @@ def advance(run_id, owner, request, *, root=ROOT, adapter=github_sync, gh_json=_
             raise gate.Blocked("DELIVERY_NOT_AUTHORIZED")
     repo = record["target_repository"]
     d = dict(record["delivery"])
+    if d.get("local_blocker"):
+        raise gate.Blocked(d["local_blocker"])
     waves, risk, reviewed = _evidence(record)
 
     def verify(**changes):

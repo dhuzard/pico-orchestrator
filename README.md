@@ -20,10 +20,9 @@ other coding agents. The lead classifies each bounded engineering task and
 calls `route_task`. A deterministic policy then chooses which Claude and Codex
 workers to use. Workers that change code each run in their own Git worktree,
 and independent reviewers check their work when the policy requires it. PICO
-records what happened as run
-provenance, and Pico Garden shows it in your browser. PICO is a development
-orchestration tool. It does not merge, publish or deploy on its own, and it
-does not judge whether model output is correct. The opt-in issue dispatcher can
+records what happened as run provenance, and Pico Garden shows it in your
+browser. Direct objectives run locally by default. A repository can enable
+delivery through GitHub under its committed policy. The opt-in issue dispatcher can
 audit and merge its own delivery PRs, and deliver a batch of issues after one
 explicit authorization, only where the target's committed policy grants it
 ([docs/issue-dispatcher.md](docs/issue-dispatcher.md)). `/batch` prepares such a batch from the
@@ -132,7 +131,6 @@ Install the short `pico` launcher once, then use it from any repository:
 curl -fsSL https://raw.githubusercontent.com/dhuzard/pico-orchestrator/main/scripts/use-latest.sh | bash -s -- install
 
 cd existing-project
-pico setup .
 pico doctor .
 pico run .
 ```
@@ -160,7 +158,7 @@ rerouted when the policy allows it.
 
 What those commands do:
 
-- `pico setup .` conservatively initializes the target repo. It writes starter
+- Optional `pico setup .` conservatively initializes the target repo. It writes starter
   `AGENTS.md`, `.pi/routing.yaml`, `.pi/autonomy.yaml`, and
   `.pi/orchestrator-pr-workflow.md` only when needed. Add
   `--github-templates` to seed missing professional issue/PR templates without
@@ -752,8 +750,15 @@ Gemini), then give a concrete objective and acceptance criteria.
 /orchestrate Fix the CSV parser so it rejects empty IDs and preserves valid rows. Add regression tests.
 ```
 
-Leave Pi running. The parent integrates reviewed work on a dedicated branch,
-opens a draft PR, marks it ready, waits for checks and any required reviewers,
+**No project setup is required for local work.** A direct `/orchestrate` or
+`/orchestrate-auto` objective authorizes the local worktrees and commits needed
+for that request, including tests, experiments and saved reports. When
+`.pi/autonomy.yaml` is absent, Pico reviews and validates the work, then
+finishes on a local branch without creating a policy file or publishing.
+Explicit restrictions still apply. Read-only tasks need no mutation grant.
+
+Leave Pi running. Where delivery is enabled, the parent integrates reviewed work
+on a dedicated branch, opens a draft PR, marks it ready, waits for checks and any required reviewers,
 and requests a merge against the verified commit. It routes in-scope audit
 findings, CI failures and requested changes back through tests and review on
 the same PR. Waiting uses no model calls. No issue, dispatcher, batch approval
@@ -762,11 +767,13 @@ with a verified in-progress run can resume the same delivery. Explicitly
 quitting Pi ends the interactive run.
 
 - `/orchestrate --local <objective>` keeps work local.
-- `/orchestrate --draft <objective>` stops at the draft PR.
+- `/orchestrate --draft <objective>` stops at a draft PR where permitted.
 - Questions, planning and read-only reviews stay read-only. Audit shortcuts
   and headless runs receive no direct delivery grant.
 
-GitHub delivery requires authenticated Git and `gh`, and a valid
+The starting checkout limits the delivery mode. A starter policy keeps changes
+local. A policy allowing PRs but lacking readiness or merge permission stops at
+a draft. GitHub delivery requires authenticated Git and `gh`, and a valid
 `.pi/autonomy.yaml` **on the target's default branch**. Set `profile: guarded`
 and grant `create_worktrees`, `commit`, `push_branch`, `create_pr` under
 `permissions`. To merge, also grant `mark_pr_ready` and `merge.enabled`.
@@ -828,8 +835,8 @@ for the three low-risk deliveries and remaining qualification work.
   `/quick-audit` for a fast, narrow pass and `/audit` when you need wider
   coverage. State whether you want findings only or fixes too.
 - Use `/plan-implementation` when you want to review an approach before code
-  changes. Use `/orchestrate-auto` only when the repository's configured
-  authority matches the actions you want it to take.
+  changes. Use `/orchestrate-auto` to implement and recheck fixes within the
+  same scope as `/orchestrate`.
 - After a routed run, inspect its trace and compare usage from the orchestrator
   checkout. With the cached launcher, set `PI_ORCHESTRATOR_STATE_DIR` to the
   directory printed by `pico state-path`, then run

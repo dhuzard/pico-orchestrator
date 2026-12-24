@@ -294,6 +294,38 @@ def _checkpoint(parent: dict, *, reason: str, phase: str | None = None, worktree
     parent["checkpoint"] = {**live, "phase": phase, "reason": reason, "recorded_at": _now(), "sequence": sequence}
 
 
+def _direct_delivery(worktree: Path, head: str | None, requested: str) -> dict:
+    """A direct objective covers its own local changes. Policy can narrow that scope.
+
+    Choose a delivery ceiling before routing, including offline. This never grants
+    a GitHub write. Delivery still checks the live default branch before every write.
+    """
+    import autonomy_policy
+    import workspace_authorization
+
+    scope = {"requested_mode": requested, "mode": "local", "state": "awaiting", "repairs": 0}
+    try:
+        path = autonomy_policy.policy_path(worktree)
+        local = autonomy_policy.read_policy(path)
+        committed, _ = workspace_authorization.committed_policy(path.parent.parent, head) if head else (None, None)
+    except (autonomy_policy.AutonomyPolicyError, OSError, subprocess.TimeoutExpired):
+        return {**scope, "local_blocker": "AUTONOMY_POLICY_INVALID"}
+
+    # Neither deleting a committed restriction nor editing it in the checkout
+    # can turn a denial into the no-policy default.
+    for policy in (committed, local):
+        if policy is not None and (policy["profile"] == "manual" or
+                                   not all(policy["permissions"][key] for key in workspace_authorization.REQUIRED)):
+            return {**scope, "local_blocker": "MUTATION_AUTHORIZATION_REQUIRED"}
+    if requested == "local" or not committed or local != committed:
+        return scope
+    permissions = committed["permissions"]
+    if permissions["push_branch"] and permissions["create_pr"]:
+        merge = requested == "merge" and permissions["mark_pr_ready"] and permissions["merge"]["enabled"]
+        scope["mode"] = "merge" if merge else "draft"
+    return scope
+
+
 def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path = ROOT,
           owner_id: str | None = None, pid: int | None = None, delivery: str | None = None) -> dict:
     """Create the parent run; with `owner_id`, the caller is its recorded owner and takes its lease.
@@ -304,10 +336,8 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
     parent = {"target_repository": None, "policy_version": None, "phases": [],
               "mutations": {"github": 0, "code": 0}, "final_status": "IN_PROGRESS", "blocker_code": None,
               "context": empty_context(), "owner_id": _safe(owner_id, OWNER_RE, "owner id")}
-    if delivery is not None:
-        if delivery not in ("merge", "draft", "local") or owner_id is None:
-            raise ParentRunError("delivery needs a command scope and an owned run")
-        parent["delivery"] = {"mode": delivery, "state": "awaiting", "repairs": 0}
+    if delivery is not None and (delivery not in ("merge", "draft", "local") or owner_id is None):
+        raise ParentRunError("delivery needs a command scope and an owned run")
     if engine.execution_profile() == "trio":
         parent["execution_profile"] = "trio"
     record = provenance.start_run(repo_root, backlog_id=None, github_issue=None,
@@ -325,6 +355,8 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
                 # A malformed policy cannot authorize extra work. Keep read-only diagnostics available.
                 parent["repair_limit"] = 0
         _checkpoint(parent, reason="run_start", phase="start", worktree=worktree)
+        if delivery is not None:
+            parent["delivery"] = _direct_delivery(worktree, parent["checkpoint"]["head"], delivery)
         provenance.update_parent_orchestration(repo_root, record["run_id"], parent)
         if owner_id is not None:
             lease = run_lease.acquire(record["run_id"], owner_id, pid=pid, repo_root=repo_root)["lease"]
@@ -340,6 +372,8 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
     current = provenance.get_run(repo_root, record["run_id"])["parent_orchestration"]
     result = {"run_id": record["run_id"], "target_repository": current["target_repository"],
               "status": current["final_status"], "blocker_code": current["blocker_code"]}
+    if "delivery" in current:
+        result["delivery"] = current["delivery"]
     if lease is not None and current["final_status"] == "IN_PROGRESS":
         result["lease"] = lease
     return result
@@ -1732,6 +1766,8 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         provenance.update_parent_orchestration(repo_root, run_id, parent)
         return {**parent, "retry_gate": gate}
     elif kind == "wave":
+        if event["status"] == "integrating" and (blocker := parent.get("delivery", {}).get("local_blocker")):
+            raise ParentRunError("target policy prevents local integration", error_code=blocker)
         _wave_event(parent, event)
         if event["status"] == "integrating":
             # Before integration mutates the parent checkout: a crash mid-integration is then drift.
@@ -1744,6 +1780,8 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
         if "workspace_bound" in event and event["workspace_bound"] is not True:
             raise ParentRunError("invalid checkpoint event")
         if event.get("workspace_bound") is True:
+            if blocker := parent.get("delivery", {}).get("local_blocker"):
+                raise ParentRunError("target policy prevents local worktree binding", error_code=blocker)
             # A bound worktree is the evidence that a mutating step may have run for this task and route epoch.
             # `bound_epochs` keeps every epoch that bound one (an escalation never forgets the old route's
             # worktree); `workspace_bound` stays true until an integrated wave covers the task.
@@ -1847,7 +1885,9 @@ def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = Non
                                  error_code="PARENT_REVIEW_MISSING")
         delivery = parent.get("delivery")
         integrated = sum(w["status"] == "integrated" for w in parent.get("waves") or [])
-        if delivery and integrated and delivery["mode"] != "local":
+        if delivery and integrated and delivery["mode"] == "local":
+            delivery.update(state="local", waves=integrated)
+        elif delivery and integrated:
             goal = "merged" if delivery["mode"] == "merge" else "draft"
             if delivery["state"] != goal or delivery.get("waves") != integrated:
                 raise ParentRunError("call orchestration_record deliver on the integrated branch before completion",

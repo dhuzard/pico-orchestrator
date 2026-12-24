@@ -20,7 +20,7 @@ OWNER = "test-driver"
 
 
 class Target:
-    def __init__(self, tmp_path, monkeypatch, mode="merge", trio=True):
+    def __init__(self, tmp_path, monkeypatch, mode="merge", trio=True, policy="full"):
         self.root, self.path, self.remote = tmp_path, tmp_path / "work", tmp_path / "remote.git"
         self.path.mkdir()
         (self.root / "schemas").symlink_to(ROOT / "schemas", target_is_directory=True)
@@ -46,14 +46,23 @@ class Target:
             return real_run(argv, *args, **kwargs)
 
         monkeypatch.setattr(subprocess, "run", offline)
+        self.policy = yaml.safe_load((ROOT / ".pi/autonomy.yaml").read_text())
+        self.policy["permissions"]["merge"]["required_checks"] = ["test"]
+        if policy != "absent":
+            path = self.path / ".pi/autonomy.yaml"
+            path.parent.mkdir()
+            if policy == "starter":
+                self.policy = yaml.safe_load((ROOT / "templates/autonomy.yaml").read_text())
+            if policy == "draft":
+                self.policy["permissions"]["merge"]["enabled"] = False
+            path.write_text(yaml.safe_dump(self.policy))
+            self.git("add", ".pi/autonomy.yaml")
         self.git("commit", "--allow-empty", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD")
         self.run_id = parent.start(worktree=self.path, repo_root=self.root, owner_id=OWNER,
                                    pid=os.getpid(), delivery=mode)["run_id"]
         self.branch = f"pico/{self.run_id}/delivery"
         self.git("switch", "-qc", self.branch)
-        self.policy = yaml.safe_load((ROOT / ".pi/autonomy.yaml").read_text())
-        self.policy["permissions"]["merge"]["required_checks"] = ["test"]
         self.writes, self.reviews, self.pr = [], [], None
         self.method = "--merge"
         self.decision, self.merge_state = "", "CLEAN"
@@ -159,6 +168,58 @@ class Target:
 @pytest.fixture
 def target(tmp_path, monkeypatch):
     return Target(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("policy", ["absent", "starter"])
+@pytest.mark.parametrize("trio", [True, False])
+def test_direct_objective_completes_locally_without_publication(tmp_path, monkeypatch, policy, trio):
+    x = Target(tmp_path, monkeypatch, policy=policy, trio=trio)
+    scope = parent.status(x.run_id, repo_root=x.root, worktree=x.path)["delivery"]
+    assert scope == {"mode": "local", "requested_mode": "merge", "state": "awaiting", "repairs": 0}
+    with patch.object(x, "default_branch", side_effect=AssertionError("unexpected GitHub access")):
+        with pytest.raises(delivery.gate.Blocked, match="SCOPE_EXCEEDED"):
+            x.step(mode="draft")
+        # A later policy in the candidate cannot turn a local run into a publisher.
+        assert x.step()["state"] == "local"
+        assert x.finish()["outcome"] == "completed"
+    assert x.writes == [] and x.record()["delivery"]["state"] == "local"
+    if policy == "absent":
+        assert not (x.path / ".pi").exists()
+
+
+def test_default_stops_at_permitted_draft(tmp_path, monkeypatch):
+    x = Target(tmp_path, monkeypatch, policy="draft")
+    assert x.record()["delivery"]["mode"] == "draft"
+    assert x.step()["state"] == "draft"
+    assert x.finish()["outcome"] == "completed"
+    assert x.writes == ["draft"]
+
+
+@pytest.mark.parametrize("restriction", ["commit", "create_worktrees", "malformed", "symlink", "manual"])
+def test_explicit_restrictions_keep_read_only_work_available(tmp_path, monkeypatch, restriction):
+    x = Target(tmp_path, monkeypatch)
+    policy_path = x.path / ".pi/autonomy.yaml"
+    if restriction == "manual":
+        x.policy["profile"] = "manual"
+    elif restriction in ("commit", "create_worktrees"):
+        x.policy["permissions"][restriction] = False
+    policy_path.write_text(yaml.safe_dump(x.policy) if restriction != "malformed" else "profile: [")
+    if restriction == "symlink":
+        policy_path.unlink()
+        policy_path.symlink_to("missing")
+    x.git("add", ".pi/autonomy.yaml")
+    x.git("commit", "-qm", "restrict")
+    policy_path.unlink()  # A local deletion must not erase a committed restriction.
+    result = parent.start(worktree=x.path / ".pi", repo_root=x.root, owner_id=OWNER,
+                          pid=os.getpid(), delivery="local")
+    assert result["status"] == "IN_PROGRESS"
+    code = "AUTONOMY_POLICY_INVALID" if restriction in ("malformed", "symlink") else "MUTATION_AUTHORIZATION_REQUIRED"
+    assert result["delivery"]["local_blocker"] == code
+    with pytest.raises(parent.ParentRunError) as exc:
+        parent.record_event(result["run_id"], {"kind": "checkpoint", "phase": "T1",
+                            "reason": "worker_approval", "workspace_bound": True}, repo_root=x.root, owner_id=OWNER)
+    assert exc.value.error_code == code
+    assert x.writes == []
 
 
 def test_one_objective_through_ci_review_and_verified_merge(target):

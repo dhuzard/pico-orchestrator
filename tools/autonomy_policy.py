@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import stat
 import subprocess
 from pathlib import Path
 
@@ -75,17 +76,28 @@ def validate(data: object) -> list[str]:
             for error in sorted(validator.iter_errors(data), key=str)]
 
 
-def limits(worktree: Path) -> dict:
-    path = policy_path(worktree)
-    if not path.is_file():
-        return {"ok": True, "source": "default", **DEFAULTS, "worker_sandbox": worker_sandbox(None)}
+def read_policy(path: Path) -> dict | None:
+    """Return a validated policy, distinguishing a missing file from an invalid one."""
+    if path.parent.is_symlink() or path.is_symlink():
+        raise AutonomyPolicyError("autonomy policy path is a symlink")
     try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise AutonomyPolicyError("autonomy policy is not a regular file")
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise AutonomyPolicyError("autonomy policy is unreadable") from exc
     issues = validate(data)
     if issues:
         raise AutonomyPolicyError(issues[0])
+    return data
+
+
+def limits(worktree: Path) -> dict:
+    data = read_policy(policy_path(worktree))
+    if data is None:
+        return {"ok": True, "source": "default", **DEFAULTS, "worker_sandbox": worker_sandbox(None)}
     configured = data.get("limits", {})
     optional = {name: configured[name] for name in ("max_lead_calls", "lead_calls_warn_at", "failure_retry_budget") if name in configured}
     return {"ok": True, "source": str(RELATIVE_PATH), **optional,

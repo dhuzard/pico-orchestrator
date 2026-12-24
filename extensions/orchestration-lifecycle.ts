@@ -214,6 +214,17 @@ function providerObjectUnion<T extends TObject[]>(variants: [...T]) {
 }
 
 type Json = Record<string, unknown>;
+
+/** Only the owned run record can confirm a direct command, including after resume. */
+function directStatus(delivery: Json | undefined): string {
+  if (!delivery) return "";
+  const { requested_mode: _requested, ...effective } = delivery;
+  const prefix = " Direct delivery " + JSON.stringify(effective) + ".";
+  if (delivery.local_blocker) return prefix + " Target policy restricts this run to read-only work.";
+  return prefix + " The direct objective authorizes local worktrees and commits for requested changes, " +
+    "including research artifacts and repairs. No extra grant or policy file is needed. Read-only tasks stay read-only." +
+    (delivery.mode === "local" ? " Finish locally after validation. No GitHub writes." : "");
+}
 type CheckoutSnapshot = { digest: string; status: string[]; statusCount: number };
 /** Why a parent-checkout snapshot could not be taken: metadata only, never Git output, paths or file contents. */
 type SnapshotFailure = { operation: string; suboperation: string | null; error_kind: string; exit_code: number | null;
@@ -534,7 +545,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   const snapshotBudgetMs = snapshotTimeoutMs(options.snapshotTimeoutMs);
   let launch: { digest: string; mode: string; cwd: string } | undefined;
   let delivering = false;
-  let directRun = false;
+  let directRun: Json | undefined;
   let pendingDelivery: string | null = null;
   pi.events?.on("pico:direct", (value) => {
     const data = value as Json;
@@ -736,7 +747,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     parentFailure = null;
     // Runtime permissions, waves, and worker handles are deliberately not restored.
     resetRunState();
-    directRun = !!result.delivery;
+    directRun = result.delivery as Json | undefined;
     for (const phase of Array.isArray(result.reroute_phases) ? result.reroute_phases : []) {
       if (typeof phase === "string") pendingReroutes.add(phase);
     }
@@ -807,7 +818,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     return false;
   }
   function resetRunState(): void {
-    directRun = false;
+    directRun = undefined;
     pendingDelivery = null;
     runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
     approvals.clear(); pendingRoutes.clear(); workspaces.clear(); snapshots.clear();
@@ -1356,7 +1367,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     runId = typeof result.run_id === "string" ? result.run_id : null;
     if (runId) { lastRunId = runId; lastTerminal = null; persist(true); leaseGranted(result); }
     resetRunState();
-    directRun = args.includes("--delivery");
+    directRun = result.delivery as Json | undefined;
     parentBlocked = !runId || result.status !== "IN_PROGRESS";
     parentFailure = parentBlocked ? result : null;
     if (parentBlocked) {
@@ -2377,7 +2388,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     implicitOpen.delete(waveId);
     implicitEpoch.delete(waveId);
     if (activeWave?.id === waveId) activeWave = null;
-    if (directRun) pendingDelivery = "Finish any remaining phases and call orchestration_record deliver.";
+    if (directRun) pendingDelivery = directRun.mode === "local"
+      ? "Complete remaining work and validation, then call orchestration_record finish. Report the local branch and commit."
+      : "Finish any remaining phases and call orchestration_record deliver.";
     return reply(true, `Wave ${waveId} integrated. ` +
       (pendingDelivery ?? "The parent checkout snapshot is re-based. Plan the next dependency-ready wave."),
       { wave_id: waveId, digest: rebased.snapshot.digest });
@@ -2386,7 +2399,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   pi.registerTool({
     name: "orchestration_record",
     label: "Record parent orchestration outcome",
-    description: "Parent only. For direct implementation runs call deliver with the integration path, a PR-safe title, summary and criteria after completing the phases. It waits for CI and review and merges when authorized. Record phases, workers, child runs, mutation counts, concise numbered interaction summaries, or final status; bind mutating steps to prepared worktrees; declare waves; and bracket integration. Required fields by action: bind_workspace needs step_id and path; declare_wave needs wave_id and nonempty tasks; integrate_begin, integrate_end and integrate_abort need wave_id; event needs a nested event object, never a JSON string; finish needs status; status needs no other fields. A COMPLETED finish may include integrate_wave_id to explicitly end an already-begun integration through its normal checks before the completion checks, in one call. Do not record directive or feedback interactions: the extension records each worker call itself, with task, step, route, a contract excerpt and digest, and a bounded result summary, digest and commit (the full text stays in the Pi session transcript). Record a decision interaction only for your own judgment, with task/step ids and optional reply_to. Never include prompts, raw outputs, transcripts, or issue bodies.",
+    description: "Parent only. For local mode, finish after validation without GitHub writes. For direct GitHub delivery call deliver with the integration path, a PR-safe title, summary and criteria after completing the phases. It waits for CI and review and merges when authorized. Record phases, workers, child runs, mutation counts, concise numbered interaction summaries, or final status; bind mutating steps to prepared worktrees; declare waves; and bracket integration. Required fields by action: bind_workspace needs step_id and path; declare_wave needs wave_id and nonempty tasks; integrate_begin, integrate_end and integrate_abort need wave_id; event needs a nested event object, never a JSON string; finish needs status; status needs no other fields. A COMPLETED finish may include integrate_wave_id to explicitly end an already-begun integration through its normal checks before the completion checks, in one call. Do not record directive or feedback interactions: the extension records each worker call itself, with task, step, route, a contract excerpt and digest, and a bounded result summary, digest and commit (the full text stays in the Pi session transcript). Record a decision interaction only for your own judgment, with task/step ids and optional reply_to. Never include prompts, raw outputs, transcripts, or issue bodies.",
     parameters: providerObjectUnion([
       Type.Object({ action: Type.Literal("status") }, { additionalProperties: false }),
       Type.Object({ action: Type.Literal("deliver"), path: Type.String({ minLength: 1 }),
@@ -2610,7 +2623,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         : `Worker override refused (${code}); nothing changed and the run is not blocked. Record a different judgment or leave the worker as recorded.`)
         : ok ? (params.action === "status"
           ? `Parent orchestration record ${observedRunId} is ready (ok: true, active: ${runId !== null}).` +
-            (result.delivery ? " Direct delivery " + JSON.stringify(result.delivery) + "." : "") +
+            directStatus(result.delivery as Json | undefined) +
             (leadLimit && runId ? ` Lead calls: ${leadLimit.calls} of ${leadLimit.max}${leadLimit.reached ? " (limit reached: finish now)" : ""}.` : "")
         : params.action === "finish" ? completionSummary(result, observedRunId)
         : "Parent orchestration trace updated.")

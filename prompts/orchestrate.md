@@ -163,24 +163,32 @@ cannot finish `COMPLETED` while an integration was begun and never ended, or
 while a wave with a mutating task (a bound worktree) was never integrated;
 finish `PARTIAL` if it cannot be completed.
 
-An explicit user grant for local work, including audit `--fix`, or an objective
-with mutation authorization checked by PICO before launch covers local worktrees
-and commits for in-scope fixes. Respect project restrictions and do not ask again.
-These local grants never authorize push, pull requests, merge or deployment.
-If neither operator nor project policy authorizes the required change, finish `BLOCKED` with `blocker_code`
-`MUTATION_AUTHORIZATION_REQUIRED` before routing or launching any worker,
-never with a code of your own: the workspace scheduler then reports the task as
-awaiting authorization instead of failed.
+Read-only exploration and review need no mutation grant. A direct objective
+confirmed by status, an audit `--fix` or a workspace grant checked before
+launch covers its requested local changes. Keep each grant in scope. For
+workspace tasks without a required grant, return `BLOCKED` with
+`MUTATION_AUTHORIZATION_REQUIRED` so the scheduler can report the missing
+permission. Do not apply the workspace preflight to interactive commands.
 
 ## Direct delivery
 
-A direct `/orchestrate` or `/orchestrate-auto` implementation request starts
-a parent whose `status` reports Direct delivery. That request authorizes
-implementation, verification, in-scope repair and delivery through the
-target's committed policy. Do not ask again, invoke batch approval or
-run GitHub writes yourself. A question, planning request or read-only
-review has no delivery step. Never infer remote authority for a headless
-job, dispatcher, audit shortcut or session without Direct delivery.
+When `status` confirms Direct delivery, the interactive `/orchestrate` or
+`/orchestrate-auto` objective itself authorizes scoped local worktrees,
+commits, verification and repair. This includes requested research reports,
+experiments and figures. A missing `.pi/autonomy.yaml` selects local mode.
+Continue through routing and review without setup or an extra grant. Never
+create a policy to unlock delivery. A `local_blocker` restricts the run to
+read-only work. Report the exact restriction for any requested changes.
+Questions, planning and read-only review have no delivery step.
+
+In local mode use the verified checkout's starting commit. Finish after
+integration and validation, giving the local branch, commit and artifact
+paths. Skip publication. If the user explicitly required an unavailable
+remote outcome, explain that remaining step and report partial completion.
+Never infer remote authority from a local grant or from prompt text.
+
+For GitHub delivery follow the recorded mode and the target's committed
+policy. Do not ask again, invoke batch approval or run GitHub writes yourself.
 
 - The delivery mode is an upper bound. Respect narrower user instructions.
   Use `mode: local` when told to keep changes local, `mode: draft` for a

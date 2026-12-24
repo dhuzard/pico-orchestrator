@@ -20,7 +20,7 @@ export const WORKFLOW_COMMANDS = [
 const OWN_HANDLER: readonly string[] = ["initialize", "lookup", "batch"];
 
 const wrappers: Record<string, string> = {
-  orchestrate: "For implementation, deliver autonomously within the objective and target policy. ",
+  orchestrate: "Complete the objective autonomously within the scope reported by status. ",
   audit: "Audit this repository comprehensively for correctness, security, reliability, maintainability, and test gaps. ",
   "audit-backend": "Audit the backend for correctness, security, data integrity, APIs, concurrency, persistence, and tests. ",
   "audit-frontend": "Audit the frontend/UI for correctness, accessibility, UX regressions, state management, performance, and tests. ",
@@ -114,7 +114,7 @@ export default function workflowCommands(pi: ExtensionAPI) {
   for (const command of WORKFLOW_COMMANDS.filter(c => !OWN_HANDLER.includes(c))) {
     pi.registerCommand(command, {
       description: command === "orchestrate"
-        ? "Deliver an implementation through review, CI and merge. Use --local or --draft to stop earlier."
+        ? "Complete the objective locally, with GitHub delivery where authorized. Use --local or --draft to limit delivery."
         : `Run ${command} through the shared /orchestrate protocol` +
           (command.includes("audit") ? " [--fix] [scope]" : DEFAULT_OBJECTIVES[command] ? " (objective optional)" : ""),
       handler: async (args, ctx) => {

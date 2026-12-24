@@ -28,6 +28,11 @@ This exercise consumes real usage. Inspect the returned model identifiers, both 
 
 With an updated installed launcher **and** runtime, use `pico run . --trio`. Place `--trio` before `--repo` with the local script. For headless runs export `PICO_PROFILE=trio` before `pico exec start` and retain it on resume. A run cannot switch profiles on resume. Unset the variable for the default profile. Do not combine trio with API-budget or benchmark launches.
 
+For a direct `/orchestrate` or `/orchestrate-auto` request, a repository
+without `.pi/autonomy.yaml` runs in local mode. The same two reviews apply
+to requested scripts, tests and reports. Pico can finish on a local branch
+without setup, publication or a second approval.
+
 ## Who does what
 
 | Role | Model and runtime | Responsibility |

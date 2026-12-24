@@ -1013,6 +1013,7 @@ Who else reads autonomy permissions (issue #39 audit):
 | Garden one-shot grant | in-process override for one reviewed plan | **removed** (#59): whoever held the session token, an agent included, could confirm it |
 | `github_integration.execute`, `backlog github-push` | GitHub write | default-branch policy on GitHub (#58), see "Issue and comment writes" below |
 | `headless_run.mutation_permitted` | decides whether `start` needs `--allow-mutation` for a local run | working tree, left: it can only add a prompt for the operator, it authorizes no GitHub write |
+| `parent_orchestration._direct_delivery` | limits an interactive command to local work, draft or merge | target HEAD and checkout at launch. GitHub writes still require live default-branch authorization |
 | `autonomy_policy.limits` (`parallel_tasks`, `open_prs`, `pr_granularity`) | local scheduling | working tree, left |
 | Garden permissions panel | display and `set_permission`/`commit_policy` | checkout, left; its preview and panel say that publication and issue and comment writes ignore it until the change is committed and pushed to the default branch |
 
@@ -3404,11 +3405,23 @@ close guard before issue closure. Workers may never perform GitHub writes.
 
 For direct interactive delivery, `extensions/workflow-commands.ts` sends the
 lifecycle a one-use command event bound to the prompt digest and working
-directory. The parent run records the delivery mode. Only that run's owner
+directory. The parent records `requested_mode` and effective `mode` after
+checking the target identity. Only that run's owner
 can advance `orchestration_record` action `deliver`. A saved session recovers
 the same branch, PR, head, repair count and last observed state. The runtime
 polls GitHub without spending a model turn per check and keeps the lease
 alive. Restart the saved session after an interruption.
+
+A direct objective covers worktrees and commits needed for the requested
+changes. No file is written to grant permission. The parent starts in local
+mode when the policy is absent, differs from the committed copy or lacks
+publication permissions. An invalid policy, manual profile or explicit denial
+of worktrees or commits in either copy sets `local_blocker`. Read-only work
+can continue. When both policies agree, draft requires push and PR permissions.
+Merge additionally requires readiness and merge permissions. The command can
+always narrow this scope. Resume preserves it. Local work can finish after
+integration, review and validation without calling the GitHub delivery action.
+Scheduled workspaces and headless jobs retain their own authorization rules.
 
 `tools/orchestrate_delivery.py` checks completed work, risk, integrated paths
 and independent review. It calls `github_integration.publish` with the parent
