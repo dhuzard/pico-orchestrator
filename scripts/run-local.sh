@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ORCH_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${1:-}" == "configure" ]]; then
+  shift
+  exec python3 -B "$ORCH_REPO/tools/project_preferences.py" "$@"
+fi
 # `run-local.sh workspace init [...]` builds a workspace manifest in the
 # caller's directory; nothing below (target, model config, backend, Pi) applies.
 # A target directory literally named `workspace` followed by a Pi argument
@@ -52,6 +56,9 @@ if [[ -f "$model_config" ]]; then
   python3 "$ORCH_REPO/tools/model_profiles.py" --config "$model_config" validate >/dev/null
   echo "pi-coding-orchestrator: model config $model_config" >&2
 fi
+saved="$(python3 "$ORCH_REPO/tools/project_preferences.py" . --launch)"
+read -r team thinking <<< "$saved"
+if [[ -z "${PICO_PROFILE:-}" && "$team" == trio ]]; then export PICO_PROFILE=trio; fi
 # Pin the exact Claude executable before Pi loads extensions; routed
 # preflight fails closed (BACKEND_IDENTITY_UNINITIALIZED) without it.
 backend_identity="$(python3 "$ORCH_REPO/tools/claude_backend.py" "$PWD")"
@@ -67,6 +74,6 @@ if [[ -n "${PICO_PROFILE:-}" ]]; then
   agy_pin="$(python3 "$ORCH_REPO/tools/pico_trio.py" pin)"
   export PI_ORCHESTRATOR_AGY_IDENTITY="$agy_pin"
   lead_model="$(python3 "$ORCH_REPO/tools/pico_trio.py" lead)"
-  set -- --model "$lead_model" --thinking high "$@"
+  set -- --model "$lead_model" --thinking "$thinking" "$@"
 fi
 exec pi -e "$ORCH_REPO/extensions/model-router.ts" -e "$ORCH_REPO/extensions/workflow-commands.ts" -e "$ORCH_REPO/extensions/mission-controller.ts" -e "$ORCH_REPO/extensions/orchestration-lifecycle.ts" "$@"

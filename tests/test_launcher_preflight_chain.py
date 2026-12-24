@@ -346,6 +346,26 @@ class UseLatestCacheTest(_CacheFixture):
         self.assertEqual(self.preflight(self.route(), launch["pin"])["status"], "READY")
         self.assert_no_inference_and_clean_target()
 
+    def test_saved_trio_launch_and_doctor_read_the_same_personal_settings(self):
+        env = {"XDG_CONFIG_HOME": str(self.base / "prefs"), "PICO_PROFILE": ""}
+        agy = self.bin / "agy"
+        agy.write_text("#!/bin/sh\necho 'gemini-4-neon-high Neon'\n")
+        agy.chmod(0o755)
+        setup = self.use_latest("configure", str(self.target), "--preset", "hunt", "--trio", "--thinking", "medium",
+                                "--instructions", "keep this private", env_extra=env)
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        launch = self.use_latest("run", str(self.target), env_extra=env)
+        self.assertEqual(launch.returncode, 0, launch.stderr)
+        args = json.loads(self.capture.read_text())["args"]
+        self.assertEqual(args[args.index("--thinking") + 1], "medium")
+        self.assertEqual(args[args.index("--model") + 1], "openai-codex/gpt-6.3-astra")
+        doctor = self.use_latest("doctor", str(self.target), "--json", env_extra=env)
+        report = json.loads(doctor.stdout)
+        self.assertEqual(report["project"]["preset"], "hunt")
+        self.assertIn("agy_neon", report["checks"])
+        self.assertNotIn("keep this private", doctor.stdout)
+        self.assert_no_inference_and_clean_target()
+
     def test_pico_models_config_is_user_owned_and_propagated_to_run(self):
         model_config = self.base / "user-config" / "models.yaml"
         env_extra = {"PI_ORCHESTRATOR_MODEL_CONFIG": str(model_config)}

@@ -100,6 +100,29 @@ The target's `limits.repair_attempts` sets the allowance (five by default).
 Plain `/audit` stays diagnostic. `--fix` requests local work and commits only.
 See [how the repair loop works](docs/three-model-review.md#fixing-findings-without-restarting-the-task).
 
+## Personalize a project
+
+Open `/pico` in a running Pi session. Choose **Hunt** to test competing clues,
+**Research** to track evidence and uncertainty, **Coding** to implement and test,
+or **Audit** to prioritize reproducible findings. You can also set the response
+language, add instructions, save a frequent objective or change each reviewer's
+focus. Team and thinking choices apply on the next launch. Other changes apply
+to the next workflow command.
+
+The same settings are available from the terminal.
+
+```sh
+pico configure . --preset hunt --trio --language French --delivery local \
+  --link ../source-notes --save hunt-next "Test the strongest unresolved clue against a rival explanation."
+pico doctor .
+pico run .
+```
+
+In Pi, `/pico hunt-next` inserts the saved `/orchestrate` request in the editor.
+Press Enter to launch it. Use `pico configure .` to inspect settings or
+`pico configure . --reset` to remove them. [Project preferences](docs/project-preferences.md)
+covers workspace imports, reviewer prompts and delivery limits.
+
 ## Documentation
 
 - [Technical reference](docs/technical-reference.md): policy architecture,
@@ -702,12 +725,13 @@ pico prompt
 
 When running Pi through the helper, the loaded workflow commands are machine-checked against this registry:
 
-<!-- workflow-command-registry --> /initialize /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto /batch
+<!-- workflow-command-registry --> /initialize /pico /lookup /orchestrate /audit /audit-backend /audit-frontend /quick-audit /plan-implementation /update-agents /orchestrate-auto /batch
 
 ### Choose a command
 
 | Command | Use it for | Example |
 | --- | --- | --- |
+| `/pico` | Personalize a checkout, link sources or insert a saved prompt into the editor. | `/pico` or `/pico hunt-next` |
 | `/initialize` | Create missing project-local configuration conservatively. | `/initialize` |
 | `/lookup <question>` | Answer one bounded, read-only repository question directly in Pi. It does not start an orchestration run, so it does not produce a parent trace. | `/lookup Which file defines the published guide URL?` |
 | `/orchestrate <objective>` | Implement, review, fix, test and deliver a change under the repository's policy. Use `--local` or `--draft` to stop earlier. | `/orchestrate Fix the metadata save race and add a regression test.` |
@@ -720,7 +744,7 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | `/orchestrate-auto <objective>` | Implement, test and repair verified findings within the authorized scope. | `/orchestrate-auto Fix the failing metadata tests and open a PR.` |
 | `/batch prepare\|plan\|approve\|run\|status\|pause\|resume\|cancel` | Turn GitHub issues into a reviewed, authorized delivery batch for the opt-in dispatcher. | `/batch prepare #42 #43 max 6 hours, 2 repairs, medium risk, automatic merge` |
 
-All commands in the table except `/initialize`, `/lookup` and `/batch` use the shared
+All commands in the table except `/initialize`, `/pico`, `/lookup` and `/batch` use the shared
 orchestration protocol. `/audit`, `/audit-backend`, `/audit-frontend`,
 `/quick-audit`, and `/update-agents` have default objectives when called without
 arguments. `/lookup`, `/orchestrate`, `/plan-implementation`, and

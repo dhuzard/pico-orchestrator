@@ -177,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     print("     or, if --copy-extension was used: .pi/scripts/run-local.sh .")
     print("     Plain `pi` does not load the orchestrator, its backend pin, or its safety checks.")
     print("  3. Inside Pi, use /initialize to re-check conservative project setup, then /orchestrate, /audit, or /deliver.")
+    print("  Optional · /pico personalizes this checkout. See pico configure --help for presets and linked repositories.")
     return 0
 
 

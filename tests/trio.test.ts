@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -55,7 +55,15 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
   execFileSync("git", ["-C", target, "-c", "user.name=Pico", "-c", "user.email=pico@example.org",
     "commit", "-q", "--allow-empty", "-m", "fixture"]);
   execFileSync("git", ["-C", target, "remote", "add", "origin", "git@github.com:Examplecorp/examplelab.git"]);
-  const launcher = [join(root, "scripts/run-local.sh"), target, "--trio"];
+  const runner = join(root, "scripts/run-local.sh");
+  const privateRoot = join(home, "temporary root");
+  mkdirSync(privateRoot);
+  env.CLAUDE_CODE_TMPDIR = privateRoot;
+  const launcher = [runner, target];
+  if (scenario === "local") {
+    execFileSync("bash", [runner, "configure", target, "--preset", "hunt", "--delivery", "local", "--trio",
+      "--thinking", "medium", "--opus-focus", "Check invented constraints", "--neon-focus", "Check source dates"]);
+  } else launcher.push("--trio");
   executable(dir, "pi", "print(json.dumps([sys.argv[1:], os.environ['PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY'], os.environ['PI_ORCHESTRATOR_AGY_IDENTITY'], os.environ['PICO_PROFILE']]))");
   const check = [
     "assert not any(k in os.environ for k in ('GH_TOKEN','GEMINI_API_KEY','ANTHROPIC_API_KEY'))",
@@ -66,18 +74,25 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
     "assert 'diff evidence' in body and 'one branch' in body and 'both branches' not in body",
   ].join("\n");
   executable(dir, "claude", [
+    "tmp = os.environ['CLAUDE_CODE_TMPDIR']",
+    "assert os.path.dirname(tmp) == " + JSON.stringify(privateRoot),
+    "assert os.stat(tmp).st_mode & 0o777 == 0o700 and os.stat(tmp).st_uid == os.getuid()",
+    "os.mkdir(os.path.join(tmp, 'claude-' + str(os.getuid())))",
     "if sys.argv[1] == '--version': print('2.1.354 (Claude Code)'); sys.exit(0)",
     "if sys.argv[1] == 'auth': print(json.dumps(dict(loggedIn=True, authMethod='claude.ai'))); sys.exit(0)",
     check, "assert sys.argv[sys.argv.index('--model')+1]=='claude-opus-5-6'",
     "assert sys.argv[sys.argv.index('--tools')+1]=='' and '--strict-mcp-config' in sys.argv",
     "assert 'counterexamples' in body",
+    ...(scenario === "local" ? ["assert 'Check invented constraints' in body and 'Check source dates' not in body"] : []),
     "print(json.dumps(dict(type='result', is_error=False, subtype='success', num_turns=1, modelUsage={'claude-opus-5-6':{}}, usage={'input_tokens':22}, result=" + JSON.stringify(JSON.stringify(answer)) + ")))",
   ].join("\n"));
   executable(dir, "agy", [
+    "assert 'CLAUDE_CODE_TMPDIR' not in os.environ",
     "if sys.argv[1]=='models': print('gemini-4-neon-high  Gemini Neon (High)'); sys.exit(0)",
     check, "assert sys.argv[sys.argv.index('--mode')+1]=='plan' and sys.argv[sys.argv.index('--model')+1]=='gemini-4-neon-high'",
     "assert '--sandbox' in sys.argv and 'verdict' in json.loads(sys.argv[sys.argv.index('--json-schema')+1])['required']",
     "assert 'interfaces' in json.loads(body)['message']['content']",
+    ...(scenario === "local" ? ["assert 'Check source dates' in body and 'Check invented constraints' not in body"] : []),
     "print(" + JSON.stringify(JSON.stringify(init)) + ")",
     "print(" + JSON.stringify(JSON.stringify({ event: "result", result })) + " if 'repaired' in body else " +
       JSON.stringify(JSON.stringify({ event: "result", result: { ...result, response: JSON.stringify(problem) } })) + ")",
@@ -86,14 +101,16 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
   const [argv, claudePin, agyPin, profile] = JSON.parse(execFileSync("bash", launcher, { encoding: "utf8" }));
   assert.equal(argv[argv.indexOf("--model") + 1], astra);
   assert.equal(profile, "trio");
+  assert.equal(argv[argv.indexOf("--thinking") + 1], scenario === "local" ? "medium" : "high");
   Object.assign(env, { PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY: claudePin, PI_ORCHESTRATOR_AGY_IDENTITY: agyPin, PICO_PROFILE: profile });
   const hooks = new Map<string, (...args: any[]) => any>(), tools = new Map<string, any>();
   const commands = new Map<string, any>();
-  let direct: ((v: unknown) => void) | undefined, prompt = "";
+  const events = new Map<string, (v: unknown) => void>();
+  let prompt = "";
   const pi = {
     events: {
-      on(name: string, handler: (v: unknown) => void) { if (name === "pico:direct") direct = handler; },
-      emit(name: string, value: unknown) { if (name === "pico:direct") direct?.(value); },
+      on(name: string, handler: (v: unknown) => void) { events.set(name, handler); },
+      emit(name: string, value: unknown) { events.get(name)?.(value); },
     },
     registerCommand(name: string, spec: unknown) { commands.set(name, spec); },
     sendUserMessage(value: string) { prompt = value; },
@@ -126,6 +143,11 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
   const command = scenario === "audit" ? "audit" : scenario === "local" ? "orchestrate" : "orchestrate-auto";
   await commands.get(command).handler(mutate ? "Investigate x and save the experiment locally" : "Inspect x", ctx);
   await hook("before_agent_start", { prompt });
+  if (scenario === "local") {
+    assert.match(prompt, /rival explanations/);
+    // Edits apply only to the next objective, including during a repair round.
+    execFileSync("bash", [runner, "configure", target, "--opus-focus", "Changed for next run"]);
+  }
   const status = await record({ action: "status" });
   const started = status.details;
   assert.equal(started.result.delivery?.mode, mutate ? scenario : undefined);
@@ -254,6 +276,7 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
     const saved = execFileSync("git", ["-C", target, "show", `pico/${started.run_id}/delivery:app.py`], { encoding: "utf8" });
     assert.equal(saved, "x = 2\n");
   }
+  assert.deepEqual(readdirSync(privateRoot), []);
   const finished = await record({ action: "finish", status: "COMPLETED" });
   assert.equal(finished.details.ok, true, JSON.stringify(finished));
   const raw = readFileSync(join(state, "runs", started.run_id + ".json"), "utf8");
@@ -313,4 +336,9 @@ test("bounded review packets and a failing CLI never imply approval", async t =>
   const mismatch = await runPeerReview({ ...plan, tool: "OpusReview", backendModel: opus, executable: claude },
     new AbortController().signal);
   assert.equal(mismatch.details.blocker_code, "MODEL_BACKEND_MISMATCH");
+  executable(dir, "claude", "sys.exit('Temp directory /tmp/claude-1000 is owned by uid 0, expected 1000.')");
+  const failed = await runPeerReview({ ...plan, tool: "OpusReview", backendModel: opus, executable: claude },
+    new AbortController().signal);
+  assert.equal(failed.details.blocker_code, "WORKER_TEMP_DIRECTORY");
+  assert.match(failed.content[0].text, /CLAUDE_CODE_TMPDIR/);
 });

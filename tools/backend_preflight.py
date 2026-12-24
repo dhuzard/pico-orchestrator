@@ -36,7 +36,7 @@ def _blocked(code: str, step: dict, model: str, **details: Any) -> dict:
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(args, shell=False, capture_output=True, text=True, timeout=10)
+    return claude_backend.probe(args)
 
 
 PIN_ENV = "PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY"
@@ -162,6 +162,8 @@ def preflight(route: dict, available_tools: list[str], *, executable: str | None
             evidence["backend_executable"] = binary
             try:
                 version_result = run([binary, "--version"])
+            except claude_backend.TempDirectoryError as exc:
+                return _blocked("MODEL_BACKEND_CONFIG_INVALID", step, model, remediation=str(exc))
             except (OSError, subprocess.TimeoutExpired):
                 return _blocked("MODEL_BACKEND_UNAVAILABLE", step, model, required_tool=tool)
             installed = _version(version_result.stdout) if version_result.returncode == 0 else None
@@ -210,6 +212,8 @@ def preflight(route: dict, available_tools: list[str], *, executable: str | None
                 else:
                     auth_result = run([binary, "auth", "status", "--json"])
                     auth = json.loads(auth_result.stdout) if auth_result.returncode == 0 else {}
+            except claude_backend.TempDirectoryError as exc:
+                return _blocked("MODEL_BACKEND_CONFIG_INVALID", step, model, remediation=str(exc))
             except (OSError, subprocess.SubprocessError, ValueError):
                 auth = {}
             if not isinstance(auth, dict) or auth.get("loggedIn") is not True:

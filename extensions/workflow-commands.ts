@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { deliveryMode, personalize, projectPreferences, registerPreferences } from "./project-preferences.ts";
 import { registerBatchCommands } from "./batch-commands.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,12 +13,12 @@ const INIT = join(ROOT, "tools", "init_project.py");
 const ORCHESTRATE_CORE_PROMPT = join(ROOT, "prompts", "orchestrate-core.md");
 
 export const WORKFLOW_COMMANDS = [
-  "initialize", "lookup", "orchestrate", "audit", "audit-backend", "audit-frontend",
+  "initialize", "pico", "lookup", "orchestrate", "audit", "audit-backend", "audit-frontend",
   "quick-audit", "plan-implementation", "update-agents", "orchestrate-auto", "batch",
 ] as const;
 
 /** Commands with their own handler; every other one is a wrapper around the /orchestrate prompt. */
-const OWN_HANDLER: readonly string[] = ["initialize", "lookup", "batch"];
+const OWN_HANDLER: readonly string[] = ["initialize", "pico", "lookup", "batch"];
 
 const wrappers: Record<string, string> = {
   orchestrate: "Complete the objective autonomously within the scope reported by status. ",
@@ -104,11 +105,12 @@ export default function workflowCommands(pi: ExtensionAPI) {
         ctx.ui.setEditorText(result.stderr.trim() || "Initialization failed");
         return;
       }
-      ctx.ui.notify("Repository initialized; existing files were preserved", "info");
+      ctx.ui.notify("Repository initialized. Existing files were preserved. Use /pico to personalize this project.", "info");
       ctx.ui.setEditorText(result.stdout.trim());
     },
   });
 
+  registerPreferences(pi);
   registerBatchCommands(pi);
 
   for (const command of WORKFLOW_COMMANDS.filter(c => !OWN_HANDLER.includes(c))) {
@@ -122,18 +124,27 @@ export default function workflowCommands(pi: ExtensionAPI) {
         try {
           const direct = command === "orchestrate" || command === "orchestrate-auto";
           const option = direct && typeof args === "string" ? /^\s*--(local|draft)(?:\s+|$)/.exec(args) : null;
-          const mode = option?.[1] ?? "merge";
           const built = buildWorkflowPrompt(command, option ? args.slice(option[0].length) : args);
           if (!built.ok) {
             ctx.ui.notify(built.message, "error");
             return;
           }
+          const prefs = await projectPreferences(ctx.cwd);
+          if (prefs?.team === "trio" && process.env.PICO_PROFILE !== "trio") {
+            ctx.ui.notify("Trio is saved for this project. Restart with pico run . --trio to load Opus and Neon.", "error");
+            return;
+          }
+          const mode = deliveryMode(option?.[1] ?? "merge", prefs);
+          const prompt = personalize(built.prompt, prefs);
+          const digest = createHash("sha256").update(prompt).digest("hex");
+          if (prefs && (prefs.opus_focus || prefs.neon_focus)) {
+            pi.events?.emit("pico:review-focus", { digest, cwd: ctx.cwd,
+              OpusReview: prefs.opus_focus, GeminiReview: prefs.neon_focus });
+          }
           // A rendered prompt alone cannot turn a headless, audit or dispatcher run
           // into an autonomous publisher. Only a direct slash command arms it.
-          if (direct) pi.events?.emit("pico:direct", {
-            digest: createHash("sha256").update(built.prompt).digest("hex"), mode, cwd: ctx.cwd,
-          });
-          pi.sendUserMessage(built.prompt, {deliverAs:"followUp", expandPromptTemplates:false});
+          if (direct) pi.events?.emit("pico:direct", { digest, mode, cwd: ctx.cwd });
+          pi.sendUserMessage(prompt, {deliverAs:"followUp", expandPromptTemplates:false});
         } catch (error) {
           ctx.ui.notify(`/${command} failed: ${(error as Error).message}`, "error");
         }

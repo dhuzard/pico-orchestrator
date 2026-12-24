@@ -52,7 +52,8 @@ Usage:
   use-latest.sh pin [target-repo] [ref]
   use-latest.sh unpin [target-repo]
   use-latest.sh init|setup [target-repo] [--copy-extension] [--github-templates] [--overwrite]
-  use-latest.sh run [target-repo] [--repo owner/repository] [-- pi-args...]
+  use-latest.sh configure [target-repo] [--preset hunt|coding|research|audit] [--trio] [--link checkout] [--help]
+  use-latest.sh run [target-repo] [--trio] [--repo owner/repository] [-- pi-args...]
   use-latest.sh watch [target-repo] [--repo owner/repository | --all | --workspace <id|manifest> [--controls]] [--port 8765]
   use-latest.sh plan <workspace-manifest> [--json] [--no-access-check]
   use-latest.sh workspace init [--root DIR] [--output FILE] | --spec FILE [--output FILE] [--approve]
@@ -537,7 +538,13 @@ uninstall_pico() {
 launch_pi() {
   # Pin the exact Claude executable before Pi loads extensions; routed
   # preflight fails closed (BACKEND_IDENTITY_UNINITIALIZED) without it.
-  local backend_identity
+  local backend_identity saved team thinking
+  thinking=high
+  if [[ -f "$RUNTIME/tools/project_preferences.py" ]]; then
+    saved="$(python3 "$RUNTIME/tools/project_preferences.py" . --launch)"
+    read -r team thinking <<< "$saved"
+    if [[ -z "${PICO_PROFILE:-}" && "$team" == trio ]]; then export PICO_PROFILE=trio; fi
+  fi
   backend_identity="$(python3 "$RUNTIME/tools/claude_backend.py" "$PWD")"
   export PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY="$backend_identity"
   if [[ -n "${PICO_PROFILE:-}" ]]; then
@@ -551,7 +558,7 @@ launch_pi() {
     agy_pin="$(python3 "$RUNTIME/tools/pico_trio.py" pin)"
     export PI_ORCHESTRATOR_AGY_IDENTITY="$agy_pin"
     lead_model="$(python3 "$RUNTIME/tools/pico_trio.py" lead)"
-    set -- --model "$lead_model" --thinking high "$@"
+    set -- --model "$lead_model" --thinking "$thinking" "$@"
   fi
   exec pi -e "$RUNTIME/extensions/model-router.ts" -e "$RUNTIME/extensions/workflow-commands.ts" -e "$RUNTIME/extensions/mission-controller.ts" -e "$RUNTIME/extensions/orchestration-lifecycle.ts" "$@"
 }
@@ -631,6 +638,17 @@ EOF
     target="${1:-.}"
     lock="$(project_lock_path "$target")"
     if [[ -f "$lock" ]]; then rm -f "$lock"; echo "Removed pin: $lock"; else echo "No project pin: $lock"; fi
+    ;;
+  configure)
+    target="."
+    if [[ $# -gt 0 && "$1" != --* ]]; then target="$1"; shift; fi
+    apply_project_pin "$target"
+    ensure_repo
+    if [[ ! -f "$RUNTIME/tools/project_preferences.py" ]]; then
+      echo "This runtime predates project preferences. Update Pico for this checkout first." >&2
+      exit 2
+    fi
+    exec python3 "$RUNTIME/tools/project_preferences.py" "$target" "$@"
     ;;
   init|setup)
     target="${1:-.}"
