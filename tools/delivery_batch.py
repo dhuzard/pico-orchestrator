@@ -686,7 +686,7 @@ def _advance_awaiting(cfg, db, plan, entry, *, gh_json, clock) -> list[str]:
     return []
 
 
-def _audit_repair_context(rec, criteria: list[str]) -> str | None:
+def _audit_repair_context(rec, criteria: list[str], *, posted: bool = True) -> str | None:
     """Distinguish a failed audit from a passed audit followed by a merge refusal."""
     import delivery_autopilot
     if rec["verdict"] == "blocked":
@@ -713,7 +713,8 @@ def _audit_repair_context(rec, criteria: list[str]) -> str | None:
                 and not path.startswith("/") and ".." not in path.split("/")):
             targets.append(f"{path}:{line}")
     locations = ". Check " + ", ".join(targets[:6]) if targets else ""
-    return "Read the audit for this exact commit on the PR if available. " + ", ".join(reasons) + locations
+    prefix = "Read the audit for this exact commit on the PR if available. " if posted else ""
+    return prefix + ", ".join(reasons) + locations
 
 
 def _still_active(db, entry, clock) -> bool:

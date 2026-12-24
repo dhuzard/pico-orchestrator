@@ -1,4 +1,5 @@
 /** User-facing workflow commands for pi-coding-orchestrator. */
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
@@ -19,7 +20,7 @@ export const WORKFLOW_COMMANDS = [
 const OWN_HANDLER: readonly string[] = ["initialize", "lookup", "batch"];
 
 const wrappers: Record<string, string> = {
-  orchestrate: "",
+  orchestrate: "For implementation, deliver autonomously within the objective and target policy. ",
   audit: "Audit this repository comprehensively for correctness, security, reliability, maintainability, and test gaps. ",
   "audit-backend": "Audit the backend for correctness, security, data integrity, APIs, concurrency, persistence, and tests. ",
   "audit-frontend": "Audit the frontend/UI for correctness, accessibility, UX regressions, state management, performance, and tests. ",
@@ -113,17 +114,25 @@ export default function workflowCommands(pi: ExtensionAPI) {
   for (const command of WORKFLOW_COMMANDS.filter(c => !OWN_HANDLER.includes(c))) {
     pi.registerCommand(command, {
       description: command === "orchestrate"
-        ? "Run the shared deterministic orchestration protocol"
+        ? "Deliver an implementation through review, CI and merge. Use --local or --draft to stop earlier."
         : `Run ${command} through the shared /orchestrate protocol` +
           (command.includes("audit") ? " [--fix] [scope]" : DEFAULT_OBJECTIVES[command] ? " (objective optional)" : ""),
       handler: async (args, ctx) => {
         // Never throw into Pi's extension error path: report failures to the user.
         try {
-          const built = buildWorkflowPrompt(command, args);
+          const direct = command === "orchestrate" || command === "orchestrate-auto";
+          const option = direct && typeof args === "string" ? /^\s*--(local|draft)(?:\s+|$)/.exec(args) : null;
+          const mode = option?.[1] ?? "merge";
+          const built = buildWorkflowPrompt(command, option ? args.slice(option[0].length) : args);
           if (!built.ok) {
             ctx.ui.notify(built.message, "error");
             return;
           }
+          // A rendered prompt alone cannot turn a headless, audit or dispatcher run
+          // into an autonomous publisher. Only a direct slash command arms it.
+          if (direct) pi.events?.emit("pico:direct", {
+            digest: createHash("sha256").update(built.prompt).digest("hex"), mode, cwd: ctx.cwd,
+          });
           pi.sendUserMessage(built.prompt, {deliverAs:"followUp", expandPromptTemplates:false});
         } catch (error) {
           ctx.ui.notify(`/${command} failed: ${(error as Error).message}`, "error");

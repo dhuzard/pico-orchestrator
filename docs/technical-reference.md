@@ -3398,13 +3398,29 @@ scenario is added.
 
 ### GitHub synchronization: a safe `gh`-CLI boundary
 
-`tools/github_sync.py` is the ONLY module in this repository that invokes
-the authenticated `gh` CLI; `tools/backlog.py` is the only caller of its
-mutating functions, applying a deterministic close-guard first. Ordinary
-workers spawned per an execution plan have no code path to either module and
-must never be given one — they must not close issues, edit issue metadata,
-push branches, or merge PRs. No GitHub credential or token is ever read,
-stored, or forwarded by this repository's code; `gh` resolves its own auth.
+`tools/github_sync.py` provides the authenticated `gh` adapter for backlog
+synchronization and reviewed publication. `tools/backlog.py` applies its
+close guard before issue closure. Workers may never perform GitHub writes.
+
+For direct interactive delivery, `extensions/workflow-commands.ts` sends the
+lifecycle a one-use command event bound to the prompt digest and working
+directory. The parent run records the delivery mode. Only that run's owner
+can advance `orchestration_record` action `deliver`. A saved session recovers
+the same branch, PR, head, repair count and last observed state. The runtime
+polls GitHub without spending a model turn per check and keeps the lease
+alive. Restart the saved session after an interruption.
+
+`tools/orchestrate_delivery.py` checks completed work, risk, integrated paths
+and independent review. It calls `github_integration.publish` with the parent
+run ID as a non-closing reference, first previewing and then applying the
+matched plan. A route without an independent reviewer gets a separate Codex
+CLI subscription audit before readiness. The parent uses fixed GitHub CLI
+operations for review, readiness, CI and a head-pinned merge. A failed
+candidate needs fresh integration on the same branch. The current default
+branch policy and GitHub rules govern each transition. A merge request alone
+cannot complete a run. GitHub must report the merge commit for that PR head.
+A pending required review waits. Missing CI data or an unconfirmed merge
+returns control to the lead after 30 minutes for investigation.
 
 Safety properties of `tools/github_sync.py`, enforced at a single internal
 choke point (`_run`):

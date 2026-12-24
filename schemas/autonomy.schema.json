@@ -88,6 +88,11 @@
             "enabled": { "type": "boolean" },
             "max_failure_cost": { "type": "string", "enum": ["low", "medium", "high"] },
             "require_ci": { "type": "boolean" },
+            "required_checks": {
+              "description": "Check names that must pass on the current PR head for direct orchestration delivery.",
+              "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+            },
             "require_review_if_policy_demands": { "type": "boolean" }
           }
         }

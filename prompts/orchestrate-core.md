@@ -30,13 +30,8 @@ For an empty or vague request respond:
 `Usage: /orchestrate <engineering request>`. Do not inspect, classify, or
 spawn.
 
-The full operational reference is `prompts/orchestrate.md` in this
-orchestrator repository. After routing and before launching workers, read
-only the relevant sections:
-`Lead delegation inside a routed step`, `Delegated mutation worktrees and
-parallelism`, `Context discipline`, and, for publication,
-`Backlog, run provenance, and GitHub synchronization`. Resolve paths
-relative to the repository containing this prompt, never to the target.
+Read the relevant sections of `prompts/orchestrate.md` in the orchestrator
+after routing, before workers. For Direct delivery read that section.
 The policy and schemas own their contracts: `routing/default-policy.yaml`,
 `routing/delegation-policy.yaml`, `schemas/task.schema.json`,
 `schemas/delegation-policy.schema.json`, and
@@ -84,24 +79,22 @@ cost figures: the extension records observed telemetry.
 For a stronger reroute of an existing phase, record an `escalation` event
 with `phase`, `from_route`, `to_route`, and a closed `reason` before rerouting.
 
-Use unique publication branches such as `pico/<run-id>/batch-<n>`.
-For mutating waves, call `integrate_begin` and `integrate_end` in an
-external integration worktree; use `"wave_id":"auto"` for the one open
-implicit wave. Pass that worktree's absolute path to `integrate_begin` as
-`"path":"/absolute/integration-worktree"`; omitting `path` selects the
-parent checkout and cannot integrate a separate branch. A `COMPLETED` finish
-requires all routed phases, workers,
-and mutating waves closed and integrated. Before publication, record those
-phases completed, then dry-run and apply the reviewed publication plan with
-`--parent-run-id` while the parent is active. Its applied run reports
-`parent_linked`; record the child link yourself only when that is false.
+Use an external integration worktree on `pico/<run-id>/delivery`. Call
+`integrate_begin` and `integrate_end` for each mutating wave (`"wave_id":"auto"`
+for the one implicit wave). Pass that worktree's absolute path to `integrate_begin`
+as `"path":"/absolute/integration-worktree"`. Complete phases after integration.
 
-The objective and `.pi/autonomy.yaml` govern mutation. Explicit local
-authorization or a PICO-checked grant covers worktrees and commits through
-repairs. Do not ask again. It grants no push, PR, merge, deployment or
-target data changes. If mutation
-is needed but not granted, finish `BLOCKED` with
-`MUTATION_AUTHORIZATION_REQUIRED` before routing or launching a worker.
+If status shows Direct delivery, implementation requests authorize fixing,
+testing and delivering under target policy without further prompts. Honor
+narrower instructions. Read-only stays read-only. Before finishing a change
+call `orchestration_record` action `deliver` with integration `path`, PR-safe
+`title`, `summary` and `criteria` array. Respect mode. On `repair`, route and
+integrate fixes on the same branch and repeat. Otherwise publication uses
+the authorized dry-run and apply plan with `--parent-run-id`.
+
+Local grants cover worktrees and commits through repairs. Do not ask again.
+They grant no remote writes. Never deploy. Without mutation authority stop
+`BLOCKED` with `MUTATION_AUTHORIZATION_REQUIRED` before routing or workers.
 
 ## Classification
 

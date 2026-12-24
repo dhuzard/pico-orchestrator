@@ -295,7 +295,7 @@ def _checkpoint(parent: dict, *, reason: str, phase: str | None = None, worktree
 
 
 def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path = ROOT,
-          owner_id: str | None = None, pid: int | None = None) -> dict:
+          owner_id: str | None = None, pid: int | None = None, delivery: str | None = None) -> dict:
     """Create the parent run; with `owner_id`, the caller is its recorded owner and takes its lease.
 
     Without an owner the run is unowned (in-process use and tests): it accepts
@@ -304,6 +304,10 @@ def start(*, worktree: Path, explicit_repo: str | None = None, repo_root: Path =
     parent = {"target_repository": None, "policy_version": None, "phases": [],
               "mutations": {"github": 0, "code": 0}, "final_status": "IN_PROGRESS", "blocker_code": None,
               "context": empty_context(), "owner_id": _safe(owner_id, OWNER_RE, "owner id")}
+    if delivery is not None:
+        if delivery not in ("merge", "draft", "local") or owner_id is None:
+            raise ParentRunError("delivery needs a command scope and an owned run")
+        parent["delivery"] = {"mode": delivery, "state": "awaiting", "repairs": 0}
     if engine.execution_profile() == "trio":
         parent["execution_profile"] = "trio"
     record = provenance.start_run(repo_root, backlog_id=None, github_issue=None,
@@ -441,6 +445,7 @@ def status(run_id: str, *, repo_root: Path = ROOT, worktree: Path | None = None,
             raise ParentRunError("target repository changed", error_code="SESSION_REPOSITORY_MISMATCH")
     return {"run_id": run_id, "target_repository": parent["target_repository"],
             "status": parent["final_status"], "blocker_code": parent["blocker_code"],
+            **({"delivery": parent["delivery"]} if "delivery" in parent else {}),
             "reroute_phases": sorted(phase["id"] for phase in parent["phases"]
                                      if phase.get("route") is not None and phase.get("status") == "in_progress"),
             # Tasks a mutating worker may have written for and that no integrated wave covers yet: a resumed lifecycle
@@ -1840,6 +1845,13 @@ def _finish_unlocked(run_id: str, status: str, *, blocker_code: str | None = Non
             raise ParentRunError("mandatory independent review not completed for phase " + ", ".join(missing[:12]) +
                                  ". Run and record the review, or finish as PARTIAL",
                                  error_code="PARENT_REVIEW_MISSING")
+        delivery = parent.get("delivery")
+        integrated = sum(w["status"] == "integrated" for w in parent.get("waves") or [])
+        if delivery and integrated and delivery["mode"] != "local":
+            goal = "merged" if delivery["mode"] == "merge" else "draft"
+            if delivery["state"] != goal or delivery.get("waves") != integrated:
+                raise ParentRunError("call orchestration_record deliver on the integrated branch before completion",
+                                     error_code="DELIVERY_REQUIRED")
     else:
         _reconcile_open(parent, status)
     parent["final_status"] = status
@@ -1971,6 +1983,7 @@ def main() -> int:
     p_start = sub.add_parser("start")
     p_start.add_argument("--worktree", type=Path, required=True)
     p_start.add_argument("--repo")
+    p_start.add_argument("--delivery", choices=("local", "draft", "merge"))
     p_start.add_argument("--owner", required=True, help="recorded owner; takes the run lease")
     p_start.add_argument("--pid", type=int, help="lease owner process (default: the caller)")
     p_resume = sub.add_parser("resume")
@@ -2002,7 +2015,7 @@ def main() -> int:
     event_kind = None
     try:
         if args.command == "start":
-            result = start(worktree=args.worktree, explicit_repo=args.repo, owner_id=args.owner,
+            result = start(worktree=args.worktree, explicit_repo=args.repo, owner_id=args.owner, delivery=args.delivery,
                            pid=args.pid if args.pid is not None else os.getppid())
         elif args.command == "resume":
             result = resume(args.run_id, worktree=args.worktree, owner_id=args.owner, explicit_repo=args.repo,

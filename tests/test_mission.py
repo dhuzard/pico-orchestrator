@@ -251,14 +251,19 @@ class MissionStoreTest(unittest.TestCase):
         jsonschema.Draft202012Validator(schema).validate(data)
         self.assertEqual(data["issue_reference"], "refs")
 
-    def test_own_autonomy_policy_closes_issues_and_grants_nothing(self):
+    def test_own_autonomy_policy_grants_scoped_delivery_only(self):
         schema = json.loads((REPO_ROOT / "schemas" / "autonomy.schema.json").read_text(encoding="utf-8"))
         data = yaml.safe_load((REPO_ROOT / ".pi" / "autonomy.yaml").read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator(schema).validate(data)
         self.assertEqual(data["issue_reference"], "closes")
         permissions = data["permissions"]
-        self.assertFalse(any(v is True for k, v in permissions.items() if k != "merge"))
-        self.assertFalse(permissions["merge"]["enabled"])
+        self.assertEqual(data["profile"], "guarded")
+        self.assertEqual({k for k, v in permissions.items() if v is True},
+                         {"create_worktrees", "commit", "push_branch", "create_pr", "mark_pr_ready"})
+        self.assertTrue(permissions["merge"]["enabled"])
+        self.assertTrue(permissions["merge"]["require_ci"])
+        self.assertTrue(permissions["merge"]["require_review_if_policy_demands"])
+        self.assertIn("test (macos-latest)", permissions["merge"]["required_checks"])
 
 
 if __name__ == "__main__":

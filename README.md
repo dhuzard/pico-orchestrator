@@ -712,7 +712,7 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | --- | --- | --- |
 | `/initialize` | Create missing project-local configuration conservatively. | `/initialize` |
 | `/lookup <question>` | Answer one bounded, read-only repository question directly in Pi. It does not start an orchestration run, so it does not produce a parent trace. | `/lookup Which file defines the published guide URL?` |
-| `/orchestrate <objective>` | Carry out a concrete engineering task through routing, worker execution, validation, and a trace. | `/orchestrate Fix the metadata save race and add a regression test.` |
+| `/orchestrate <objective>` | Implement, review, fix, test and deliver a change under the repository's policy. Use `--local` or `--draft` to stop earlier. | `/orchestrate Fix the metadata save race and add a regression test.` |
 | `/quick-audit [--fix] [scope]` | Run a bounded audit focused on reproducible correctness and security defects. | `/quick-audit Check the authentication middleware for bypasses.` |
 | `/audit [--fix] [scope]` | Audit the repository broadly for correctness, security, reliability, maintainability, and test gaps. | `/audit Review the import pipeline and its tests.` |
 | `/audit-backend [--fix] [scope]` | Focus an audit on APIs, persistence, concurrency, and backend tests. | `/audit-backend Check the metadata write path.` |
@@ -742,6 +742,43 @@ manage mission state; they do not merge PRs or deploy changes:
 | `/deliver-pause MISSION-ID` | Pause a running mission. |
 | `/deliver-resume MISSION-ID` | Resume a planned or paused mission. |
 | `/deliver-cancel MISSION-ID` | Cancel a mission after interactive confirmation. |
+
+### Deliver an implementation with one prompt
+
+Start Pi in the target checkout (use `pico run . --trio` for Codex, Claude and
+Gemini), then give a concrete objective and acceptance criteria.
+
+```text
+/orchestrate Fix the CSV parser so it rejects empty IDs and preserves valid rows. Add regression tests.
+```
+
+Leave Pi running. The parent integrates reviewed work on a dedicated branch,
+opens a draft PR, marks it ready, waits for checks and any required reviewers,
+and requests a merge against the verified commit. It routes in-scope audit
+findings, CI failures and requested changes back through tests and review on
+the same PR. Waiting uses no model calls. No issue, dispatcher, batch approval
+or second confirmation is needed. After an interruption, a saved session
+with a verified in-progress run can resume the same delivery. Explicitly
+quitting Pi ends the interactive run.
+
+- `/orchestrate --local <objective>` keeps work local.
+- `/orchestrate --draft <objective>` stops at the draft PR.
+- Questions, planning and read-only reviews stay read-only. Audit shortcuts
+  and headless runs receive no direct delivery grant.
+
+GitHub delivery requires authenticated Git and `gh`, and a valid
+`.pi/autonomy.yaml` **on the target's default branch**. Set `profile: guarded`
+and grant `create_worktrees`, `commit`, `push_branch`, `create_pr` under
+`permissions`. To merge, also grant `mark_pr_ready` and `merge.enabled`.
+List the target's own CI job names in `merge.required_checks`. Without this
+list, the run still requires observed, successful checks. Pico's
+[policy](.pi/autonomy.yaml) enables this in Pico itself through medium risk.
+Other repositories retain their policies. A PR cannot authorize itself.
+
+Protected paths or excessive risk leave the PR unmerged. A missing grant,
+unavailable backend, exhausted repair allowance or unverified outcome is
+reported explicitly. Required human reviews still apply. Delivery never
+force-pushes, deploys or overrides branch rules.
 
 ### Deliver one or more GitHub issues with one approval
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import workflow from "../extensions/workflow-commands.ts";
 import lifecycle from "../extensions/orchestration-lifecycle.ts";
 import router from "../extensions/model-router.ts";
 import { makePacket, runPeerReview, type PeerPlan } from "../extensions/peer-review.ts";
@@ -81,11 +82,20 @@ for (const mutate of [false, true]) test(
   assert.equal(profile, "trio");
   Object.assign(env, { PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY: claudePin, PI_ORCHESTRATOR_AGY_IDENTITY: agyPin, PICO_PROFILE: profile });
   const hooks = new Map<string, (...args: any[]) => any>(), tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let direct: ((v: unknown) => void) | undefined, prompt = "";
   const pi = {
+    events: {
+      on(name: string, handler: (v: unknown) => void) { if (name === "pico:direct") direct = handler; },
+      emit(name: string, value: unknown) { if (name === "pico:direct") direct?.(value); },
+    },
+    registerCommand(name: string, spec: unknown) { commands.set(name, spec); },
+    sendUserMessage(value: string) { prompt = value; },
     on(name: string, handler: (...args: any[]) => any) { hooks.set(name, handler); },
     registerTool(tool: any) { tools.set(tool.name, tool); },
     getActiveTools() { return [...tools.keys(), "spawn_subagent"]; },
   } as unknown as ExtensionAPI;
+  workflow(pi);
   lifecycle(pi);
   router(pi);
   const ctx = { cwd: target, ui: { notify() {} }, model: { provider: "openai-codex", id: "gpt-6.3-astra" },
@@ -107,8 +117,10 @@ for (const mutate of [false, true]) test(
   });
   const gemini = { task_id, step_id: "gemini_reviewer" }, claude = { task_id, step_id: "claude_reviewer" };
   assert.ok((await call("GeminiReview", "x", gemini)).block);
-  await hook("before_agent_start", { prompt: "PI_ORCHESTRATION_RUN_V1" });
+  await commands.get(mutate ? "orchestrate" : "audit").handler(mutate ? "Fix x and test it" : "Inspect x", ctx);
+  await hook("before_agent_start", { prompt });
   const started = (await record({ action: "status" })).details;
+  assert.equal(started.result.delivery?.mode, mutate ? "merge" : undefined);
   assert.equal(started.ok, true, JSON.stringify(started));
   ctx.modelRegistry.isUsingOAuth = () => false;
   assert.equal((await exec("route_task", "bad", args)).details.blocker_code, "MODEL_BACKEND_MISMATCH");
@@ -211,6 +223,17 @@ for (const mutate of [false, true]) test(
     assert.equal((await call("spawn_subagent", "post", producer)).block, true);
   }
   assert.equal((await record(complete)).details.ok, true);
+  const continuation = await hook("agent_before_settle", { outcome: "completed", continue: false });
+  assert.equal(continuation?.continue, mutate ? true : undefined);
+  assert.equal(await hook("agent_before_settle", { outcome: "completed", continue: false }), undefined);
+  if (mutate) {
+    assert.match(continuation.entries[0].content, /deliver/);
+    const premature = await record({ action: "finish", status: "COMPLETED" });
+    assert.match(premature.content[0].text, /DELIVERY_REQUIRED/);
+    const local = await record({ action: "deliver", path: integrate.path, title: "Test", summary: "Check x",
+      criteria: ["x is 2"], mode: "local" });
+    assert.equal(local.details.result.state, "local", JSON.stringify(local));
+  }
   const finished = await record({ action: "finish", status: "COMPLETED" });
   assert.equal(finished.details.ok, true, JSON.stringify(finished));
   const raw = readFileSync(join(state, "runs", started.run_id + ".json"), "utf8");
