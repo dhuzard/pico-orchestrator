@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import workflow from "../extensions/workflow-commands.ts";
 import lifecycle from "../extensions/orchestration-lifecycle.ts";
 import router from "../extensions/model-router.ts";
 import { makePacket, runPeerReview, type PeerPlan } from "../extensions/peer-review.ts";
@@ -26,9 +27,10 @@ function executable(dir: string, name: string, body: string) {
   return path;
 }
 
-for (const mutate of [false, true]) test(
-  "launcher, router and lifecycle require two fresh reviews before " + (mutate ? "integration" : "completion"),
+for (const scenario of ["audit", "local", "merge"] as const) test(
+  "launcher, router and lifecycle require two fresh reviews for " + scenario,
   async t => {
+  const mutate = scenario !== "audit";
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "trio-test-")));
   const home = join(dir, "home"), target = join(dir, "target"), state = join(dir, "state");
   mkdirSync(home);
@@ -45,6 +47,11 @@ for (const mutate of [false, true]) test(
   delete env.PI_TARGET_REPOSITORY;
   delete env.PI_ORCHESTRATOR_MODEL_CONFIG;
   execFileSync("git", ["init", "-q", target]);
+  if (scenario === "merge") {
+    mkdirSync(join(target, ".pi"));
+    writeFileSync(join(target, ".pi/autonomy.yaml"), readFileSync(join(root, ".pi/autonomy.yaml")));
+    execFileSync("git", ["-C", target, "add", ".pi/autonomy.yaml"]);
+  }
   execFileSync("git", ["-C", target, "-c", "user.name=Pico", "-c", "user.email=pico@example.org",
     "commit", "-q", "--allow-empty", "-m", "fixture"]);
   execFileSync("git", ["-C", target, "remote", "add", "origin", "git@github.com:Examplecorp/examplelab.git"]);
@@ -81,11 +88,20 @@ for (const mutate of [false, true]) test(
   assert.equal(profile, "trio");
   Object.assign(env, { PI_ORCHESTRATOR_CLAUDE_BACKEND_IDENTITY: claudePin, PI_ORCHESTRATOR_AGY_IDENTITY: agyPin, PICO_PROFILE: profile });
   const hooks = new Map<string, (...args: any[]) => any>(), tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  let direct: ((v: unknown) => void) | undefined, prompt = "";
   const pi = {
+    events: {
+      on(name: string, handler: (v: unknown) => void) { if (name === "pico:direct") direct = handler; },
+      emit(name: string, value: unknown) { if (name === "pico:direct") direct?.(value); },
+    },
+    registerCommand(name: string, spec: unknown) { commands.set(name, spec); },
+    sendUserMessage(value: string) { prompt = value; },
     on(name: string, handler: (...args: any[]) => any) { hooks.set(name, handler); },
     registerTool(tool: any) { tools.set(tool.name, tool); },
     getActiveTools() { return [...tools.keys(), "spawn_subagent"]; },
   } as unknown as ExtensionAPI;
+  workflow(pi);
   lifecycle(pi);
   router(pi);
   const ctx = { cwd: target, ui: { notify() {} }, model: { provider: "openai-codex", id: "gpt-6.3-astra" },
@@ -107,8 +123,18 @@ for (const mutate of [false, true]) test(
   });
   const gemini = { task_id, step_id: "gemini_reviewer" }, claude = { task_id, step_id: "claude_reviewer" };
   assert.ok((await call("GeminiReview", "x", gemini)).block);
-  await hook("before_agent_start", { prompt: "PI_ORCHESTRATION_RUN_V1" });
-  const started = (await record({ action: "status" })).details;
+  const command = scenario === "audit" ? "audit" : scenario === "local" ? "orchestrate" : "orchestrate-auto";
+  await commands.get(command).handler(mutate ? "Investigate x and save the experiment locally" : "Inspect x", ctx);
+  await hook("before_agent_start", { prompt });
+  const status = await record({ action: "status" });
+  const started = status.details;
+  assert.equal(started.result.delivery?.mode, mutate ? scenario : undefined);
+  if (mutate) assert.match(status.content[0].text, /authorizes local worktrees and commits/);
+  else assert.doesNotMatch(status.content[0].text, /authorizes local worktrees and commits/);
+  if (scenario === "local") {
+    assert.match(status.content[0].text, /No GitHub writes/);
+    assert.match(prompt, /Missing\s+`\.pi\/autonomy.yaml` means local mode/);
+  }
   assert.equal(started.ok, true, JSON.stringify(started));
   ctx.modelRegistry.isUsingOAuth = () => false;
   assert.equal((await exec("route_task", "bad", args)).details.blocker_code, "MODEL_BACKEND_MISMATCH");
@@ -126,8 +152,8 @@ for (const mutate of [false, true]) test(
   if (mutate) {
     assert.equal(route.details.result.selected_route, "CLAUDE");
     assert.equal((await call("spawn_subagent", "unbound", producer)).block, true);
-    for (const path of [candidate, integrate.path])
-      execFileSync("git", ["-C", target, "worktree", "add", "-q", "--detach", path]);
+    execFileSync("git", ["-C", target, "worktree", "add", "-q", "--detach", candidate]);
+    execFileSync("git", ["-C", target, "worktree", "add", "-q", "-b", `pico/${started.run_id}/delivery`, integrate.path]);
     const bind = { action: "bind_workspace", task_id, step_id: "codex_worker", path: candidate };
     assert.equal((await record({ ...bind, step_id: "gemini_reviewer" })).details.ok, false);
     assert.equal((await record(bind)).details.ok, true);
@@ -211,10 +237,28 @@ for (const mutate of [false, true]) test(
     assert.equal((await call("spawn_subagent", "post", producer)).block, true);
   }
   assert.equal((await record(complete)).details.ok, true);
+  const continuation = await hook("agent_before_settle", { outcome: "completed", continue: false });
+  assert.equal(continuation?.continue, mutate ? true : undefined);
+  assert.equal(await hook("agent_before_settle", { outcome: "completed", continue: false }), undefined);
+  if (scenario === "merge") {
+    assert.match(continuation.entries[0].content, /deliver/);
+    const premature = await record({ action: "finish", status: "COMPLETED" });
+    assert.match(premature.content[0].text, /DELIVERY_REQUIRED/);
+    const local = await record({ action: "deliver", path: integrate.path, title: "Test", summary: "Check x",
+      criteria: ["x is 2"], mode: "local" });
+    assert.equal(local.details.result.state, "local", JSON.stringify(local));
+  } else if (scenario === "local") {
+    assert.match(continuation.entries[0].content, /orchestration_record finish/);
+    assert.equal(existsSync(join(target, ".pi")), false);
+    assert.equal(existsSync(join(target, "app.py")), false);
+    const saved = execFileSync("git", ["-C", target, "show", `pico/${started.run_id}/delivery:app.py`], { encoding: "utf8" });
+    assert.equal(saved, "x = 2\n");
+  }
   const finished = await record({ action: "finish", status: "COMPLETED" });
   assert.equal(finished.details.ok, true, JSON.stringify(finished));
   const raw = readFileSync(join(state, "runs", started.run_id + ".json"), "utf8");
   const parent = JSON.parse(raw).parent_orchestration;
+  if (scenario === "local") assert.equal(parent.delivery.state, "local");
   assert.equal(parent.execution_profile, "trio");
   assert.equal(parent.context.worker_usage["antigravity-cli"].total_tokens, mutate ? 114 : 57);
   assert.equal(parent.context.worker_usage["claude-code"].input_tokens, mutate ? 44 : 22);

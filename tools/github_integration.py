@@ -858,14 +858,15 @@ def publish(*, worktree: Path, base: str, head: str, title: str, body_file: Path
             provenance_root: Path = ORCHESTRATOR_ROOT,
             closes_issue: int | None = None, remote_head: str | None = None,
             recorded_pr: dict | None = None, reserved: frozenset[str] = frozenset(),
-            parent_run_id: str | None = None) -> dict:
+            parent_run_id: str | None = None, direct: bool = False) -> dict:
     """Dry-run and publish one reviewed pico branch through a fixed, non-force path.
 
     `remote_head`, when it differs from `head`, republishes the head after its PR was closed unmerged (#67):
     it must be what republication_branch() answers now with the same `recorded_pr` and `reserved` (else
     GITHUB_STATE_CONFLICT), and the plan records it with the superseded PRs.
 
-    The body must reference its issue with `Refs #N`. A closing keyword is
+    Direct delivery binds a non-closing reference to an active parent run instead of an issue.
+    Otherwise the body must reference its issue with `Refs #N`. A closing keyword is
     accepted only for an issue of this repository that either an in-process
     caller names in `closes_issue` (a workspace task with `closes_issue:
     true`), or that has its own `Closes #N` line while `.pi/autonomy.yaml` at
@@ -926,8 +927,26 @@ def publish(*, worktree: Path, base: str, head: str, title: str, body_file: Path
 
         def policy_closes() -> bool:
             return _issue_reference(policy) == "closes"
-        reference = _check_issue_reference(body, repository=repo, policy_closes=policy_closes,
-                                           closes_issue=closes_issue)
+        if direct:
+            # Interactive objectives need no issue. Use the actual parent id and never
+            # let the generated summary silently close a ticket.
+            parent = (provenance.get_run(provenance_root, parent_run_id)["parent_orchestration"]
+                      if parent_run_id else {})
+            delivery = parent.get("delivery") or {}
+            if (delivery.get("mode") not in ("merge", "draft") or delivery.get("state") != "publishing"
+                    or delivery.get("branch") != head or delivery.get("head") != state["commit"]
+                    or remote_head or base != authority["branch"] or not body.endswith(f"Pico run {parent_run_id}")
+                    or _closing_targets(body, repo) or _closing_targets(title, repo)):
+                raise IntegrationError("PUBLICATION_BODY_INVALID", "direct delivery requires a bound, non-closing run reference")
+            if (state["existing_pr"] != delivery.get("pr") and not (
+                    delivery.get("pr") is None and state["remote_commit"] == state["commit"])):
+                raise IntegrationError("PUBLICATION_PR_CONFLICT", "the delivery PR changed")
+            if state["remote_commit"] not in (delivery.get("previous"), state["commit"]):
+                raise IntegrationError("GITHUB_STATE_CONFLICT", "the remote delivery branch moved")
+            reference = {"parent_reference": parent_run_id, "closes_issues": []}
+        else:
+            reference = _check_issue_reference(body, repository=repo, policy_closes=policy_closes,
+                                               closes_issue=closes_issue)
         plan = {"repository": repo, "base": base, "head": head, **state,
                 "title": title, "body_sha256": hashlib.sha256(body.encode()).hexdigest(), "draft": True,
                 "authorization": "policy", **reference, "policy_branch": authority["branch"],

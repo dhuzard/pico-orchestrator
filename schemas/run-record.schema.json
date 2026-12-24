@@ -65,6 +65,27 @@
         },
         "execution_profile": {"const": "trio"},
         "repair_limit": {"type": "integer", "minimum": 0},
+        "delivery": {
+          "type": "object", "additionalProperties": false,
+          "required": ["mode", "state", "repairs"],
+          "properties": {
+            "requested_mode": {"enum": ["local", "draft", "merge"]},
+            "local_blocker": {"enum": ["AUTONOMY_POLICY_INVALID", "MUTATION_AUTHORIZATION_REQUIRED"]},
+            "mode": {"enum": ["local", "draft", "merge"]},
+            "state": {"enum": ["awaiting", "publishing", "local", "draft", "waiting", "repair", "merging", "merged"]},
+            "repairs": {"type": "integer", "minimum": 0},
+            "waves": {"type": "integer", "minimum": 1},
+            "pr": {"type": "integer", "minimum": 1},
+            "branch": {"type": "string", "pattern": "^pico/[A-Za-z0-9._/-]{1,190}$"},
+            "base": {"type": "string", "minLength": 1, "maxLength": 255},
+            "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "merge_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "audit": {"enum": ["pending", "routed", "codex-cli"]},
+            "risk": {"enum": ["low", "medium", "high", "critical"]},
+            "limit": {"type": "integer", "minimum": 0},
+            "previous": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+          }
+        },
         "lead_stop": {
           "description": "Why the lead process stopped without recording an outcome, classified from the lead model's final error. Provider text is never stored.",
           "type": "object",

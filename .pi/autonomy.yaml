@@ -1,9 +1,7 @@
-# PICO's own execution authority policy, read when PICO orchestrates work in
-# this repository. Every permission stays off, as when this file did not exist;
-# grant one deliberately when it is needed. GitHub writes (push, PR, issues,
-# comments) read this file from the default branch on GitHub only, so a change
-# takes effect once it is merged.
-profile: manual
+# Direct implementation requests may deliver an isolated branch after review.
+# GitHub writes use this file on the target's default branch. The candidate
+# cannot grant itself access.
+profile: guarded
 
 pr_granularity: batch
 
@@ -14,18 +12,25 @@ issue_reference: closes
 permissions:
   create_backlog_items: false
   create_github_issues: false
-  create_worktrees: false
-  commit: false
-  push_branch: false
-  create_pr: false
+  create_worktrees: true
+  commit: true
+  push_branch: true
+  create_pr: true
   comment_on_issue: false
   comment_on_pr: false
-  mark_pr_ready: false
+  mark_pr_ready: true
 
   merge:
-    enabled: false
+    enabled: true
     max_failure_cost: medium
     require_ci: true
+    required_checks:
+      - test (ubuntu-latest)
+      - test (macos-latest)
+      - lint
+      - security-audit
+      - analyze (javascript-typescript)
+      - analyze (python)
     require_review_if_policy_demands: true
 
   deploy: false
