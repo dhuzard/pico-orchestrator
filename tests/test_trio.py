@@ -91,6 +91,44 @@ def test_current_epoch_requires_observed_steps():
     assert set(parent._missing_reviews([phase], "trio")) == {"T:codex_specifier", "T:gemini_reviewer"}
 
 
+def test_repairs_retain_specification_and_usage_but_require_fresh_reviews_and_progress():
+    steps = ("codex_specifier", "codex_worker", "codex_reviewer", "claude_reviewer", "gemini_reviewer")
+    workers = [{"step_id": step, "status": "completed", "route_epoch": 1, "auto_recorded": True} for step in steps]
+    old = {"step_id": "codex_worker", "status": "completed", "route_epoch": 0}
+    phase = {"id": "T", "route": "CODEX", "status": "in_progress", "escalations": [{"to_route": "CODEX_CLAUDE_CODEX"}],
+             "workspace_bound": True, "workers": [old, *workers], "reviewed_epoch": 1}
+    run = {"phases": [phase], "execution_profile": "trio", "repair_limit": 2, "usage": {"input_tokens": 123}}
+    event = {"phase": "T", "revision": "a" * 64}
+
+    def refused(code):
+        before = copy.deepcopy(run)
+        with pytest.raises(parent.ParentRunError) as exc:
+            parent._repair_round(run, event)
+        assert exc.value.error_code == code
+        assert run == before
+
+    def complete():
+        for worker in workers[1:]:
+            worker.update(status="completed", auto_recorded=True)
+
+    phase["workspace_bound"] = False
+    refused("REPAIR_NOT_READY")
+    phase["workspace_bound"] = True
+    parent._repair_round(run, event)
+    assert phase["repairs_used"] == 1 and "reviewed_epoch" not in phase
+    assert old["status"] == workers[0]["status"] == "completed" and workers[0]["auto_recorded"]
+    assert run["usage"]["input_tokens"] == 123
+    assert all(w["status"] == "not_started" and "auto_recorded" not in w for w in workers[1:])
+    refused("REPAIR_NOT_READY")
+    complete()
+    refused("REPAIR_NO_PROGRESS")
+    event["revision"] = "b" * 64
+    parent._repair_round(run, event)
+    complete()
+    event["revision"] = "c" * 64
+    refused("REPAIRS_EXHAUSTED")
+
+
 def test_cli_probe_requires_subscription_and_exact_model(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("PICO_PROFILE", "trio")

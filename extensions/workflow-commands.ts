@@ -26,7 +26,7 @@ const wrappers: Record<string, string> = {
   "quick-audit": "Run a bounded, high-signal audit. Prioritize reproducible MUST-fix correctness and security defects. ",
   "plan-implementation": "Produce an implementation-ready plan. Inspect the repository first; identify files, dependencies, tests, risks, and sequencing. Do not implement unless explicitly asked. ",
   "update-agents": "Inspect the repository and improve AGENTS.md conservatively. Preserve valid project-specific instructions; add only evidenced commands, architecture, constraints, and validation guidance. ",
-  "orchestrate-auto": "Operate autonomously within the repository's configured authority. Complete the objective through the shared orchestration protocol, stopping at configured approval boundaries. ",
+  "orchestrate-auto": "Complete the objective autonomously. Respect read-only requests and existing authority. For authorized changes, verify audit and review findings, implement confirmed fixes, test and repeat without seeking approval again for the same scope. ",
 };
 
 /** Commands whose objective is optional; all others require one. */
@@ -44,7 +44,10 @@ export type WorkflowPrompt =
 
 /** Build the /orchestrate prompt for a workflow command without throwing. */
 export function buildWorkflowPrompt(command: string, args: string | undefined, promptPath = ORCHESTRATE_CORE_PROMPT): WorkflowPrompt {
-  const objective = (typeof args === "string" ? args : "").trim() || DEFAULT_OBJECTIVES[command] || "";
+  const raw = (typeof args === "string" ? args : "").trim();
+  const fix = ["audit", "audit-backend", "audit-frontend", "quick-audit"].includes(command) &&
+    /^--fix(?:\s|$)/.test(raw);
+  const objective = (fix ? raw.slice(5).trim() : raw) || DEFAULT_OBJECTIVES[command] || "";
   if (!objective) {
     return { ok: false, reason: "objective_required", message: `Usage: /${command} <objective>` };
   }
@@ -56,7 +59,13 @@ export function buildWorkflowPrompt(command: string, args: string | undefined, p
       message: `/${command} unavailable: orchestration prompt not readable at ${promptPath} (${(error as Error).message}). ` +
         "Launch through scripts/use-latest.sh or scripts/run-local.sh." };
   }
-  const request = `${wrappers[command] ?? ""}${objective}`;
+  const action = fix
+    ? "The operator requests fixes in this scope and authorizes local worktrees and commits for them. " +
+      "Audit first. Route confirmed defects as separate implementation tasks, reproduce, fix, add regression tests, " +
+      "and repeat review until resolved. Proceed without another prompt. Respect repository restrictions and any " +
+      "narrower user scope. This flag grants no publication or deployment authority. "
+    : "";
+  const request = `${action}${wrappers[command] ?? ""}${objective}`;
   // A replacer function keeps `$&`, `$'`, etc. in user objectives literal.
   const prompt = template.includes("$ARGUMENTS")
     ? template.replace("$ARGUMENTS", () => request)
@@ -106,7 +115,7 @@ export default function workflowCommands(pi: ExtensionAPI) {
       description: command === "orchestrate"
         ? "Run the shared deterministic orchestration protocol"
         : `Run ${command} through the shared /orchestrate protocol` +
-          (DEFAULT_OBJECTIVES[command] ? " (objective optional)" : ""),
+          (command.includes("audit") ? " [--fix] [scope]" : DEFAULT_OBJECTIVES[command] ? " (objective optional)" : ""),
       handler: async (args, ctx) => {
         // Never throw into Pi's extension error path: report failures to the user.
         try {

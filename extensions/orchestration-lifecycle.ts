@@ -352,7 +352,8 @@ export type RouteApproval = { taskId: string; route: string; phase: string; work
   taskType: string | null; claudeBackend: Json | null; steps: Map<string, StepApproval>;
   /** The complete route_task result, re-validated by the post-diff path-floor check at integrate_begin. */
   result: Json;
-  trio?: { done: Set<string>; packet?: Packet; decided: boolean; integrated?: boolean };
+  trio?: { done: Set<string>; packet?: Packet; decided: boolean; integrated?: boolean;
+    clear: Set<string>; reopening?: boolean };
 };
 export type Attribution = { taskId: string; stepId: string };
 /** A ClaudeWorker run resolved by the guard from the task's route approval. */
@@ -1528,6 +1529,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       const { approval, step } = resolved;
       const taskId = approval?.taskId ?? null;
       let peer: PeerPlan | undefined;
+      let repair: Packet | undefined;
       if (trioMode || isPeer(call.toolName)) {
         if (!approval?.trio || !step || !step.model || !step.effort || !step.backend ||
             step.backend.tool !== call.toolName || !targetCwd) {
@@ -1539,8 +1541,13 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         const state = approval.trio;
         if (step.dependencies?.some(id => !state.done.has(id)))
           return { block: true, reason: "PARENT_ROUTE_STEPS_REQUIRED: complete dependencies before " + step.id };
-        if (state.done.has(step.id))
-          return { block: true, reason: "REVIEW_ALREADY_RUN: route the revised candidate again before retrying" };
+        if (state.done.has(step.id)) {
+          // A second producer call is an in-scope repair. No second route, specification or workspace.
+          if (step.id !== "codex_worker" || step.mode !== "full" || state.integrated ||
+              !state.packet || state.done.size !== approval.steps.size)
+            return { block: true, reason: "REVIEW_ALREADY_RUN: only a fully reviewed, unintegrated implementation can reopen" };
+          repair = state.packet;
+        }
         if (isPeer(call.toolName)) {
           if (!state.packet || step.mode !== "read")
             return { block: true, reason: "REVIEW_PACKET_REQUIRED: call review_packet after production" };
@@ -1615,9 +1622,34 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         return { block: true, reason: `${SCOPE_UNVERIFIABLE}: could not snapshot the parent checkout before the worker call (${describeFailure(before.failure)}); the worker was not started. Retry the call; if the checkout is slow, raise ${SNAPSHOT_TIMEOUT_ENV} for the next run` };
       }
       if (approval?.trio && step) {
-        if (approvals.get(approval.taskId) !== approval || approval.trio.done.has(step.id) ||
-            [...inFlight.values()].some(w => w.taskId === taskId && w.stepId === step.id))
+        const state = approval.trio;
+        if (approvals.get(approval.taskId) !== approval || state.reopening || state.integrated ||
+            state.done.has(step.id) !== !!repair ||
+            [...inFlight.values()].some(w => w.taskId === taskId && (repair || w.stepId === step.id)))
           return { block: true, reason: "TRIO_STEP_CONFLICT: approval changed or step is already running" };
+        if (repair) {
+          if (state.packet !== repair || workspaces.get(workspaceKey(approval.taskId, step.id)) !== repair.checkout)
+            return { block: true, reason: "REVIEW_STALE: candidate binding changed" };
+          state.reopening = true;
+          try {
+            const live = await snapshot(repair.checkout);
+            if (!live.ok || live.snapshot.digest !== repair.revision)
+              return { block: true, reason: "REVIEW_STALE: reroute the changed candidate" };
+            if (!canDispatch() || integrating || approvals.get(approval.taskId) !== approval) return stopped;
+            const reopened = await eventUnlessRefused({ kind: "repair_round", phase: approval.phase,
+              revision: repair.revision }, new Set(["REPAIRS_EXHAUSTED", "REPAIR_NO_PROGRESS", "REPAIR_NOT_READY"]));
+            if (reopened.ok === false)
+              return { block: true, reason: String(reopened.error_code) + ": no repair launched. Report unresolved findings." };
+            if (!canDispatch() || approvals.get(approval.taskId) !== approval) return stopped;
+            state.packet = undefined;
+            state.decided = false;
+            state.clear.clear();
+            for (const id of state.done) if (id !== "codex_specifier") state.done.delete(id);
+            if (floorRerouted.has(approval.taskId)) floorCompleted.set(approval.taskId, new Set(state.done));
+          } finally {
+            state.reopening = false;
+          }
+        }
         if (peer) peerPlans.set(call.toolCallId, peer);
       }
       snapshots.set(call.toolCallId, before.snapshot);
@@ -1686,7 +1718,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     if (call.toolName === "route_task") {
       const task = (call.input.classified_task ?? {}) as Json;
       if (typeof task.id === "string") {
-        if (trioMode && [...inFlight.values()].some(w => w.taskId === task.id))
+        if (trioMode && (approvals.get(task.id)?.trio?.reopening || [...inFlight.values()].some(w => w.taskId === task.id)))
           return { block: true, reason: "TRIO_STEP_CONFLICT: wait for all reviewers before rerouting" };
         // Re-routing a task replaces only that task's approval.
         approvals.delete(task.id);
@@ -1766,7 +1798,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     if (runId && worker?.taskId && worker.stepId && !result.isError && !(result.details as Json | undefined)?.error) {
       const trio = approvals.get(worker.taskId)?.trio;
       if (trio && (!isPeer(worker.tool) || ((result.details as Json)?.ok === true &&
-          (result.details as Json)?.packet_digest === trio.packet?.digest))) trio.done.add(worker.stepId);
+          (result.details as Json)?.packet_digest === trio.packet?.digest))) {
+        trio.done.add(worker.stepId);
+        if (isPeer(worker.tool) && (result.details as Json)?.verdict === "clear") trio.clear.add(worker.stepId);
+      }
     }
     if (runId && worker?.taskId && worker.stepId && !result.isError &&
         !(result.details as Json | undefined)?.error && floorRerouted.has(worker.taskId)) {
@@ -1825,6 +1860,15 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           cached_tokens: count(usage.cacheRead), total_tokens: count(usage.totalTokens),
           ...(count(usage.cacheWrite) === null ? {} : { cache_write_tokens: count(usage.cacheWrite) }) });
       }
+    }
+    if (worker?.taskId && isPeer(worker.tool) && !rejected && !result.isError &&
+        (result.details as Json)?.verdict === "findings") {
+      const writable = approvals.get(worker.taskId)?.steps.get("codex_worker")?.mode === "full";
+      const next = writable
+        ? "After all reviews, verify each claim. For confirmed defects call spawn_subagent again with the same " +
+          worker.taskId + ":codex_worker label and bound path. Repair and test together, then freeze new evidence and repeat reviews."
+        : "Keep this audit read-only. For an authorized fix, route a separate implementation task for the confirmed defects.";
+      return { content: [...result.content, { type: "text" as const, text: next }] };
     }
     if (rejected) return { isError: true, content: [...result.content, { type: "text" as const,
       text: "Trio step incomplete (" + rejected + "). Check the worker result before continuing." }] };
@@ -1910,7 +1954,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       claudeBackend: claude ? { backend_executable: claude.backend_executable,
         backend_version_output: claude.backend_version_output,
         backend_device: claude.backend_device, backend_inode: claude.backend_inode } : null,
-      ...(route.execution_profile === "trio" ? { trio: { done: new Set<string>(), decided: false } } : {}),
+      ...(route.execution_profile === "trio" ? { trio: { done: new Set<string>(), clear: new Set<string>(), decided: false } } : {}),
       steps, result: route });
     pendingReroutes.delete(taskId);
     // Worker approval is a resume checkpoint: the parent checkout as approved.
@@ -2366,13 +2410,15 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           const approval = approvals.get(e.phase);
           if (!approval?.trio) return reply(false, "PARENT_ROUTE_RECHECK_REQUIRED: reroute before completing a trio task");
           if (!approval.trio.integrated) {
+            if (approval.steps.get("codex_worker")?.mode === "full")
+              return reply(false, "PARENT_PHASE_INTEGRATION_REQUIRED: integrate the reviewed implementation first.");
             const refusal = await trioGate(approval);
             if (refusal) return reply(false, refusal);
           }
         }
         if (e.kind === "interaction" && e.type === "decision" && e.step_id === "review_synthesis") {
           const approval = approvals.get(e.task_id);
-          if (!approval?.trio || !approval.trio.packet || approval.trio.done.size !== approval.steps.size)
+          if (!approval?.trio || approval.trio.reopening || !approval.trio.packet || approval.trio.done.size !== approval.steps.size)
             return reply(false, "PARENT_REVIEW_MISSING: wait for all routed results before recording the review decision");
           const live = await snapshot(approval.trio.packet.checkout);
           if (!live.ok || live.snapshot.digest !== approval.trio.packet.revision || approvals.get(e.task_id) !== approval)
@@ -2500,11 +2546,22 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
 
   async function trioGate(approval: RouteApproval): Promise<string | null> {
     const state = approval.trio;
-    if (!state?.packet || state.done.size !== approval.steps.size || !state.decided)
-      return "PARENT_REVIEW_MISSING: complete each step and record a decision interaction with step_id review_synthesis.";
-    const live = await snapshot(state.packet.checkout);
-    if (!live.ok || live.snapshot.digest !== state.packet.revision)
+    if (!state?.packet || state.reopening || state.done.size !== approval.steps.size)
+      return "PARENT_REVIEW_MISSING: finish the current producer and every required review.";
+    const packet = state.packet;
+    const live = await snapshot(packet.checkout);
+    if (!live.ok || live.snapshot.digest !== packet.revision || state.packet !== packet || state.reopening ||
+        approvals.get(approval.taskId) !== approval)
       return "REVIEW_STALE: the candidate changed or cannot be verified. Route and review the revised candidate.";
+    if (!state.decided) {
+      // Only structured clean verdicts can be recorded without lead intervention.
+      if (state.clear.size !== PEERS.size || approval.steps.has("codex_reviewer"))
+        return "PARENT_REVIEW_MISSING: repair confirmed findings or record review_synthesis with the decisive checks.";
+      if (!await event({ kind: "interaction", type: "decision", task_id: approval.taskId, step_id: "review_synthesis",
+        summary: "Automatic record. Opus and Neon both returned clear for the current candidate." }))
+        return "PARENT_REVIEW_MISSING: clean reviews could not be recorded.";
+      state.decided = true;
+    }
     return null;
   }
 

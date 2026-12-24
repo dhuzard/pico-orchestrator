@@ -63,7 +63,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "schemas" / "batch-plan.schema.json"
 VERSION = 1
 CLASSES = ("READY", "NEEDS_CLARIFICATION", "REQUIRES_HUMAN_REVIEW", "ALREADY_ADDRESSED", "BLOCKED")
-DEFAULT_LIMITS = {"max_hours": 6, "max_repairs_per_issue": 2, "risk_ceiling": "medium"}
+DEFAULT_LIMITS = {"max_hours": 6, "max_repairs_per_issue": delivery_batch.DEFAULT_REPAIRS, "risk_ceiling": "medium"}
 MAX_REQUEST = 4000           # source.request in batch-plan.schema.json
 MAX_CANDIDATES = 30          # source issues read per snapshot
 MAX_COMMENTS = 50            # comments kept per issue in the snapshot (the fingerprint covers all of them)
@@ -643,7 +643,8 @@ def prepare(proposal: dict, snap: dict, *, checkout: Path | None = None, cfg: di
                                + (f"; provider spend is bounded by the aggregate ledger {ledger}." if ledger else
                                   " and no aggregate ledger is configured. Token use is reported only where measured.")}},
         "failure_policy": failure_policy,
-        "delivery": {"pull_requests": "one per task", "merge": True, "source_issue_reference": "refs"},
+        "delivery": {"pull_requests": "one per task", "merge": True, "source_issue_reference": "refs",
+                     "repair_review_requests": limits["max_repairs_per_issue"] > 0},
         "required_permissions": list(delivery_batch.REQUIRED_PERMISSIONS),
         "review": review, "summary": proposal["summary"],
     }
@@ -779,7 +780,8 @@ def _build(cfg, db, plan: dict, numbers: dict[str, int], *, read_issue, gh_json)
         return delivery_batch.build_plan(cfg, db, [numbers[t] for t in plan["order"]], depends, read_issue=read_issue,
                                          gh_json=gh_json, max_repairs=limits["max_repairs_per_issue"],
                                          max_hours=limits["max_hours"], risk_ceiling=limits["risk_ceiling"],
-                                         failure_policy=plan["failure_policy"])
+                                         failure_policy=plan["failure_policy"],
+                                         repair_review_requests=plan["delivery"].get("repair_review_requests") is True)
     except delivery_batch.BatchError as exc:
         raise PlanError(exc.code, exc.detail) from None
 
@@ -1354,6 +1356,7 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
                   if merge_consent(plan) else "NOT authorized by the operator; this plan cannot be approved as it is."),
               "Delivery: one pull request per task, independent audit, then mark ready and MERGE automatically while "
               f"{', '.join(plan['required_permissions'])} stay granted by .pi/autonomy.yaml on the default branch.",
+              delivery_batch.review_repair_notice(plan),
               "Source issues are referenced with `Refs #N` and are never closed by the batch.",
               "Authorization: one typed operator confirmation (`batch approve`) binds this plan, every queue ticket's "
               "exact text and the execution scope. Nothing is created or run before it."]
@@ -1378,13 +1381,13 @@ def render(plan: dict, ready: dict | None = None, *, config_path=None, mapping: 
 
 
 # -- command line ---------------------------------------------------------------------------------
-def _confirm_terminal(config_path):
+def _confirm_terminal(config_path, action="approve batch"):
     def confirm(plan: dict, ready: dict, value: str) -> str:
         if not sys.stdin.isatty():
             raise PlanError("PLAN_APPROVAL_CANCELLED", "approval needs an interactive local terminal, or /batch approve in PICO")
         print(render(plan, ready, config_path=config_path))
-        expected = phrase("approve batch", value)
-        if input(f"Type '{expected}' to authorize this exact batch: ").strip() != expected:
+        expected = phrase(action, value)
+        if input(f"Type '{expected}' to confirm: ").strip() != expected:
             raise PlanError("PLAN_APPROVAL_CANCELLED", "approval cancelled")
         return value
     return confirm
@@ -1479,6 +1482,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, text in (("approve", "authorize the prepared batch once"), ("resume", "resume a paused batch")):
         q = sub.add_parser(name, help=text, parents=[common], allow_abbrev=False)
         q.add_argument("--plan")
+        if name == "approve":
+            q.add_argument("--run", action="store_true", help="submit this exact batch immediately after approval")
         q.add_argument("--preview", action="store_true", help="print what would be confirmed; changes nothing")
         q.add_argument("--dialog-confirmation", action="store_true", help=argparse.SUPPRESS)
     r = sub.add_parser("run", help="create the approved queue tickets and submit the batch to the dispatcher", parents=[common], allow_abbrev=False)
@@ -1584,27 +1589,32 @@ def main(argv: list[str] | None = None) -> int:
             ready = readiness(cfg, db, plan, gh_json=gh_json) if row is None else None
             emit({"plan": plan, "readiness": ready, "queue_issues": mapping},
                  render(plan, ready, config_path=config_path, mapping=mapping if len(mapping) == len(plan["order"]) else None))
-        elif args.action == "approve":
+        elif args.action in ("approve", "run"):
             need_cfg()
-            plan = load_plan(args.state_dir, repository, args.plan)
-            if args.preview:
-                _check_schema(plan, None)
-                verify_plan(plan, verify_fresh(plan), checkout=args.target)
-                ready = readiness(cfg, db, plan, gh_json=gh_json)
-                value = ready["approval_digest"]
-                emit({"text": render(plan, ready, config_path=config_path), "digest": value, "blockers": ready["blockers"],
-                      "phrase": phrase("approve batch", value) if value else None}, render(plan, ready, config_path=config_path))
-                return 0 if value else 1
-            confirm = _confirm_dialog("approve batch") if args.dialog_confirmation else _confirm_terminal(config_path)
-            done = approve(cfg, db, plan, confirm, gh_json=gh_json, root=args.state_dir, checkout=args.target,
-                           actor="pico-dialog:" + delivery_batch.actor().split(":")[-1] if args.dialog_confirmation
-                           else delivery_batch.actor())
-            emit(done, f"Approved {done['plan_id']} (approval {done['approval_digest'][:12]}). Submit it with `batch run`.")
-        elif args.action == "run":
-            need_cfg()
-            plan_id = args.plan or load_plan(args.state_dir, repository)["plan_id"]
+            plan_id = args.plan
+            if args.action == "approve":
+                action = "approve and run batch" if args.run else "approve batch"
+                plan = load_plan(args.state_dir, repository, args.plan)
+                if args.preview:
+                    _check_schema(plan, None)
+                    verify_plan(plan, verify_fresh(plan), checkout=args.target)
+                    ready = readiness(cfg, db, plan, gh_json=gh_json)
+                    value = ready["approval_digest"]
+                    emit({"text": render(plan, ready, config_path=config_path), "digest": value, "blockers": ready["blockers"],
+                          "phrase": phrase(action, value) if value else None}, render(plan, ready, config_path=config_path))
+                    return 0 if value else 1
+                confirm = _confirm_dialog(action) if args.dialog_confirmation else _confirm_terminal(config_path, action)
+                done = approve(cfg, db, plan, confirm, gh_json=gh_json, root=args.state_dir, checkout=args.target,
+                               actor="pico-dialog:" + delivery_batch.actor().split(":")[-1] if args.dialog_confirmation
+                               else delivery_batch.actor())
+                if not args.run:
+                    emit(done, f"Approved {done['plan_id']} (approval {done['approval_digest'][:12]}). Submit it with `batch run`.")
+                    return 0
+                plan_id = done["plan_id"]  # never look up the latest plan again after confirmation
+            elif not plan_id:
+                plan_id = load_plan(args.state_dir, repository)["plan_id"]
             done = run(cfg, db, plan_id, gh_json=gh_json, config_path=config_path, root=args.state_dir, repository=repository,
-                       materialize_only=args.materialize_only)
+                       materialize_only=args.action == "run" and args.materialize_only)
             text = "\n".join([f"{done['plan_id']}: {done['state']}" + (f" as {done['batch_id']}" if done["batch_id"] else ""),
                               *(f"  {t} -> queue {done['queue_repository']}#{n}" for t, n in done["queue_issues"].items()),
                               "Dispatcher command for this batch:", "  " + done["command"],

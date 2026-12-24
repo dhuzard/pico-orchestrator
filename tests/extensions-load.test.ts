@@ -171,6 +171,26 @@ test("workflow command failures are reported, not thrown into Pi", async () => {
   assert.equal(missing.ok === false && missing.reason, "prompt_unavailable");
 });
 
+test("only a leading --fix on audit commands requests local repairs", () => {
+  for (const command of ["audit", "audit-frontend", "audit-backend", "quick-audit"]) {
+    for (const args of ["--fix", "  --fix   lib/$&"]) {
+      const built = buildWorkflowPrompt(command, args);
+      assert.ok(built.ok);
+      assert.match(built.prompt, /authorizes local worktrees and commits/);
+      assert.match(built.prompt, /no publication or deployment authority/);
+      if (args.includes("$&")) assert.ok(built.prompt.includes("lib/$&"));
+    }
+    for (const args of ["", "--fixup", "explain --fix"]) {
+      const built = buildWorkflowPrompt(command, args);
+      assert.ok(built.ok);
+      assert.doesNotMatch(built.prompt, /authorizes local worktrees and commits/);
+    }
+  }
+  const auto = buildWorkflowPrompt("orchestrate-auto", "repair regressions");
+  assert.ok(auto.ok);
+  assert.match(auto.prompt, /implement confirmed fixes, test and repeat/);
+});
+
 test("workflow objectives are inserted literally", () => {
   const objective = "Fix $& and $' and $` and $1 handling";
   const built = buildWorkflowPrompt("orchestrate", objective);

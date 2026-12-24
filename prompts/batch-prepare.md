@@ -125,4 +125,5 @@ source issues are referenced with `Refs` and are not closed by the batch.
 
 Then stop. The operator may ask you to refine the plan; update the proposal,
 validate again and report the new plan and digest. The operator authorizes with
-`/batch approve` and submits with `/batch run`. Do not do either.
+`/batch approve --run` to submit immediately or `/batch approve` and later
+`/batch run`. Do not run these commands yourself.

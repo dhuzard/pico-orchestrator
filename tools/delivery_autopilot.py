@@ -172,6 +172,10 @@ class Ineligible(Exception):
     """Not (yet) eligible: draft, closed, moved head. Re-checked on a later poll, no attempt used."""
 
 
+class MergePending(Exception):
+    """Keep the passing audit while GitHub waits for checks or review on this head."""
+
+
 class CredentialUnavailable(Exception):
     """The provider key cannot be read. Logged; no attempt used."""
 
@@ -364,7 +368,11 @@ def overlay(cfg: dict, db, item: dict) -> dict:
                     next_action="Read the audit report on the pull request; a fix needs a new queue issue and approval",
                     actor="autopilot")
     elif rec["status"] == "passed":
-        item.update(delivery="auditing", reason="Audit passed; merging automatically", next_action=wait, actor="autopilot")
+        if str(rec["reason"]).startswith("Waiting for GitHub"):
+            item.update(delivery="needs_human_review", reason=rec["reason"], actor="autopilot",
+                        next_action="Resolve any required reviews or checks. Pico rechecks the audited commit automatically.")
+        else:
+            item.update(delivery="auditing", reason="Audit passed; merging automatically", next_action=wait, actor="autopilot")
     elif rec["status"] == "ineligible":
         item.update(reason=f"Not audited automatically yet: {rec['reason']}"[:300], actor="autopilot",
                     next_action="It is audited once the pull request is ready for review at the observed head")
@@ -448,12 +456,11 @@ def require_no_review_requests(pr: dict) -> None:
         if not isinstance(requested, list):
             raise AutopilotError("GitHub did not report requested reviewers")
         if requested:
-            raise Ineligible("a human review is requested")
+            raise MergePending("a human review is requested")
 
 
-def require_fresh_review(gh_json, pr: dict, repository: str, number: int, head: str) -> None:
-    """A requested or adverse human review stops an automatic merge."""
-    require_no_review_requests(pr)
+def fresh_review_state(gh_json, repository: str, number: int, head: str) -> str:
+    """Read the same paginated review history for repair and merge decisions."""
     try:
         pages = gh_json(["api", "--paginate", "--slurp", f"repos/{repository}/pulls/{number}/reviews?per_page=100"])
     except Exception as exc:
@@ -461,9 +468,30 @@ def require_fresh_review(gh_json, pr: dict, repository: str, number: int, head: 
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise AutopilotError("GitHub returned an invalid review list")
     reviews = [review for page in pages for review in page]
-    state = delivery_observer.review_state(reviews, head)
+    return delivery_observer.review_state(reviews, head)
+
+
+def require_fresh_review(gh_json, pr: dict, repository: str, number: int, head: str) -> None:
+    """A requested or adverse human review stops an automatic merge."""
+    require_no_review_requests(pr)
+    state = fresh_review_state(gh_json, repository, number, head)
     if state in {"changes_requested", "stale", "unknown"}:
-        raise Ineligible(f"the audited head's current review state is {state}")
+        raise MergePending(f"the audited head's current review state is {state}")
+
+
+def require_merge_readiness(gh_json, repository: str, number: int, head: str, base: str) -> None:
+    """A missing requested-reviewer list alone cannot establish that branch rules are satisfied."""
+    status = gh_json(["pr", "view", str(number), "--repo", repository, "--json",
+                      "headRefOid,baseRefName,reviewDecision,mergeStateStatus"])
+    if not isinstance(status, dict) or "reviewDecision" not in status or "mergeStateStatus" not in status:
+        raise AutopilotError("GitHub did not report review and merge requirements")
+    if status.get("headRefOid") != head or status.get("baseRefName") != base:
+        raise Ineligible("PR head or base changed while reading merge requirements")
+    # gh returns an empty decision if there is no review requirement.
+    if status["reviewDecision"] not in (None, "", "APPROVED"):
+        raise MergePending("required reviews are outstanding")
+    if status["mergeStateStatus"] != "CLEAN":
+        raise MergePending("the branch is not ready to merge")
 
 
 def protected_reason(path: str) -> str | None:
@@ -1074,15 +1102,18 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
             require_eligible(final_pr, repo, head)
             require_default_base(gh_json, final_pr, repo)
             require_no_review_requests(final_pr)
+            require_merge_readiness(gh_json, repo, number, head, final_pr["base"]["ref"])
             if not rec["comment_posted"]:
                 report = json.loads(rec["report"]) if rec["report"] else None
                 post_comment(gh_json, repo, number, head, report_comment(rec, True, [], report, None), check_grant=check_grant)
                 rec = _write(db, item, comment_posted=1)
             approved_task(read_issue, item["issue"], approval["digest"])
-            if grant is not None:  # the authority is read once more right before the merge
-                authority = _batch_gate(lambda: delivery_batch.live_authority(gh_json, repo))
-                _batch_gate(lambda: delivery_batch.require_permissions(authority, ("merge",), risk=rec["risk"],
-                                                                       ceiling=grant["risk_ceiling"]))
+            # A dispatcher opt-in never overrides the repository's current merge permission.
+            authority = _batch_gate(lambda: delivery_batch.live_authority(gh_json, repo))
+            if authority["branch"] != final_pr["base"]["ref"]:
+                raise Ineligible("the repository default branch changed")
+            _batch_gate(lambda: delivery_batch.require_permissions(
+                authority, ("merge",), risk=rec["risk"], ceiling=grant["risk_ceiling"] if grant else None))
             check_grant()
             gh_text(["pr", "merge", str(number), "--repo", repo, MERGE_FLAGS[options["merge_method"]],
                      "--match-head-commit", head])
@@ -1091,6 +1122,11 @@ def _merge(cfg, db, item, approval, options, rec, *, gh_json, gh_text, read_issu
             raise AutopilotError("GitHub does not report the pull request as merged at the audited head")
     except GrantSuspended:
         return None
+    except MergePending as exc:
+        reason = f"Waiting for GitHub. {exc}"
+        if rec["reason"] != reason:
+            _write(db, item, status="passed", reason=reason)
+        return None  # poll again without spending a merge attempt or repeating the audit
     except (Ineligible, Blocked) as exc:
         # A moved head needs a new audit; closed/unapproved work stays with people.
         _write(db, item, status="failed", reason=f"not merged: {exc}"[:300], merge_attempts=attempt)

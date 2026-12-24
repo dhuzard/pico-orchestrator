@@ -60,6 +60,7 @@ Inside PICO (`pico run .` in the target checkout):
 | `/batch prepare #42 #43 #44` | The same for exactly these issues. Every one gets a classification; none is added. |
 | `/batch plan` | Show the prepared plan again, with current blockers. |
 | `/batch approve` | Show the plan and the approval digest, then ask you to type `approve batch <digest prefix>`. |
+| `/batch approve --run` | Type `approve and run batch <digest prefix>` to approve and submit that exact plan in one step. |
 | `/batch run` | After a yes/no question: create the approved queue tickets and submit the batch. `/batch run --materialize-only` creates the tickets and stops. |
 | `/batch status` | Per task: source issue, queue ticket, execution, PR, audit, merge; which files it was read from; why a task is not launching; what to do next. |
 | `/batch doctor` | Check every prerequisite of an unattended batch. Read-only. |
@@ -82,7 +83,7 @@ From a terminal in the target checkout:
 ```bash
 pico batch prepare "#42 #43 #44 max 6 hours, 2 repairs, medium risk, automatic merge"   # opens PICO with /batch prepare
 pico batch plan
-pico batch approve                 # interactive terminal: type the phrase
+pico batch approve                 # use approve --run to submit immediately and skip the next line
 pico batch run                     # or: pico batch run --materialize-only
 pico batch status
 pico batch pause | resume | cancel
@@ -108,7 +109,7 @@ medium risk, failure policy `stop`.
 - A proposal may **tighten** these limits, never widen them
   (`PLAN_LIMIT_WIDENED`). To raise one, say so in the request or pass
   `--max-hours`, `--max-repairs`, `--risk-ceiling` to `snapshot`. The engine's
-  own caps still apply (10 tasks, 2 repairs, 24 hours, risk `low` or `medium`).
+  own caps still apply (10 tasks, 5 repairs, 24 hours, risk `low` or `medium`).
 - A batch automatically merges every eligible pull request (#130). **You have
   to ask for it.** Put all issue numbers first, then separate limits and a
   complete directive with commas. Examples include `#42 #43, low risk,
@@ -236,6 +237,17 @@ confirmation the planner rechecks source ownership inside the approval
 transaction. If a competing plan in this dispatcher claimed or delivered a
 source issue, approval stops with `PLAN_SOURCE_IN_FLIGHT` or
 `PLAN_DUPLICATE_WORK`. Separate dispatcher databases do not share these checks.
+
+With `approve --run`, immediate submission has its own confirmation phrase.
+A plain approval cannot be replayed as a request to start. Pico submits the
+plan ID returned by approval even if another plan was prepared in the
+meantime. On a submission failure, inspect `batch status` and resume with
+`batch run --plan <id>` in the terminal if the plan is still approved.
+
+New approvals include repairs triggered by outstanding human change requests
+on the current commit. These share the CI and audit repair allowance (0–5).
+The dispatcher verifies findings against the approved scope and waits for
+required reviews and CI before merging. See [delivery rules](issue-dispatcher.md).
 
 You confirm the **approval digest** = SHA-256 of the plan digest and that
 binding, by typing `approve batch <first 12 characters>`:

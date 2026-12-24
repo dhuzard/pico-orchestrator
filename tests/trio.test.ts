@@ -16,6 +16,9 @@ const neon = "gemini-4-neon-high";
 const answer = { verdict: "clear", coverage: "Checked both branches", findings: [] };
 const result = { status: "SUCCESS", response: JSON.stringify(answer), num_turns: 1,
   usage: { input_tokens: 45, output_tokens: 12, total_tokens: 57 } };
+const problem = { verdict: "findings", coverage: "Check boundary", findings: [
+  { category: "CORRECTNESS", location: "app.py:1", evidence: "x is 1", check: "Assert x is 2" },
+] };
 const init = { event: "init", init: { model: neon, permission_mode: "request-review" } };
 function executable(dir: string, name: string, body: string) {
   const path = join(dir, name);
@@ -69,7 +72,8 @@ for (const mutate of [false, true]) test(
     "assert '--sandbox' in sys.argv and 'verdict' in json.loads(sys.argv[sys.argv.index('--json-schema')+1])['required']",
     "assert 'interfaces' in json.loads(body)['message']['content']",
     "print(" + JSON.stringify(JSON.stringify(init)) + ")",
-    "print(" + JSON.stringify(JSON.stringify({ event: "result", result })) + ")",
+    "print(" + JSON.stringify(JSON.stringify({ event: "result", result })) + " if 'repaired' in body else " +
+      JSON.stringify(JSON.stringify({ event: "result", result: { ...result, response: JSON.stringify(problem) } })) + ")",
   ].join("\n"));
   assert.notEqual(spawnSync("bash", [...launcher, "--", "--model", "wrong"]).status, 0);
   const [argv, claudePin, agyPin, profile] = JSON.parse(execFileSync("bash", launcher, { encoding: "utf8" }));
@@ -154,18 +158,45 @@ for (const mutate of [false, true]) test(
     step_id: "review_synthesis", summary: "Both checks covered the inputs. Local test passed." } };
   assert.equal((await record(decision)).details.ok, false);
   const reviews = [["OpusReview", claude], ["GeminiReview", gemini]] as const;
-  const outcomes = await Promise.all(reviews.map(async ([name, params]) => {
-    assert.equal(await call(name, name, params), undefined);
-    const out = await exec(name, name, params);
+  const review = (round: number) => Promise.all(reviews.map(async ([name, params]) => {
+    const id = name + round;
+    assert.equal(await call(name, id, params), undefined);
+    const out = await exec(name, id, params);
     assert.equal(out.isError, false, JSON.stringify(out));
-    await report(name, name, out);
+    const received = await report(name, id, out);
+    if (out.details.verdict === "findings")
+      assert.match(JSON.stringify(received), mutate ? /spawn_subagent again/ : /separate implementation task/);
     return out;
   }));
+  const outcomes = await review(1);
   assert.equal(outcomes[0].details.packet_digest, outcomes[1].details.packet_digest);
   assert.equal((await call("GeminiReview", "duplicate", gemini)).block, true);
   assert.equal((await record(complete)).details.ok, false);
-  if (mutate) assert.match((await record(integrate)).content[0].text, /PARENT_REVIEW_MISSING/);
-  assert.equal((await record(decision)).details.ok, true);
+  if (mutate) {
+    assert.match((await record(integrate)).content[0].text, /PARENT_REVIEW_MISSING/);
+    writeFileSync(join(candidate, "extra"), "unreviewed");
+    assert.match((await call("spawn_subagent", "stale", producer)).reason, /REVIEW_STALE/);
+    rmSync(join(candidate, "extra"));
+    const repair = { ...producer, task: "Fix x and verify in " + candidate };
+    assert.equal(await call("spawn_subagent", "repair", repair), undefined);
+    assert.equal((await call("spawn_subagent", "simultaneous", repair)).block, true);
+    assert.equal((await record(decision)).details.ok, false);
+    writeFileSync(join(candidate, "app.py"), "x = 2\n");
+    execFileSync("git", ["-C", candidate, "-c", "user.name=Pico", "-c", "user.email=pico@example.org",
+      "commit", "-qa", "-m", "repair"]);
+    await report("spawn_subagent", "repair", { details: { subagent_id: "codex2", model: astra },
+      content: [{ type: "text", text: "Regression test now passes" }] });
+    assert.match((await record(integrate)).content[0].text, /PARENT_REVIEW_MISSING/);
+    assert.match((await call("GeminiReview", "reuse", gemini)).reason, /REVIEW_PACKET_REQUIRED/);
+    assert.equal((await exec("review_packet", "fixed", { ...input, evidence: "repaired diff evidence" })).details.ok, true);
+    const second = await review(2);
+    assert.notEqual(outcomes[0].details.packet_digest, second[0].details.packet_digest);
+    assert.equal(second[0].details.packet_digest, second[1].details.packet_digest);
+    // Both structured verdicts are clear. Integration itself records their disposition.
+  } else {
+    assert.equal((await call("spawn_subagent", "readonly", producer)).block, true);
+    assert.equal((await record(decision)).details.ok, true);
+  }
   writeFileSync(join(candidate, "drift"), "later revision");
   assert.match((await record(mutate ? integrate : complete)).content[0].text, /REVIEW_STALE/);
   rmSync(join(candidate, "drift"));
@@ -176,7 +207,8 @@ for (const mutate of [false, true]) test(
     execFileSync("git", ["-C", integrate.path, "merge", "--ff-only", commit]);
     const end = await record({ action: "integrate_end", wave_id: "auto" });
     assert.equal(end.details.ok, true, JSON.stringify(end));
-    assert.equal(readFileSync(join(integrate.path, "app.py"), "utf8"), "x = 1\n");
+    assert.equal(readFileSync(join(integrate.path, "app.py"), "utf8"), "x = 2\n");
+    assert.equal((await call("spawn_subagent", "post", producer)).block, true);
   }
   assert.equal((await record(complete)).details.ok, true);
   const finished = await record({ action: "finish", status: "COMPLETED" });
@@ -184,8 +216,12 @@ for (const mutate of [false, true]) test(
   const raw = readFileSync(join(state, "runs", started.run_id + ".json"), "utf8");
   const parent = JSON.parse(raw).parent_orchestration;
   assert.equal(parent.execution_profile, "trio");
-  assert.equal(parent.context.worker_usage["antigravity-cli"].total_tokens, 57);
-  assert.equal(parent.context.worker_usage["claude-code"].input_tokens, 22);
+  assert.equal(parent.context.worker_usage["antigravity-cli"].total_tokens, mutate ? 114 : 57);
+  assert.equal(parent.context.worker_usage["claude-code"].input_tokens, mutate ? 44 : 22);
+  assert.equal(parent.repair_limit, 5);
+  assert.equal(parent.phases[0].repairs_used ?? 0, mutate ? 1 : 0);
+  assert.equal(parent.interactions.length, 1);
+  if (mutate) assert.match(parent.interactions[0].summary, /both returned clear/);
   assert.equal(parent.phases[0].workers.length, 3);
   assert.equal(parent.phases[0].reviewed_epoch, 0);
   assert.ok(!raw.includes("diff evidence"));

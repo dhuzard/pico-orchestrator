@@ -34,5 +34,5 @@ limits:
   parallel_tasks: 3
   open_prs: 2
   nested_agents_per_task: 4
-  repair_attempts: 2
+  repair_attempts: 5   # additional in-place fixes per reviewed task
   replans: 3
