@@ -102,6 +102,18 @@ See [how the repair loop works](docs/three-model-review.md#fixing-findings-witho
 
 ## Personalize a project
 
+Run `/initialize` inside Pi to get a suggested working mode and a short reason.
+You can include an objective, such as `/initialize Compare two rival clues`.
+Choose a project default or press Esc to keep your current settings. The command
+still creates missing setup files. To preview a suggestion without setup, use
+`pico configure . --suggest`.
+
+In the terminal, `/orchestrate` adapts the working mode to each objective.
+A clear request proceeds immediately. For a vague goal like “Improve it” Pico
+asks one question about the outcome. Use `/orchestrate-auto` for unattended work
+or `/orchestrate --preset research <objective>` to choose a mode for one task.
+After a workflow, use **Give feedback** in `/pico` to correct future suggestions.
+
 Open `/pico` in a running Pi session. Choose **Hunt** to test competing clues,
 **Research** to track evidence and uncertainty, **Coding** to implement and test,
 or **Audit** to prioritize reproducible findings. You can also set the response
@@ -732,7 +744,7 @@ When running Pi through the helper, the loaded workflow commands are machine-che
 | Command | Use it for | Example |
 | --- | --- | --- |
 | `/pico` | Personalize a checkout, link sources or insert a saved prompt into the editor. | `/pico` or `/pico hunt-next` |
-| `/initialize` | Create missing project-local configuration conservatively. | `/initialize` |
+| `/initialize` | Create missing local configuration and suggest a mode for the project or an optional goal. | `/initialize` |
 | `/lookup <question>` | Answer one bounded, read-only repository question directly in Pi. It does not start an orchestration run, so it does not produce a parent trace. | `/lookup Which file defines the published guide URL?` |
 | `/orchestrate <objective>` | Implement, review, fix, test and deliver a change under the repository's policy. Use `--local` or `--draft` to stop earlier. | `/orchestrate Fix the metadata save race and add a regression test.` |
 | `/quick-audit [--fix] [scope]` | Run a bounded audit focused on reproducible correctness and security defects. | `/quick-audit Check the authentication middleware for bypasses.` |

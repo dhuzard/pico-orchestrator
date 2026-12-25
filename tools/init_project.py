@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import atomic_io
+import project_preferences
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -155,6 +157,7 @@ def init_project(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Initialize a repository for pi-coding-orchestrator use.")
     parser.add_argument("target", type=Path, help="Target repository directory.")
+    parser.add_argument("--skip-suggestion", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing generated files.")
     parser.add_argument("--copy-extension", action="store_true", help="Also copy extensions plus their minimal Python policy/mission runtime into .pi/.")
     parser.add_argument("--github-templates", action="store_true",
@@ -169,6 +172,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     for action in actions:
         print(action)
+    if not args.skip_suggestion:
+        try:
+            profile = project_preferences.preferences(args.target)
+            advice = project_preferences.recommendation(args.target, "initialize", "", profile)
+            if advice["preset"]:
+                print(f"Suggested mode · {advice['preset'].title()} · {advice['reason']}")
+                print(f"  To save it here, run pico configure . --preset {advice['preset']} in the target checkout.")
+            elif not profile or profile["guidance"] != "off":
+                print("Which outcome do you want? Use /pico to choose a project mode.")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"Project settings need attention · {exc}", file=sys.stderr)
     print("\nNext steps:")
     print("  1. Review AGENTS.md, .pi/routing.yaml, .pi/autonomy.yaml, and .pi/orchestrator-pr-workflow.md.")
     if args.github_templates:

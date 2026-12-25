@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import mode_advice
 import session_scope
 
 # The lead does the expensive work. The peers only assess evidence in the frozen packet.
@@ -27,6 +28,7 @@ PRESETS = {
               "Look for failure paths, state transitions and unintended authority.",
               "Check integration boundaries, compatibility and missing regression cases."),
 }
+GUIDANCE = ("auto", "ask", "suggest", "off")
 CHOICES = {"preset": tuple(PRESETS), "delivery": ("policy", "draft", "local"),
            "thinking": ("high", "medium", "low", "xhigh")}
 LENGTHS = {"language": 48, "instructions": 1200, "opus_focus": 400, "neon_focus": 400}
@@ -81,9 +83,22 @@ def import_links(manifest: Path, target: str, common: Path) -> list:
             if r["git_common_dir"] != str(common)]
 
 
-def effective(config: dict, common: Path) -> dict:
+def working_style(preset: str, options: dict) -> dict:
+    aim, opus, neon = PRESETS[preset]
+    return {"preset": preset, "aim": aim, "opus_focus": options["opus_focus"] or opus,
+            "neon_focus": options["neon_focus"] or neon}
+
+
+def effective(config: dict, common: Path, *, include_styles: bool = False) -> dict:
     import github_integration as gh
     options = config["settings"]
+    # Older pinned launchers require an exact set of keys under settings.
+    guidance = config.get("guidance", "auto")
+    if guidance not in GUIDANCE or not isinstance(config.get("preset_selected", True), bool):
+        raise ValueError("Invalid project mode guidance")
+    feedback = config.get("feedback", {})
+    if not isinstance(feedback, dict) or any(k not in PRESETS or v not in PRESETS for k, v in feedback.items()):
+        raise ValueError("Invalid mode feedback")
     if set(options) != set(DEFAULTS) or options["team"] not in ("standard", "trio"):
         raise ValueError("Invalid project settings")
     for key, choices in CHOICES.items():
@@ -110,10 +125,12 @@ def effective(config: dict, common: Path) -> dict:
         except (ValueError, OSError, gh.IntegrationError) as exc:
             raise ValueError(f"Check linked checkout {repo} or remove it with --unlink {repo}") from exc
         links.append({"repository": repo, "path": str(path), "commit": commit})
-    aim, opus, neon = PRESETS[options["preset"]]
-    return {**options, "repository": config["repository"], "aim": aim, "links": links,
-            "opus_focus": options["opus_focus"] or opus, "neon_focus": options["neon_focus"] or neon,
-            "prompts": config["prompts"]}
+    result = {**options, **working_style(options["preset"], options), "repository": config["repository"],
+              "links": links, "prompts": config["prompts"], "feedback": feedback, "guidance": guidance,
+              "preset_selected": config.get("preset_selected", True)}
+    if include_styles:
+        result["styles"] = {name: working_style(name, options) for name in PRESETS}
+    return result
 
 
 def save(path: Path, config: dict) -> None:
@@ -128,7 +145,8 @@ def save(path: Path, config: dict) -> None:
             temp.unlink(missing_ok=True)
 
 
-def preferences(target: Path, changes: dict | None = None, explicit: str | None = None) -> dict | None:
+def preferences(target: Path, changes: dict | None = None, explicit: str | None = None,
+                *, include_styles: bool = False) -> dict | None:
     if not changes and not directory().exists():
         return None
     common = session_scope.common_dir(target)
@@ -151,11 +169,21 @@ def preferences(target: Path, changes: dict | None = None, explicit: str | None 
     try:
         identity = gh.resolve_target(target, explicit or os.environ.get("PI_TARGET_REPOSITORY") or None)
         config = (json.loads(path.read_text(encoding="utf-8")) if path.exists() else
-                  {"repository": identity, "settings": DEFAULTS.copy(), "links": [], "prompts": {}})
+                  {"repository": identity, "settings": DEFAULTS.copy(), "links": [], "prompts": {},
+                   "preset_selected": False})
         if config["repository"].casefold() != identity.casefold():
             raise ValueError("Target identity changed. Use --reset to remove the previous checkout's settings")
         if changes:
             config["settings"].update({k: v for k, v in changes.items() if k in DEFAULTS})
+            if "guidance" in changes:
+                config["guidance"] = changes["guidance"]
+            if "preset" in changes:
+                config["preset_selected"] = True
+            if changes.get("clear_feedback"):
+                config.pop("feedback", None)
+            if "prefer" in changes:
+                detected, preferred = changes["prefer"]
+                config.setdefault("feedback", {})[detected] = preferred
             if "workspace" in changes:
                 config["links"] = import_links(changes["workspace"], identity, common)
             if changes.get("clear_links"):
@@ -171,7 +199,7 @@ def preferences(target: Path, changes: dict | None = None, explicit: str | None 
                 config["prompts"].pop(name, None)
             for name, objective in changes.get("save", []):
                 config["prompts"][name] = text(objective, 1200)
-        result = effective(config, common)
+        result = effective(config, common, include_styles=include_styles)
         if changes:
             save(path, config)
         return result
@@ -181,11 +209,24 @@ def preferences(target: Path, changes: dict | None = None, explicit: str | None 
         raise ValueError("Invalid preferences. Use pico configure <target> --reset to clear them") from exc
 
 
+def recommendation(target: Path, command: str, objective: str, data: dict | None) -> dict:
+    saved = data["preset"] if data and data["preset_selected"] else None
+    if data and data["guidance"] == "off":
+        return {"preset": None, "source": "none", "reason": "Mode guidance is off.", "question": None}
+    advice = mode_advice.advise(target, command, objective, saved)
+    detected = advice["preset"]
+    if data and advice["source"] == "prompt" and detected in data["feedback"]:
+        advice.update(detected=detected, preset=data["feedback"][detected],
+                      reason=f"You set a preference for {detected} requests in this checkout.")
+    return advice
+
+
 def summary(data: dict | None) -> str:
     if not data:
         return "No saved settings. Use /pico in Pi or pico configure <target> --help."
     lines = [f"{data['repository']} · {data['preset']} · {data['team']} · delivery {data['delivery']}",
-             f"Lead thinking in trio · {data['thinking']}", data["aim"]]
+             f"Lead thinking in trio · {data['thinking']} · guidance {data['guidance']}", data["aim"]]
+    lines += [f"When a prompt suggests {k}, prefer {v}" for k, v in data["feedback"].items()]
     lines += [f"{k.replace('_', ' ')} · {data[k]}" for k in LENGTHS if data[k]]
     lines += [f"Read only · {r['repository']} @ {r['commit'][:12]} · {r['path']}" for r in data["links"]]
     lines += [f"/pico {name} · {value}" for name, value in data["prompts"].items()]
@@ -210,17 +251,41 @@ def main() -> int:
     parser.add_argument("--clear-links", action="store_true")
     parser.add_argument("--save", nargs=2, action="append", metavar=("NAME", "OBJECTIVE"))
     parser.add_argument("--forget", action="append", metavar="NAME")
+    parser.add_argument("--guidance", choices=GUIDANCE, help="Control mode suggestions and questions in Pi")
+    parser.add_argument("--prefer", nargs=2, choices=PRESETS, metavar=("DETECTED", "PREFERRED"),
+                        help="Remember a mode correction for prompts in this checkout")
+    parser.add_argument("--clear-feedback", action="store_true", help="Forget mode corrections for this checkout")
+    parser.add_argument("--suggest", action="store_true", help="Suggest a mode for this project or for a prompt on stdin")
+    parser.add_argument("--advise", help=argparse.SUPPRESS)
     parser.add_argument("--reset", action="store_true", help="Clear local preferences for this checkout")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--launch", action="store_true", help=argparse.SUPPRESS)
     args = vars(parser.parse_args())
     target, explicit = args.pop("target"), args.pop("repo", None)
     as_json, launch = args.pop("json", False), args.pop("launch", False)
+    command, suggest = args.pop("advise", None), args.pop("suggest", False)
+    if command or suggest:
+        if args or launch:
+            parser.error("Ask for a recommendation separately from changing settings")
+        objective = "" if sys.stdin.isatty() else sys.stdin.read(8192)
+        command = command or ("input" if objective.strip() else "initialize")
     try:
-        data = preferences(target, args, explicit)
+        data = preferences(target, args, explicit, include_styles=bool(command))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
-    if launch:
+    if command:
+        advice = recommendation(target, command, objective, data)
+        if suggest:
+            if as_json:
+                print(json.dumps(advice))
+            else:
+                print(f"{advice['preset'] or 'Undecided'} · {advice['reason']}")
+                if advice["question"]:
+                    print(advice["question"])
+        else:
+            styles = data.pop("styles") if data else {k: working_style(k, DEFAULTS) for k in PRESETS}
+            print(json.dumps({"advice": advice, "preferences": data, "styles": styles}))
+    elif launch:
         options = data or DEFAULTS
         print(options["team"], options["thinking"])
     elif as_json:

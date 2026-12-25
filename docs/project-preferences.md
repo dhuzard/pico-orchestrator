@@ -5,6 +5,79 @@ preset and number of linked repositories. **View settings** lists the effective
 instructions, next launch defaults, review priorities and shortcuts. No project
 initialization or edits to tracked files are needed.
 
+## Get a recommendation
+
+In Pi, `/initialize` suggests a mode after normal repository setup. Include a goal
+if you already know the next task. Choose a default to save it or press Esc to
+leave the preferences unchanged. In auto mode Pico keeps an existing default
+without asking again if the recommendation matches or the evidence is weak.
+The setup files remain in place. In a shell,
+`pico init .` prints its recommendation without saving a preset.
+
+To preview the recommendation without running setup or launching a model, use
+the following commands in the target checkout.
+
+```sh
+pico configure . --suggest
+printf '%s\n' "Compare competing explanations for the clue" | pico configure . --suggest
+printf '%s\n' "Fix the CSV export and add a test" | pico configure . --suggest --json
+```
+
+An explicit `/orchestrate --preset hunt <objective>` selects Hunt for that request.
+Otherwise, specialized commands like `/audit` guide the choice first. Pico checks
+the objective for English and French signals, then falls back to the project default
+or local evidence. Initialization checks the project before falling back to an old
+default. For example, a puzzle repository can suggest Hunt while a request to
+repair its exporter uses Coding. Opus and Neon get the corresponding review
+questions unless you set their individual priorities.
+
+The local rules sample up to 256 top-level directory entries and the first 2 KiB
+each of a README and a METHOD or METHODS Markdown file. The prompt check uses up
+to 8,192 characters. Unfamiliar wording and mixed projects can give weak suggestions.
+Pico sends no extra model requests for recommendations. The mode cannot change
+provider selection, review requirements, linked repository access or delivery limits.
+
+## Choose when to ask
+
+Open **Mode guidance** in `/pico` or use `pico configure . --guidance auto`.
+
+| Setting | Interactive workflow behavior |
+| --- | --- |
+| `auto` (default) | Apply a suggested mode for this task. Ask for clarification on vague or conflicting objectives. |
+| `ask` | Offer the four modes before each workflow. |
+| `suggest` | Show the suggestion, keep the current settings and skip the mode dialogue. |
+| `off` | Use saved settings silently. |
+
+For a short follow-up like `/orchestrate Keep going` or `/orchestrate Poursuis`,
+auto mode reuses the working style of the last settled direct workflow in this
+session and checkout. It keeps any tighter delivery limit. This is a new request,
+not a recovery command for an interrupted run. A new concrete objective gets
+its own assessment. The lead checks the goal against the conversation and the
+project, with the user's request taking priority over the suggested style.
+
+For a task with a supplied objective, `/orchestrate-auto` and an explicit
+`--preset` skip mode and clarification dialogs. Headless launches never open
+these dialogs. In ordinary interactive chat a suggestion leaves the message in
+chat. Pico may request clarification before sending a vague prompt. Esc returns
+the draft for editing. Neither the hint nor the reply launches a workflow.
+
+## Give feedback
+
+After a guided workflow settles, Pico offers feedback without waiting for a reply.
+It skips repeated invitations when consecutive workflows use the same style.
+Open `/pico` → **Give feedback**, choose the mode that would have fit and select
+what to remember. A correction applies to a whole category of prompts in this
+checkout. For example, `pico configure . --prefer hunt research` maps future
+Hunt suggestions from prompt text to Research. Explicit one-time choices and
+specialized commands retain priority. Saving a project default instead affects
+requests without a clear signal.
+
+Only the selected mode names are stored for corrections. Prompts and clarification
+text stay out of the preferences file unless you explicitly save a shortcut.
+Normal Pi conversations and workflow requests still include the user's messages.
+Use **Forget mode corrections** or `pico configure . --clear-feedback` to remove
+these corrections while keeping the rest of the profile.
+
 ## Save a workflow
 
 ```sh

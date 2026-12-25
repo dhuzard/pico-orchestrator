@@ -134,3 +134,53 @@ def test_launch_without_settings_is_compatible_and_does_not_create_files(project
     env = dict(os.environ, PI_TARGET_REPOSITORY="example/other")
     bad = subprocess.run([*command, "--launch"], env=env, text=True, capture_output=True)
     assert bad.returncode and "CONFLICT" in bad.stderr
+
+
+def test_old_profiles_allow_run_specific_focus_without_changing_user_choices(project):
+    target, _ = project
+    profiles.preferences(target, {"preset": "hunt", "neon_focus": "Check the denominators", "delivery": "draft"})
+    path = next(profiles.directory().glob("*.json"))
+    legacy = json.loads(path.read_text())
+    legacy.pop("preset_selected")
+    assert "guidance" not in legacy["settings"]
+    path.write_text(json.dumps(legacy))
+    before = path.read_bytes()
+    data = profiles.preferences(target, include_styles=True)
+    assert data["guidance"] == "auto" and data["preset_selected"] and data["preset"] == "hunt"
+    assert data["delivery"] == "draft"
+    assert data["styles"]["research"]["neon_focus"] == "Check the denominators"
+    assert data["styles"]["research"]["opus_focus"] != data["opus_focus"]
+    assert path.read_bytes() == before
+
+
+def test_guidance_is_project_local_and_feedback_is_explicit(project):
+    target, other = project
+    tool = [sys.executable, ROOT / "tools/project_preferences.py", target]
+    (target / "clues").mkdir()
+    result = subprocess.check_output([sys.executable, ROOT / "tools/init_project.py", target], text=True)
+    assert "Suggested mode · Hunt" in result
+    assert profiles.preferences(target) is None
+    data = profiles.preferences(target, {"team": "trio"})
+    assert not data["preset_selected"]
+    assert profiles.recommendation(target, "orchestrate", "Continue", data)["preset"] == "hunt"
+
+    def suggest(command="input"):
+        return json.loads(subprocess.check_output([*tool, "--advise", command],
+                          input="Solve the next puzzle about EXAMPLE_PRIVATE_DATA", text=True))["advice"]
+
+    assert suggest()["preset"] == "hunt"
+    subprocess.check_call([*tool, "--prefer", "hunt", "research"])
+    assert suggest()["preset"] == "research" and suggest()["detected"] == "hunt"
+    assert suggest("audit")["preset"] == "audit"
+    assert "EXAMPLE_PRIVATE_DATA" not in next(profiles.directory().glob("*.json")).read_text()
+    assert profiles.preferences(other) is None
+    assert profiles.preferences(target)["team"] == "trio"
+    subprocess.check_call([*tool, "--clear-feedback"])
+    assert suggest()["preset"] == "hunt"
+    subprocess.check_call([*tool, "--guidance", "off"])
+    assert suggest()["preset"] is None and suggest()["question"] is None
+    assert profiles.preferences(target)["feedback"] == {}
+    # Pre-guidance launchers check this dictionary for an exact match.
+    stored = json.loads(next(profiles.directory().glob("*.json")).read_text())
+    assert set(stored["settings"]) == {"preset", "delivery", "thinking", "language", "instructions",
+                                      "opus_focus", "neon_focus", "team"}
