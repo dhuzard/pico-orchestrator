@@ -143,5 +143,5 @@ def test_cli_probe_requires_subscription_and_exact_model(tmp_path, monkeypatch):
     assert pin == trio.agy_identity()
     agy.write_text("#!/bin/sh\nexit 1\n")
     assert pin != trio.agy_identity()
-    monkeypatch.setattr(trio, "_probe", lambda _: '{"loggedIn":true,"authMethod":"api_key"}')
+    monkeypatch.setattr(trio, "_probe", lambda _, **kwargs: '{"loggedIn":true,"authMethod":"api_key"}')
     assert not trio.claude_subscription("claude")

@@ -48,9 +48,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import claude_backend
 
 API, CLAUDE, CODEX = "anthropic-api", "claude-code", "codex-cli"
 BACKENDS = (API, CLAUDE, CODEX)
@@ -182,9 +185,13 @@ def _minimum_claude_version(model: str) -> tuple | None:
     return None
 
 
-def _probe(run, argv: list[str], env: dict) -> tuple[int, str, str]:
+def _probe(run, argv: list[str], env: dict, backend: str, source: dict | None) -> tuple[int, str, str]:
     try:
-        return run(argv, env=env, timeout=PROBE_TIMEOUT)
+        context = claude_backend.private_environment(env, source=source) if backend == CLAUDE else nullcontext(env)
+        with context as child:
+            return run(argv, env=child, timeout=PROBE_TIMEOUT)
+    except claude_backend.TempDirectoryError as exc:
+        raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", str(exc)) from exc
     except FileNotFoundError:
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{Path(argv[0]).name} cannot be started") from None
     except TimeoutError:
@@ -215,18 +222,17 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
     executable = os.path.abspath(found)
     env = child_env(backend, auth, source=source_env)
     if backend == CLAUDE:
-        import claude_backend
         try:  # the same resolution and identity every routed Claude step uses
             path = claude_backend.resolve(Path.cwd(), executable=executable, which=which)
             executable = str(path)
         except (OSError, ValueError):
             raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", "the Claude Code executable cannot be resolved") from None
-    code, out, _ = _probe(run, [executable, "--version"], env)
+    code, out, _ = _probe(run, [executable, "--version"], env, backend, source_env)
     match = VERSION.search(out) if code == 0 else None
     if not match:
         raise Unavailable("AUDIT_BACKEND_UNAVAILABLE", f"{name} --version failed")
     version = ".".join(match.groups())
-    code, help_text, help_err = _probe(run, [executable, "--help"] if backend == CLAUDE else [executable, "exec", "--help"], env)
+    code, help_text, help_err = _probe(run, [executable, "--help"] if backend == CLAUDE else [executable, "exec", "--help"], env, backend, source_env)
     listed = help_text + help_err
     missing = [flag for flag in (CLAUDE_FLAGS if backend == CLAUDE else CODEX_FLAGS)
                if not re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", listed)]
@@ -238,7 +244,7 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
         if minimum and tuple(map(int, match.groups())) < minimum:
             raise Unavailable("AUDIT_BACKEND_UNSUPPORTED", f"Claude Code {version} is older than "
                               f"{'.'.join(map(str, minimum))}, which {model} needs")
-        code, out, _ = _probe(run, [executable, "auth", "status", "--json"], env)
+        code, out, _ = _probe(run, [executable, "auth", "status", "--json"], env, backend, source_env)
         try:
             status = json.loads(out) if code == 0 else {}
         except ValueError:
@@ -252,7 +258,7 @@ def prepare(options: dict, *, run=execute, which=shutil.which, source_env: dict 
             mode = "api-key"
         detail = method[:40] or "unknown"
     else:
-        code, out, err = _probe(run, [executable, "login", "status"], env)
+        code, out, err = _probe(run, [executable, "login", "status"], env, backend, source_env)
         text = (out + err).strip()
         if code != 0 or "Not logged in" in text:
             mode = "none"
@@ -379,8 +385,9 @@ def run_audit(session: dict, system: str, prompt: str, schema: dict, *, timeout:
         env = child_env(backend, session["auth"], home=directory, source=source_env)
         try:
             if backend == CLAUDE:
-                code, out, err = run(claude_argv(session, system, schema), stdin=prompt, env=env, cwd=directory,
-                                     timeout=timeout)
+                with claude_backend.private_environment(env, source=source_env) as child:
+                    code, out, err = run(claude_argv(session, system, schema), stdin=prompt, env=child,
+                                         cwd=directory, timeout=timeout)
                 return parse_claude(code, out, err, session["model"])
             schema_path, answer_path = os.path.join(directory, "schema.json"), os.path.join(directory, "answer.json")
             Path(schema_path).write_text(json.dumps(schema), encoding="utf-8")

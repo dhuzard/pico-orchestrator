@@ -544,6 +544,16 @@ export function createOrchestrationLifecycle(command: typeof runJson = runJson, 
 return function orchestrationLifecycle(pi: ExtensionAPI) {
   const snapshotBudgetMs = snapshotTimeoutMs(options.snapshotTimeoutMs);
   let launch: { digest: string; mode: string; cwd: string } | undefined;
+  // A review preference can change the review question, never the delivery grant.
+  type ReviewFocus = Record<PeerPlan["tool"], string>;
+  let pendingFocus: (ReviewFocus & { cwd: string; digest: string }) | undefined;
+  let reviewFocus: ReviewFocus | undefined;
+  pi.events?.on("pico:review-focus", value => {
+    const data = value as Json;
+    if (typeof data?.digest === "string" && typeof data.cwd === "string" &&
+        typeof data.OpusReview === "string" && typeof data.GeminiReview === "string")
+      pendingFocus = { cwd: data.cwd, digest: data.digest, OpusReview: data.OpusReview, GeminiReview: data.GeminiReview };
+  });
   let delivering = false;
   let directRun: Json | undefined;
   let pendingDelivery: string | null = null;
@@ -819,6 +829,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   }
   function resetRunState(): void {
     directRun = undefined;
+    reviewFocus = undefined;
     pendingDelivery = null;
     runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
     approvals.clear(); pendingRoutes.clear(); workspaces.clear(); snapshots.clear();
@@ -1342,8 +1353,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     lastCtx = ctx;
     compactionFailed = false;
     // Pi >= 1.3 only carries `prompt` on runs started by a user prompt.
-    const direct = launch;
+    const direct = launch, focus = pendingFocus;
     launch = undefined;
+    pendingFocus = undefined;
     if (!("prompt" in trigger) || !trigger.prompt.includes(MARKER)) return;
     if (parentBlocked && !runId) {
       const code = String(parentFailure?.error_code ?? "PARENT_PROVENANCE_UNAVAILABLE");
@@ -1357,8 +1369,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         content: "BLOCKED: the previous parent run could not be settled. Resolve the provenance error before starting another run." } };
     }
     const args = ["start", "--worktree", ctx.cwd];
-    if (direct?.cwd === ctx.cwd && direct.digest === createHash("sha256").update(trigger.prompt).digest("hex"))
-      args.push("--delivery", direct.mode);
+    const digest = createHash("sha256").update(trigger.prompt).digest("hex");
+    if (direct?.cwd === ctx.cwd && direct.digest === digest) args.push("--delivery", direct.mode);
     targetCwd = ctx.cwd;
     const explicit = process.env.PI_TARGET_REPOSITORY;
     if (explicit) args.push("--repo", explicit);
@@ -1367,6 +1379,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     runId = typeof result.run_id === "string" ? result.run_id : null;
     if (runId) { lastRunId = runId; lastTerminal = null; persist(true); leaseGranted(result); }
     resetRunState();
+    if (focus?.cwd === ctx.cwd && focus.digest === digest) reviewFocus = focus;
     directRun = result.delivery as Json | undefined;
     parentBlocked = !runId || result.status !== "IN_PROGRESS";
     parentFailure = parentBlocked ? result : null;
@@ -1603,7 +1616,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           if (verified.ok !== true) return { block: true, reason: "MODEL_BACKEND_MISMATCH: review CLI changed after preflight" };
           peer = { tool: call.toolName, backendModel: backend.backend_model, executable: backend.backend_executable,
             canonical: step.model, effort: step.effort, phase: approval.phase, taskId: approval.taskId,
-            stepId: step.id, packet: state.packet };
+            stepId: step.id, packet: state.packet, focus: reviewFocus?.[call.toolName] };
         }
       }
       if (approval && step && floorRerouted.has(approval.taskId) && !approval.trio) {

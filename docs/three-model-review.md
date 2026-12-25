@@ -26,12 +26,32 @@ In Pi, a useful first exercise on a disposable, non-sensitive repository is the 
 
 This exercise consumes real usage. Inspect the returned model identifiers, both review results, their matching packet digests, the decision and the observed usage. The offline tests use simulated responses. A passing doctor check cannot establish model entitlement or remaining quota.
 
-With an updated installed launcher **and** runtime, use `pico run . --trio`. Place `--trio` before `--repo` with the local script. For headless runs export `PICO_PROFILE=trio` before `pico exec start` and retain it on resume. A run cannot switch profiles on resume. Unset the variable for the default profile. Do not combine trio with API-budget or benchmark launches.
+With an updated installed launcher **and** runtime, use `pico run . --trio`. Place `--trio` before `--repo` with the local script. For headless runs export `PICO_PROFILE=trio` before `pico exec start` and retain it on resume. A run cannot switch profiles on resume. Unset the variable for the default headless profile. For an interactive checkout with a saved trio, also choose `pico configure . --standard`. Do not combine trio with API-budget or benchmark launches.
 
 For a direct `/orchestrate` or `/orchestrate-auto` request, a repository
 without `.pi/autonomy.yaml` runs in local mode. The same two reviews apply
 to requested scripts, tests and reports. Pico can finish on a local branch
 without setup, publication or a second approval.
+
+## Claude temporary directory on Linux and WSL
+
+If Claude reports that `/tmp/claude-1000` belongs to UID 0, the CLI stopped during
+startup. This error cannot determine whether your account has Opus access. Pico
+gives each native Claude probe, worker, auditor and Opus review a private temporary
+parent. It removes its own directory after the process exits. Existing directories
+under `/tmp` are left alone.
+
+For a separate manual Claude check, or if `pico doctor .` reports `FAIL claude_temp`,
+choose an existing writable parent on the Linux filesystem.
+
+```sh
+export CLAUDE_CODE_TMPDIR="$(mktemp -d "$HOME/.claude-tmp.XXXXXXXX")"
+claude auth status --json
+```
+
+A login check uses no model inference. A real review is needed to verify model
+access. [Project preferences](project-preferences.md) can remember the trio
+for a specific checkout and tailor the two review questions.
 
 ## Who does what
 

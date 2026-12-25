@@ -48,6 +48,27 @@ class ClaudeBackendTest(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return path
 
+    def test_private_temp_respects_override_and_cleans_up_failed_and_overlapping_calls(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            preexisting = base / "claude-1000"
+            preexisting.mkdir()
+            source = {"CLAUDE_CODE_TMPDIR": root, "GH_TOKEN": "private"}
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with backend.private_environment({}, source=source) as a, backend.private_environment({}, source=source) as b:
+                    self.assertEqual(set(a), {"CLAUDE_CODE_TMPDIR"})
+                    self.assertNotEqual(a, b)
+                    for env in (a, b):
+                        directory = Path(env["CLAUDE_CODE_TMPDIR"])
+                        self.assertEqual(directory.parent, base)
+                        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+                        (directory / "claude-1000").mkdir()
+                    raise RuntimeError("abort")
+            self.assertEqual(list(base.iterdir()), [preexisting])
+            with self.assertRaisesRegex(backend.TempDirectoryError, "CLAUDE_CODE_TMPDIR"):
+                with backend.private_environment({}, source={"CLAUDE_CODE_TMPDIR": "relative"}):
+                    self.fail("Invalid temp base accepted")
+
     def test_host_selection_overrides_stale_bundled_sdk_runtime(self):
         stale = self.agent / "npm/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
         stale.parent.mkdir(parents=True)

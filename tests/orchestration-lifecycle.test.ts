@@ -758,11 +758,17 @@ test("mutating Claude workers of a wave run concurrently, each in its own bound 
         ...result, isError: result.isError === true });
     }
     assert.equal(process.cwd(), previousCwd, "the Pi process directory never changes");
+    const privateDirectories = new Set<string>();
     for (const [index, task] of (["A", "B"] as const).entries()) {
       const { details, isError } = results[index];
       assert.equal(isError, false, results[index].content[0].text);
       const echoed = JSON.parse(results[index].content[0].text);
       assert.equal(echoed.cwd, workspaces[task]);
+      const temporary = echoed.env.CLAUDE_CODE_TMPDIR;
+      assert.match(temporary, /pico-claude-/);
+      assert.equal(existsSync(temporary), false);
+      assert.ok(!privateDirectories.has(temporary));
+      privateDirectories.add(temporary);
       assert.match(echoed.prompt, new RegExp(`^\\[pico-task ${task}:claude_worker\\]`));
       const flag = (name: string) => echoed.args[echoed.args.indexOf(name) + 1];
       assert.deepEqual([flag("--model"), flag("--effort"), flag("--permission-mode"), flag("--output-format")],

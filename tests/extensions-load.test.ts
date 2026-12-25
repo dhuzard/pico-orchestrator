@@ -15,7 +15,7 @@ import workflowCommands from "../extensions/workflow-commands.ts";
 const ROOT = join(import.meta.dirname, "..");
 const EXTENSIONS_DIR = join(ROOT, "extensions");
 /** Helper modules imported by extensions; never passed to `pi -e`. */
-const LIBRARY_MODULES = new Set(["batch-commands.ts", "claude-backend-adapter.ts", "claude-worker.ts", "peer-review.ts", "context-budget.ts"]);
+const LIBRARY_MODULES = new Set(["batch-commands.ts", "project-preferences.ts", "claude-backend-adapter.ts", "claude-worker.ts", "peer-review.ts", "context-budget.ts"]);
 const LAUNCHERS = ["scripts/use-latest.sh", "scripts/run-local.sh"];
 const OPTIONAL_EXTENSIONS = new Set(["provider-budget-guard.ts"]);
 
@@ -104,7 +104,7 @@ test("canonical launchers load exactly the first-party extension set", () => {
 
 test("workflow commands never throw and use safe default objectives", async () => {
   // /batch has its own handler and usage (tests/batch-commands.test.ts).
-  for (const command of WORKFLOW_COMMANDS.filter((name) => name !== "initialize" && name !== "lookup" && name !== "batch")) {
+  for (const command of WORKFLOW_COMMANDS.filter((name) => name !== "initialize" && name !== "lookup" && name !== "pico" && name !== "batch")) {
     for (const args of ["", "   ", undefined]) {
       const { pi, recorded } = fakePi();
       workflowCommands(pi);

@@ -9,7 +9,8 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -84,6 +85,22 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Invalid worker configuration; the worker is not started. */
 export class WorkerConfigError extends Error {}
+
+export const TEMP_HELP = "Claude needs a writable temporary directory. Set CLAUDE_CODE_TMPDIR to an absolute directory you own.";
+
+/** Claude appends claude-<uid>. Never reuse, chown, or delete an existing user's directory. */
+export async function withClaudeTemp<T>(env: NodeJS.ProcessEnv, run: () => Promise<T>,
+                                        source: NodeJS.ProcessEnv = process.env): Promise<T> {
+  const parent = source.CLAUDE_CODE_TMPDIR || source.TMPDIR || tmpdir();
+  if (!isAbsolute(parent)) throw new WorkerConfigError(TEMP_HELP);
+  const base = await mkdtemp(join(parent, "pico-claude-")).catch(() => { throw new WorkerConfigError(TEMP_HELP); });
+  try {
+    env.CLAUDE_CODE_TMPDIR = base;
+    return await run();
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+}
 
 /**
  * Environment of one worker: allowlisted names from `source`, plus the exact
@@ -468,7 +485,7 @@ export function runClaudeWorker(plan: ClaudeWorkerPlan, prompt: string, signal?:
         `Install its prerequisites, or opt out explicitly with ${WORKER_SANDBOX_VAR}=0 (recorded on the run).`, dropped, summary);
     }
   }
-  return new Promise((resolve) => {
+  const run = () => new Promise<ClaudeWorkerOutcome>((resolve) => {
     let stdout = "";
     let stderr = "";
     let failure: ClaudeWorkerOutcome["error"] = null;
@@ -533,5 +550,9 @@ export function runClaudeWorker(plan: ClaudeWorkerPlan, prompt: string, signal?:
     child.on("close", (code) => finish(code));
     child.stdin.on("error", () => {}); // a child that exits early closes stdin; the close handler reports it
     child.stdin.end(prompt);
+  });
+  return withClaudeTemp(env, run, parentEnv).catch(error => {
+    if (error instanceof WorkerConfigError) return notStarted("CONFIG_INVALID", error.message, dropped, summary);
+    throw error;
   });
 }

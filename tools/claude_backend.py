@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 # Pinned instead of an identity when no Claude Code is installed. Preflight maps
@@ -58,9 +59,33 @@ def resolve(cwd: Path, *, executable: str | None = None, which=None) -> Path:
     return resolved
 
 
+class TempDirectoryError(OSError):
+    """The operator's temporary root cannot be used."""
+
+
+@contextmanager
+def private_environment(env=None, *, source=None):
+    """Give each Claude CLI its own parent for claude-<uid>, preserving the caller's allowlist."""
+    source = os.environ if source is None else source
+    root = source.get("CLAUDE_CODE_TMPDIR") or None
+    try:
+        if root and not Path(root).is_absolute():
+            raise OSError("relative path")
+        directory = tempfile.TemporaryDirectory(prefix="pico-claude-", dir=root)
+    except OSError as exc:
+        raise TempDirectoryError("Set CLAUDE_CODE_TMPDIR to an absolute, writable directory you own.") from exc
+    with directory as base:
+        yield {**(os.environ if env is None else env), "CLAUDE_CODE_TMPDIR": base}
+
+
+def probe(argv: list[str], *, run=subprocess.run, **kwargs):
+    with private_environment() as env:
+        return run(argv, shell=False, capture_output=True, text=True, timeout=10, env=env, **kwargs)
+
+
 def identity(path: Path, *, run=subprocess.run) -> dict:
     path = path.resolve(strict=True)
-    result = run([str(path), "--version"], shell=False, capture_output=True, text=True, timeout=10)
+    result = probe([str(path), "--version"], run=run)
     if result.returncode != 0:
         raise ValueError("Claude version query failed")
     stat = path.stat()

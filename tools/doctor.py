@@ -17,16 +17,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import yaml  # noqa: E402
 
+import claude_backend
 import pico_trio as trio
+import project_preferences
 import model_profiles  # noqa: E402
 import routing_engine as engine  # noqa: E402
 
 
 def _run(argv: list[str], *, cwd: Path | None = None) -> dict[str, Any]:
     try:
-        proc = subprocess.run(
-            argv, cwd=cwd, shell=False, capture_output=True, text=True, timeout=10
-        )
+        if Path(argv[0]).name == "claude":
+            proc = claude_backend.probe(argv, cwd=cwd)
+        else:
+            proc = subprocess.run(
+                argv, cwd=cwd, shell=False, capture_output=True, text=True, timeout=10
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "output": None, "error": type(exc).__name__}
     output = (proc.stdout or proc.stderr or "").strip()
@@ -148,6 +153,12 @@ def build_report(target: Path) -> dict[str, Any]:
         "state_dir_absolute": state_dir is None or Path(state_dir).expanduser().is_absolute(),
         "project_pin_valid": project_pin is None or bool(re.fullmatch(r"[0-9a-fA-F]{40}", project_pin)),
     }
+    if dependencies["claude"]["available"]:
+        try:
+            with claude_backend.private_environment():
+                checks["claude_temp"] = True
+        except claude_backend.TempDirectoryError:
+            checks["claude_temp"] = False
     if model_summary and model_summary.get("execution_profile") == "trio":
         checks.pop("pi_claude_bridge", None)  # trio reviews use the native CLI
         dependencies["agy"] = _dependency("agy")
@@ -193,6 +204,14 @@ def render_text(report: dict[str, Any]) -> str:
     lines.append(f"orchestrator revision: {report['orchestrator']['revision'] or 'unknown'}")
     lines.append(f"project pin: {report['orchestrator']['project_pin'] or '(none)'}")
     lines.append(f"state dir: {report['orchestrator']['state_dir'] or '(repository-local default)'}")
+    if report["checks"].get("claude_temp") is False:
+        lines.append("Set CLAUDE_CODE_TMPDIR to an absolute, writable directory you own.")
+    if report.get("project"):
+        project = report["project"]
+        lines.append(f"Project defaults · {project['preset']} · {project['team']} · delivery {project['delivery']} "
+                     f"· {len(project['references'])} linked")
+    if report.get("project_error"):
+        lines.append(report["project_error"])
     models = report.get("model_profiles")
     if models:
         lines.append("Effective model profiles:")
@@ -208,7 +227,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("target", nargs="?", type=Path, default=Path("."))
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args(argv)
+    try:
+        project = project_preferences.preferences(args.target)
+        if project and project["team"] == "trio" and not os.environ.get("PICO_PROFILE"):
+            os.environ["PICO_PROFILE"] = "trio"
+        project_error = None
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        project, project_error = None, str(exc)
     report = build_report(args.target)
+    if project_error:
+        report["ok"] = report["checks"]["project_preferences"] = False
+        report["project_error"] = project_error
+    if project:
+        report["project"] = {k: project[k] for k in ("preset", "team", "delivery", "thinking")}
+        report["project"]["references"] = [ref["repository"] for ref in project["links"]]
     if args.as_json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
