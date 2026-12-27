@@ -148,3 +148,60 @@ def test_neon_stream_validation(monkeypatch, error):
     else:
         with pytest.raises(ValueError):
             inv.neon(session, "evidence")
+
+
+def test_resume_runs_only_missing_provider_then_synthesis(tmp_path, monkeypatch):
+    monkeypatch.setenv(inv.provenance.STATE_ENV, str(tmp_path))
+    calls = []
+
+    def interrupted(role, *_):
+        calls.append(role)
+        if role == "gemini":
+            raise inv.cli.Failed("AUDIT_QUOTA_EXHAUSTED", "quota")
+        return REPORT, {}
+
+    with inv.checkpoint("demo", "frozen") as state:
+        result = inv.investigate("Q", RECORDS, interrupted, journal=state)
+        assert result["status"] == "blocked" and len(calls) == 3
+        assert state.path.stat().st_mode & 0o077 == 0
+        with pytest.raises(ValueError, match="already running"), inv.checkpoint("demo", "frozen"):
+            pass
+    calls.clear()
+
+    def resume(role, *_):
+        calls.append(role)
+        return REPORT, {}
+
+    with inv.checkpoint("demo", "frozen") as state:
+        result = inv.investigate("Q", RECORDS, resume, journal=state)
+        assert result["status"] == "proposed" and calls == ["gemini", "codex"]
+        assert result["calls"]["codex"]["reused"]
+        assert result["calls"]["gemini"]["attempts"] == 2
+        assert inv.investigate("different", RECORDS, resume, journal=state)["status"] == "blocked"
+        assert len(calls) == 2
+    with pytest.raises(ValueError, match="does not match"), inv.checkpoint("demo", "changed"):
+        pass
+
+
+@pytest.mark.parametrize("reason,delays", [
+    ("AUDIT_TIMEOUT", [2, 4]), ("AUDIT_QUOTA_EXHAUSTED", [30]), ("AUDIT_AUTH_FAILED", []),
+])
+def test_recovery_is_bounded(reason, delays):
+    waits = []
+
+    def unavailable(*_):
+        raise inv.cli.Failed(reason, "synthetic failure")
+
+    with pytest.raises(inv.cli.Failed):
+        inv.recover(unavailable, "codex", "system", "prompt", str,
+                    journal=None, step="test", quota_wait=30, sleep=waits.append)
+    assert waits == delays
+
+
+def test_preflight_sends_no_repository_data(monkeypatch):
+    def answer(role, system, prompt, sessions):
+        assert json.loads(prompt)["sources"] == {"S1": "The reference value is seven."}
+        return dict(REPORT, quote="reference value", answer="7"), {}
+    monkeypatch.setattr(inv, "invoke", answer)
+    assert inv.probe(dict.fromkeys(inv.ROLES), {})["status"] == "complete"
+    assert inv.probe({"codex": {}}, {"gemini": "missing"})["status"] == "blocked"

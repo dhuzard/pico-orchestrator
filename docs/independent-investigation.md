@@ -52,3 +52,11 @@ A local replay used the same eight targeted checks before and after the patch, w
 | Two measured calls | complete | complete |
 
 The delivery checks measure requested ceilings, never live GitHub writes. Local and draft limits stay restrictive within the active Pi session and checkout, even across new tasks. Start a fresh session to lift a temporary limit. Use a saved project delivery limit for persistence across reloads. Natural-language detection is a convenience. Use `/audit` for findings only. Peer blockers on a mutating trio task now require repair and fresh review or a blocked outcome. This conservative rule may stop work on a false positive. A read-only audit can finish by reporting its findings.
+
+## Recover without repeating successful work
+
+Run `pico investigate --probe` to check CLI logins and make a real, small synthetic call to each available provider. It consumes quota. A success is point-in-time evidence. Codex may omit the served model ID. Check the failures and the requested and reported models before submitting private inputs.
+
+Add `--run-id study1` to an investigation or comparison. Repeat the same command after interruption. Validated responses are written immediately to a private per-run journal under the Pico state directory in `investigations/study1/progress.json`. Checkpoints contain model outputs and quotations. Protect them as sensitive data. Omit the option for no checkpoint. Use a new ID for a fresh measurement. The journal binds inputs, revisions, roles, schemas and models. A cached response is checked again. An interruption after inference but before saving can cost a repeated call. Do not mix operators or accounts on the same state directory.
+
+Timeouts and connection errors get up to two retries after two and four seconds. An explicit quota failure pauses only when you specify `--quota-wait 900` (seconds, maximum 3600), with one subsequent quota retry. Authentication failures, invalid answers and unavailable executables require intervention. There is no model substitution, automatic installation or permanent background process. Runtime totals on resume reflect the new invocation. Retried calls may consume quota beyond the nominal case count and reported final-response usage.
