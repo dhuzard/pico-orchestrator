@@ -24,7 +24,7 @@ CASES = (
 )
 
 
-def compare(sessions, unavailable, run=invoke):
+def compare(sessions, unavailable, run=invoke, *, journal=None, quota_wait=0):
     results, stopped = [], {}
     for i, (name, question, records, expected) in enumerate(CASES):
         question += " In answer give exactly one uppercase letter. Assess support for that choice."
@@ -36,7 +36,8 @@ def compare(sessions, unavailable, run=invoke):
             if missing or arm in stopped:
                 pair[arm] = {"status": "skipped", "reason": missing or stopped[arm]}
                 continue
-            result = investigate(question, sources, lambda *args: run(*args, sessions), solo=arm == "solo")
+            result = investigate(question, sources, lambda *args: run(*args, sessions), solo=arm == "solo",
+                                 journal=journal, scope=f"{name}/{arm}", quota_wait=quota_wait)
             if result["status"] == "blocked":
                 stopped[arm] = "earlier provider or validation failure"
             result["correct"] = result["answer"] == expected if result["status"] == "proposed" else None

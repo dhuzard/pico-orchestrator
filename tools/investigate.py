@@ -12,6 +12,7 @@ import tempfile
 import time
 
 import audit_backends as cli
+from investigation_recovery import checkpoint, recover
 import pico_trio
 import provenance
 import routing_engine
@@ -132,7 +133,9 @@ def neon(session, prompt):
     env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "TERM", "XDG_CONFIG_HOME",
                                       "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME") if k in os.environ}
     with tempfile.TemporaryDirectory() as cwd:
-        code, out, _ = cli.execute(argv, stdin=message, cwd=cwd, env=env, timeout=240)
+        code, out, err = cli.execute(argv, stdin=message, cwd=cwd, env=env, timeout=240)
+    if code and cli.QUOTA.search(err):
+        raise cli.Failed("AUDIT_QUOTA_EXHAUSTED", "Neon quota exhausted")
     events = [json.loads(line) for line in out.splitlines() if line.strip()]
     kinds = [e["event"] for e in events]
     if (code or not events or kinds[0] != "init" or kinds[-1] != "result"
@@ -162,7 +165,7 @@ def invoke(role, system, prompt, sessions):
                     if usage.get("observed", True) else None}
 
 
-def investigate(question, sources, call, *, solo=False):
+def investigate(question, sources, call, *, solo=False, journal=None, scope="run", quota_wait=0):
     """Only original data enters round one. A new Codex context sees every counterargument."""
     start = time.monotonic()
     packet = json.dumps(dict(question=check_text(question), sources=sources), sort_keys=True, ensure_ascii=False)
@@ -172,15 +175,18 @@ def investigate(question, sources, call, *, solo=False):
     roles = ["codex"] if solo else list(ROLES)
     reports, calls, failures = {}, {}, {}
 
+    def attempt(step, role, system, prompt):
+        return recover(call, role, system, prompt, lambda answer: validate(answer, sources),
+                       step=f"{scope}/{step}", journal=journal, quota_wait=quota_wait)
+
     def collect(role, future):
         try:
-            answer, calls[role] = future.result()
-            reports[role] = validate(answer, sources)
+            reports[role], calls[role] = future.result()
         except (cli.Failed, ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
             failures[role] = getattr(exc, "code", type(exc).__name__)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = {k: pool.submit(call, k, SYSTEM + ROLES[k], packet) for k in roles}
+        jobs = {k: pool.submit(attempt, k, k, SYSTEM + ROLES[k], packet) for k in roles}
         for k, future in jobs.items():
             collect(k, future)
         if not failures and not solo:
@@ -188,7 +194,7 @@ def investigate(question, sources, call, *, solo=False):
                            "Test the strongest dissent, never vote. Explain any unresolved conflict in objection. "
                            "If the evidence cannot settle the disagreement, return insufficient.")
             opinions = sorted(reports.values(), key=lambda r: json.dumps(r, sort_keys=True))
-            collect("synthesis", pool.submit(call, "codex", SYSTEM + instruction,
+            collect("synthesis", pool.submit(attempt, "synthesis", "codex", SYSTEM + instruction,
                                              packet + "\nReports\n" + json.dumps(opinions)))
     final = reports.get("codex" if solo else "synthesis")
     status = "blocked" if failures else "open" if any(r["status"] != "supported" for r in reports.values()) else "proposed"
@@ -201,24 +207,58 @@ def investigate(question, sources, call, *, solo=False):
                 seconds=round(time.monotonic()-start, 3))
 
 
+def identity(question, manifest):
+    models = routing_engine.load_policy_assets(pico_trio.ROOT).policy["trio"]
+    return ["source-assessment-v1", models, question, manifest, SCHEMA, SYSTEM, ROLES]
+
+
+def probe(sessions, failures):
+    result = {"failures": dict(failures), "calls": {}}
+    source = {"S1": "The reference value is seven."}
+    packet = json.dumps(dict(question="Give the reference value as one digit.", sources=source))
+    for role in sessions:
+        try:
+            answer, metrics = invoke(role, SYSTEM + ROLES[role], packet, sessions)
+            result["calls"][role] = metrics
+            if validate(answer, source)["answer"] != "7" or answer["status"] != "supported":
+                raise ValueError("Invalid probe answer")
+        except (cli.Failed, ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
+            result["failures"][role] = getattr(exc, "code", type(exc).__name__)
+    result["status"] = "complete" if not result["failures"] and set(result["calls"]) == set(ROLES) else "blocked"
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", type=Path)
     parser.add_argument("--source", action="append", default=[])
     parser.add_argument("--reference", action="append", nargs=2, metavar=("CHECKOUT", "FILE"), default=[])
     parser.add_argument("--question")
-    parser.add_argument("--compare", action="store_true", help="Run eight paired synthetic decisions (40 model calls)")
+    parser.add_argument("--run-id", help="Private checkpoint name. Repeat identical inputs to resume")
+    parser.add_argument("--quota-wait", type=int, default=0, help="Seconds to wait once on a quota error (0 to 3600)")
+    parser.add_argument("--probe", action="store_true", help="Test actual access with one synthetic request per available provider")
+    parser.add_argument("--compare", action="store_true", help="Run eight paired synthetic decisions (40 nominal calls plus retries)")
     parser.add_argument("--preview", action="store_true", help="Inspect the source manifest without contacting providers")
     args = parser.parse_args()
     if os.getenv("PICO_PROVIDER_BUDGET_CONFIG") or os.getenv("PICO_AGGREGATE_BUDGET_LEDGER"):
         parser.error("Investigation requires unbudgeted subscription mode")
     os.environ["PICO_PROFILE"] = "trio"
-    if args.compare:
+    if not 0 <= args.quota_wait <= 3600:
+        parser.error("--quota-wait must be 0 to 3600 seconds")
+    if args.probe and args.compare:
+        parser.error("Choose either --probe or --compare")
+    if args.compare or args.probe:
         if args.target or args.source or args.reference or args.question or args.preview:
-            parser.error("--compare takes no sources or project")
-        from investigation_pilot import compare
+            parser.error("Provider probe and pilot take no project or sources")
+        from investigation_pilot import CASES, compare
         sessions, failures = prepare()
-        result = compare(sessions, failures)
+        if args.probe:
+            if args.run_id:
+                parser.error("Access probes always use fresh calls")
+            result = probe(sessions, failures)
+        else:
+            with checkpoint(args.run_id, identity("compare", CASES)) as journal:
+                result = compare(sessions, failures, journal=journal, quota_wait=args.quota_wait)
     else:
         if not args.target or not args.question or not args.source:
             parser.error("Supply target, --question and --source for each approved file")
@@ -230,7 +270,15 @@ def main():
             if failures:
                 result.update(status="blocked", failures=failures)
             else:
-                result.update(investigate(args.question, sources, lambda *a: invoke(*a, sessions)))
+                with checkpoint(args.run_id, identity(args.question, manifest)) as journal:
+                    result.update(investigate(args.question, sources, lambda *a: invoke(*a, sessions),
+                                              journal=journal, quota_wait=args.quota_wait))
+    if args.run_id:
+        result["run_id"] = args.run_id
+    if not args.probe and result["status"] in ("blocked", "incomplete"):
+        result["action"] = ("Check provider logins, quota and model access with --probe. " +
+                            ("Repeat this command to reuse validated calls." if args.run_id else
+                             "Add --run-id to checkpoint the next run."))
     print(json.dumps(result, indent=2))
     return 0 if result["status"] in ("proposed", "preview", "complete") else 2
 
