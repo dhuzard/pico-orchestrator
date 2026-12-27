@@ -15,7 +15,7 @@ import parent_orchestration as parent
 import workspace_run
 
 RECORDS = {"S1": "Observed twenty trials."}
-REPORT = dict(answer="A", source="S1", quote="twenty trials", objection="Selection bias",
+REPORT = dict(request="none", occurrences="1", answer="A", source="S1", quote="twenty trials", objection="Selection bias",
               test="Repeat with a new sample", status="supported")
 
 
@@ -71,10 +71,10 @@ def test_whole_paired_harness_with_constant_response_control():
         calls.append(role)
         return dict(REPORT, quote=sources["S1"]), {}
     result = pilot.compare({}, {}, run=fixed)
-    assert result["paired"] == 8 and len(calls) == 40
-    assert result["correct_on_pairs"] == {"solo": 2, "trio": 2}
+    assert result["paired"] == 8 and len(calls) == 72
+    assert result["correct_on_pairs"] == {"solo": 2, "review": 2, "trio": 2}
     for r in result["cases"]:
-        assert r["solo"]["packet"] == r["trio"]["packet"]
+        assert r["solo"]["packet"] == r["review"]["packet"] == r["trio"]["packet"]
 
 
 def test_snapshot_is_committed_bounded_and_no_links(tmp_path):
@@ -205,3 +205,50 @@ def test_preflight_sends_no_repository_data(monkeypatch):
     monkeypatch.setattr(inv, "invoke", answer)
     assert inv.probe(dict.fromkeys(inv.ROLES), {})["status"] == "complete"
     assert inv.probe({"codex": {}}, {"gemini": "missing"})["status"] == "blocked"
+
+
+def test_expansion_keeps_objections_blind_and_reserves_private():
+    seen = []
+
+    def reply(role, system, prompt):
+        packet = json.loads(prompt.split("\nReports\n")[0])
+        seen.append((role, prompt))
+        assert "unused content" not in prompt
+        if packet["available"]:
+            assert packet["available"]["S2"] == "controls"
+            assert "control data" not in prompt
+            if role == "claude":
+                return dict(REPORT, status="insufficient", request="S2", objection="control missing"), {}
+        else:
+            assert packet["sources"]["S2"] == "control data"
+            assert ("control missing" in prompt) == ("Adjudicate" in system)
+        return REPORT, {}
+
+    result = inv.investigate("Q", RECORDS, reply, reserve={"S2": ("controls", "control data"),
+                                                          "S3": ("archive", "unused content")})
+    assert result["status"] == "proposed" and len(seen) == 7
+    assert result["initial"]["requested"] == ["S2"]
+    assert result["initial"]["ledger"]["claude"]["objection"] == "control missing"
+
+
+@pytest.mark.parametrize("change,status", [
+    (dict(occurrences="2"), "contradicted"),
+    (dict(request="S99", status="insufficient"), "blocked"),
+])
+def test_bad_observation_or_unknown_request_stops_synthesis(change, status):
+    def reply(role, system, prompt):
+        assert "Adjudicate" not in system
+        return (dict(REPORT, **change) if role == "gemini" else REPORT), {}
+
+    result = inv.investigate("Q", RECORDS, reply, reserve={"S2": ("controls", "control data")})
+    assert result["status"] == status and result["answer"] is None
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_candidate_visibility(review):
+    def reply(role, system, prompt):
+        if role != "codex":
+            assert ("private candidate" in prompt) == review
+        return (dict(REPORT, answer="private candidate") if role == "codex" else REPORT), {}
+
+    assert inv.investigate("Q", RECORDS, reply, review=review)["status"] == "proposed"

@@ -26,25 +26,30 @@ CASES = (
 
 def compare(sessions, unavailable, run=invoke, *, journal=None, quota_wait=0):
     results, stopped = [], {}
+    arms = ("solo", "review", "trio")
     for i, (name, question, records, expected) in enumerate(CASES):
         question += " In answer give exactly one uppercase letter. Assess support for that choice."
         sources = {f"S{j}": v for j, v in enumerate(records, 1)}
         pair = {"case": name}
-        for arm in (("solo", "trio") if i % 2 == 0 else ("trio", "solo")):
+        order = arms if i % 2 == 0 else arms[::-1]
+        offset = (i // 2) % 3
+        for arm in order[offset:] + order[:offset]:
             required = ("codex",) if arm == "solo" else ("codex", "claude", "gemini")
             missing = {k: unavailable[k] for k in required if k in unavailable}
             if missing or arm in stopped:
                 pair[arm] = {"status": "skipped", "reason": missing or stopped[arm]}
                 continue
-            result = investigate(question, sources, lambda *args: run(*args, sessions), solo=arm == "solo",
+            result = investigate(question, sources, lambda *args: run(*args, sessions), solo=arm == "solo", review=arm == "review",
                                  journal=journal, scope=f"{name}/{arm}", quota_wait=quota_wait)
             if result["status"] == "blocked":
                 stopped[arm] = "earlier provider or validation failure"
             result["correct"] = result["answer"] == expected if result["status"] == "proposed" else None
             pair[arm] = result
         results.append(pair)
-    paired = [r for r in results if all(r[a].get("correct") is not None for a in ("solo", "trio"))]
+    paired = [r for r in results if all(r[a].get("correct") is not None for a in arms)]
     return {"status": "complete" if len(paired) == len(results) else "incomplete",
+            "outcomes": {a: {s: sum(r[a]["status"] == s for r in results)
+                             for s in ("proposed", "open", "contradicted", "blocked", "skipped")} for a in arms},
             "paired": len(paired), "correct_on_pairs": {
-                arm: sum(r[arm]["correct"] for r in paired) if paired else None for arm in ("solo", "trio")},
+                arm: sum(r[arm]["correct"] for r in paired) if paired else None for arm in arms},
             "cases": results}
