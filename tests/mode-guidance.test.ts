@@ -296,6 +296,12 @@ test("delivery restrictions survive paraphrases and explicit review receives no 
 });
 
 test("starter binds distinct review priorities to read-only work without granting delivery", async t => {
+  const old = process.env.PICO_PROFILE;
+  process.env.PICO_PROFILE = "trio";
+  t.after(() => {
+    if (old === undefined) delete process.env.PICO_PROFILE;
+    else process.env.PICO_PROFILE = old;
+  });
   const h = fixture(t);
   await h.command("orchestrate", "Read only. Draft an abstract about clinical trials");
   assert.match(h.prompts[0], /Methods reviewer/);

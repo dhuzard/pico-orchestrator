@@ -192,7 +192,7 @@ export default function workflowCommands(pi: ExtensionAPI) {
           if (direct && !task.continuation && !["off", "suggest"].includes(prefs?.guidance ?? "auto")) {
             const plan = starter(pi, [objective, clarification].join(" "), options.override ?? task.choice?.used, inspectOnly);
             instructions.push(renderStarter(plan));
-            focus = reviewerFocus(plan, style?.opus_focus, style?.neon_focus);
+            if (process.env.PICO_PROFILE === "trio") focus = reviewerFocus(plan, style?.opus_focus, style?.neon_focus);
           }
           const prompt = personalize(instructions.join("\n\n"), prefs, style);
           const digest = createHash("sha256").update(prompt).digest("hex");
