@@ -87,6 +87,8 @@ def run_tokens(parent: dict) -> dict:
         if (_count(part.get("invocations")) or 0) > 0 and not any(_count(part.get(field)) is not None for field in TOKEN_FIELDS):
             problems.append("invoked participant has no token telemetry")
         active = (_count(part.get('invocations')) or 0) > 0 or _has_tokens(part)
+        if set(part.get("partial_counts", [])) & {"input_tokens", "output_tokens", "cache_write_tokens"}:
+            token_work_complete = False
         if active and any(_count(part.get(field)) is None for field in ('input_tokens', 'output_tokens')):
             token_work_complete = False
     tokens: dict = {}

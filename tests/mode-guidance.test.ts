@@ -214,10 +214,11 @@ test("competing outcomes get a choice and clarification can only limit delivery"
   h.replies.push("Audit", "--local " + clear, "--draft " + clear);
   await h.command("orchestrate", "Audit the loader or fix it?");
   assert.match(h.prompts[0], /Prioritize Audit/);
+  assert.ok(!h.events.some(e => e.name === "pico:direct"));
   assert.match(h.prompts[0], /\(audit\)/);
   await h.command("orchestrate", vague);
   await h.command("orchestrate", "--local " + vague);
-  assert.deepEqual(h.events.filter(e => e.name === "pico:direct").map(e => e.data.mode), ["merge", "local", "local"]);
+  assert.deepEqual(h.events.filter(e => e.name === "pico:direct").map(e => e.data.mode), ["local", "local"]);
 });
 
 test("failed launches cannot attach feedback to an unrelated chat", async t => {
@@ -285,4 +286,11 @@ test("repeated chat hints and an already matching project default need no extra 
   }
   assert.equal(h.notices.filter(n => n.includes("Suggested Hunt")).length, 1);
   assert.equal(h.notices.filter(n => n.includes("Suggested Coding")).length, 1);
+});
+
+test("delivery restrictions survive paraphrases and explicit review receives no publication grant", async t => {
+  const h = fixture(t);
+  for (const prompt of ["--local " + clear, "Keep going, please", "Continue the same work", "Review only. Do not edit or publish."])
+    await h.command("orchestrate", prompt);
+  assert.deepEqual(h.events.filter(e => e.name === "pico:direct").map(e => e.data.mode), ["local", "local", "local"]);
 });

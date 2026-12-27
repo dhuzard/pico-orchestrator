@@ -52,6 +52,7 @@ Usage:
   use-latest.sh pin [target-repo] [ref]
   use-latest.sh unpin [target-repo]
   use-latest.sh init|setup [target-repo] [--copy-extension] [--github-templates] [--overwrite]
+  use-latest.sh investigate <target> --question "..." --source file [--preview] | --compare
   use-latest.sh configure [target-repo] [--preset hunt|coding|research|audit] [--trio] [--link checkout] [--help]
   use-latest.sh run [target-repo] [--trio] [--repo owner/repository] [-- pi-args...]
   use-latest.sh watch [target-repo] [--repo owner/repository | --all | --workspace <id|manifest> [--controls]] [--port 8765]
@@ -638,6 +639,11 @@ EOF
     target="${1:-.}"
     lock="$(project_lock_path "$target")"
     if [[ -f "$lock" ]]; then rm -f "$lock"; echo "Removed pin: $lock"; else echo "No project pin: $lock"; fi
+    ;;
+  investigate)
+    if [[ "${1:-}" != --* ]]; then apply_project_pin "${1:-.}"; fi
+    ensure_repo
+    exec python3 -B "$RUNTIME/tools/investigate.py" "$@"
     ;;
   configure)
     target="."

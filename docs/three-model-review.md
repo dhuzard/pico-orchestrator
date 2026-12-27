@@ -2,6 +2,10 @@
 
 The optional `trio` profile puts the repository work on Codex. Each routed task also gets two independent checks of one candidate. Enabling this profile sends selected code and task details to Anthropic and Google as well as using OpenAI. Use it only on repositories where all three services are approved.
 
+For source-first work, see [independent investigation](independent-investigation.md).
+A peer BLOCKER on an implementation now requires repair and fresh review before integration.
+Read-only audits can complete by reporting unresolved defects.
+
 ## Start a run
 
 Use Node 24, the normal [Pico prerequisites](../README.md#prerequisites), a current Pi installation with `pi-subagent-workflows`, Claude Code 2.1.354 or newer, and [Antigravity CLI](https://antigravity.google/docs/cli/headless/). The development lockfile uses Pi 1.11.0. Updating this checkout does not update a global `pi` executable.

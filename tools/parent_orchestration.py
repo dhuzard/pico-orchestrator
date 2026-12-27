@@ -969,6 +969,17 @@ def _event_priced(event: dict, cost) -> bool:
     return not (cost == 0 and any((event.get(field) or 0) > 0 for field in USAGE_COUNTERS if field != "duration_ms"))
 
 
+def _track_partial_counts(bucket: dict, event: dict, previous: bool) -> None:
+    # Entirely absent counters are already null. Flag a mixture of observed and
+    # missing samples before aggregation loses the difference, in either order.
+    if previous:
+        for field in ("input_tokens", "output_tokens", "cache_write_tokens", "cached_tokens"):
+            if (bucket.get(field) is None) != (event.get(field) is None):
+                missing = bucket.setdefault("partial_counts", [])
+                if field not in missing:
+                    missing.append(field)
+
+
 def _usage_event(parent: dict, event: dict) -> None:
     backend = event.get("backend")
     if backend not in USAGE_BACKENDS:
@@ -977,6 +988,7 @@ def _usage_event(parent: dict, event: dict) -> None:
     usage = context["worker_usage"].setdefault(
         backend, {"invocations": 0, "total_tokens_complete": True,
                   **{counter: None for counter in USAGE_COUNTERS if counter != "cache_write_tokens"}})
+    _track_partial_counts(usage, event, usage["invocations"] > 0)
     usage["invocations"] += 1
     if event.get("total_tokens") is None:
         usage["total_tokens_complete"] = False
@@ -1711,6 +1723,7 @@ def _record_event_unlocked(run_id: str, event: dict, *, repo_root: Path = ROOT) 
     elif kind == "lead_usage":
         context = parent.setdefault("context", empty_context())
         lead = context.setdefault("lead_usage", {})
+        _track_partial_counts(lead, event, bool(context.get("lead_calls")))
         if "total_tokens_complete" not in lead:
             lead["total_tokens_complete"] = True
         if event.get("total_tokens") is None:

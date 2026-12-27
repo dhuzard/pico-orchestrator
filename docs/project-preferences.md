@@ -50,7 +50,9 @@ Open **Mode guidance** in `/pico` or use `pico configure . --guidance auto`.
 
 For a short follow-up like `/orchestrate Keep going` or `/orchestrate Poursuis`,
 auto mode reuses the working style of the last settled direct workflow in this
-session and checkout. It keeps any tighter delivery limit. This is a new request,
+session and checkout. Local and draft ceilings also apply to subsequent direct tasks in
+the same active Pi session and checkout, regardless of phrasing. Use a fresh
+session to lift a temporary restriction or a saved delivery limit for persistence. This is a new request,
 not a recovery command for an interrupted run. A new concrete objective gets
 its own assessment. The lead checks the goal against the conversation and the
 project, with the user's request taking priority over the suggested style.

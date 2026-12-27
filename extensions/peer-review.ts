@@ -151,11 +151,11 @@ async function invoke(plan: PeerPlan, signal: AbortSignal, timeout: number) {
 export async function runPeerReview(plan: PeerPlan, signal: AbortSignal, timeout = 240_000) {
   const start = Date.now();
   let usage: Json = {};
-  const finish = (text: string, error: string | null, verdict?: string) => ({
+  const finish = (text: string, error: string | null, verdict?: string, blocker = false) => ({
     content: [{ type: "text" as const, text }], isError: error !== null,
     details: { ok: !error, task_id: plan.taskId, step_id: plan.stepId, backend: peerBackend(plan.tool),
       model: plan.canonical, backend_model: plan.backendModel, packet_digest: plan.packet.digest,
-      elapsed_ms: Date.now() - start, usage, error, blocker_code: error, verdict } as Json,
+      elapsed_ms: Date.now() - start, usage, error, blocker_code: error, verdict, blocker } as Json,
   });
   try {
     const parsed = parse(plan, await invoke(plan, signal, timeout));
@@ -163,7 +163,8 @@ export async function runPeerReview(plan: PeerPlan, signal: AbortSignal, timeout
     const value = JSON.parse(parsed.text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"));
     if (!Value.Check(review, value) || (value.verdict === "findings") !== (value.findings.length > 0))
       throw Error("REVIEW_INVALID");
-    return finish(JSON.stringify(value), value.verdict === "insufficient" ? "REVIEW_INSUFFICIENT" : null, value.verdict);
+    return finish(JSON.stringify(value), value.verdict === "insufficient" ? "REVIEW_INSUFFICIENT" : null, value.verdict,
+      value.findings.some(f => f.category === "BLOCKER"));
   } catch (e) {
     const code = e instanceof WorkerConfigError ? "WORKER_TEMP_DIRECTORY" :
       e instanceof Error && /^(?:MODEL|WORKER|REVIEW)_[A-Z_]+$/.test(e.message) ? e.message : "REVIEW_INVALID";

@@ -93,6 +93,8 @@ def _num(value: Any) -> float | None:
 
 def _token_block(part: dict) -> dict:
     block = {name: _count(part.get(field)) for field, name in TOKEN_NAMES.items()}
+    if part.get("partial_counts"):
+        block["partial_counts"] = [TOKEN_NAMES[f] for f in part["partial_counts"] if f in TOKEN_NAMES]
     block["cost_usd"] = _num(part.get("estimated_cost_usd"))
     return block
 
@@ -117,11 +119,14 @@ def run_usage(parent: dict) -> dict:
 def spend(block: dict) -> tuple[int, bool]:
     """Input + output + cache-write of one participant, and whether all three were observed."""
     values = [block.get(name) for name in ("input", "output", "cache_write")]
-    return sum(v for v in values if v is not None), all(v is not None for v in values)
+    incomplete = set(block.get("partial_counts", [])) & {"input", "output", "cache_write"}
+    return sum(v for v in values if v is not None), not incomplete and all(v is not None for v in values)
 
 
 def input_volume(block: dict) -> int | None:
     """Provider-counted input, including cache reads and writes; not budget spend or cost."""
+    if set(block.get("partial_counts", [])) & {"input", "cache_read", "cache_write"}:
+        return None
     values = [_count(block.get(name)) for name in ("input", "cache_read", "cache_write")]
     return sum(values) if all(value is not None for value in values) else None
 
