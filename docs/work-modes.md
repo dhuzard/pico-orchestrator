@@ -63,3 +63,32 @@ records `work_profile` but does not use its scores to select a model. The next
 calibration step is to evaluate exact worker configurations by mode, role,
 reasoning effort, and task horizon. Only measured capacity should turn these
 scores into additional routing guards.
+
+## Adaptive starter
+
+New direct `/orchestrate` and `/orchestrate-auto` objectives use a local planning
+pass with auto or ask guidance. Suggest and off skip it. Recognized session
+continuations retain the existing objective. The four saved presets still
+control project style. The starter can combine responsibilities within them.
+
+| Example objective | Suggested division of work | Decisive check |
+|---|---|---|
+| Draft a clinical trial abstract | Editor and methods reviewer | Trace numbers to the source and challenge causal language |
+| Fix a parser bug | Focused engineering task | Reproduce the failure and test boundary inputs |
+| Brainstorm explanations for conflicting clues | Generate rivals before evaluation | Specify a prediction that separates the alternatives |
+
+The starter uses English and French keyword rules. It ranks up to three active
+tools (including MCP tools exposed through Pi) and three skill commands by
+name and description overlap. Common mutation verbs are filtered from tool
+names as a heuristic. Only names enter the shortlists. An empty list means no
+match and null means discovery failed. Metadata can be wrong or misleading.
+The lead checks real availability, relevance and authorization after parent
+status and revises the plan as evidence arrives. Discovery cannot establish
+that an MCP server is reachable or that a skill will run.
+
+The starter adds no provider call. It suggests responsibilities and appends
+bounded priorities to the existing Opus and Neon review instructions when
+space permits. It cannot enable trio, assign a model, bypass routing, enforce
+source quality or change delivery. A proposed check is not evidence that the
+check ran. Offline tests cover planning and handoff. Comparative performance
+and scientific accuracy remain unmeasured.

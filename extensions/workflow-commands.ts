@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { deliveryMode, personalize, projectPreferences, registerPreferences, type Preset } from "./project-preferences.ts";
 import { initializeMode, isPreset, registerGuidance } from "./mode-guidance.ts";
+import { starter, renderStarter, reviewerFocus } from "./starter.ts";
 import { registerBatchCommands } from "./batch-commands.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -187,11 +188,16 @@ export default function workflowCommands(pi: ExtensionAPI) {
           if (task.choice) instructions.push("Infer the intended outcome and how to verify it from the request, " +
             "conversation and relevant project evidence. The user's goal takes priority over the suggested style. " +
             "Resolve routine details locally and state material assumptions. Avoid repeating answered questions.");
+          let focus = { OpusReview: style?.opus_focus ?? "", GeminiReview: style?.neon_focus ?? "" };
+          if (direct && !task.continuation && !["off", "suggest"].includes(prefs?.guidance ?? "auto")) {
+            const plan = starter(pi, [objective, clarification].join(" "), options.override ?? task.choice?.used, inspectOnly);
+            instructions.push(renderStarter(plan));
+            if (process.env.PICO_PROFILE === "trio") focus = reviewerFocus(plan, style?.opus_focus, style?.neon_focus);
+          }
           const prompt = personalize(instructions.join("\n\n"), prefs, style);
           const digest = createHash("sha256").update(prompt).digest("hex");
-          if (style && (style.opus_focus || style.neon_focus)) {
-            pi.events?.emit("pico:review-focus", { digest, cwd: ctx.cwd,
-              OpusReview: style.opus_focus, GeminiReview: style.neon_focus });
+          if (focus.OpusReview || focus.GeminiReview) {
+            pi.events?.emit("pico:review-focus", { digest, cwd: ctx.cwd, ...focus });
           }
           // A rendered prompt alone cannot turn a headless, audit or dispatcher run
           // into an autonomous publisher. Only a direct slash command arms it.

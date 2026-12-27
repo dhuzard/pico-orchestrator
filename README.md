@@ -117,6 +117,9 @@ In the terminal, `/orchestrate` adapts the working mode to each objective.
 A clear request proceeds immediately. For a vague goal like “Improve it” Pico
 asks one question about the outcome. Use `/orchestrate-auto` for unattended work
 or `/orchestrate --preset research <objective>` to choose a mode for one task.
+For a new direct command with automatic or ask guidance, the [starter](docs/work-modes.md#adaptive-starter)
+combines writing, coding, research, audit, problem solving and creative work.
+It suggests active tools and loaded skills and tailors reviewer instructions.
 After a workflow, use **Give feedback** in `/pico` to correct future suggestions.
 
 Open `/pico` in a running Pi session. Choose **Hunt** to test competing clues,
