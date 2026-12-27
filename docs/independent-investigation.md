@@ -26,15 +26,21 @@ Select up to 16 ordinary committed UTF-8 files, 24,000 bytes combined. Hidden pa
 3. A fresh Astra call receives the original packet and reports without model labels. It evaluates disagreement against the evidence. Exact string differences appear under `differing_answers`. A dissenting report is retained. Any insufficient assessment leaves the result `open` with no final answer.
 4. A `proposed` answer is advisory. Quote matching verifies text presence only. Falsification tests are proposed, never executed by this command. The synthesis shares a model family with one investigator. No outcome grants editing, review clearance, publishing or merging. The command prints JSON and exits 2 on an incomplete provider result. It cannot consume an API budget configuration.
 
+## One additional evidence round
+
+Add one or more options like `--reserve "negative control measurements" controls.txt` alongside `--source`. Files come from the primary checkout. Pico reads and screens all selected files at the outset within the same limits. Only labels and IDs of reserves are shared initially. Each investigator can request one ID when evidence is insufficient. Pico shares the union of requested files with all three for one new independent pass. Earlier objections go to synthesis only. The `initial` record retains the first reports. Further requests or unknown IDs block the run. There are at most seven calls before retries.
+
+The ledger checks each exact quote's predicted non-overlapping occurrence count and records its first line. A mismatch yields `contradicted` and suppresses the answer even if everyone agrees. A verified count says nothing about whether the inference follows. Any remaining insufficient assessment in the last round leaves the decision open.
+
 ## Controlled comparison
 
 ```bash
 bash scripts/run-local.sh investigate --compare > pico-comparison.json
 ```
 
-This consumes up to 40 CLI invocations including 24 Codex calls, eight Opus calls and eight Neon calls. Use only on accounts where usage is approved. No repository sources go into this comparison. Each arm stops after its first infrastructure or validation failure. Unavailable arms remain unscored. The solo arm may still run when a peer is unavailable.
+This consumes 72 calls for a full run before retries, including 40 Codex calls, 16 Opus calls and 16 Neon calls. Use only on accounts where usage is approved. No repository sources go into this comparison. Each arm stops after its first infrastructure or validation failure. Unavailable arms remain unscored. The solo arm may still run when a peer is unavailable.
 
-The eight fixed, deliberately small decision questions cover two fixes, two producer/consumer contracts, a known audit defect and clean control, and two clue problems. Each pair gets identical evidence, a hidden expected letter and fresh contexts. Arm order alternates. The solo prompt matches the first Astra prompt in the trio. Compare the paired denominator, correct answers, reports, missing results, differing answers, usage where observed and elapsed times. A constant-A scripted control scores 2/8 for each arm. This checks scoring only. The exercises cannot establish real delivery speed, time saved, whether the model explanations are correct or an optimal assignment. A later real-project study needs blind grading, hidden acceptance checks and measured operator minutes.
+The eight fixed, deliberately small decision questions cover two fixes, two producer/consumer contracts, a known audit defect and clean control, and two clue problems. Each case rotates the order of three conditions with identical evidence and fresh contexts. Solo uses Astra alone. Review shows Astra’s candidate to both peers. Trio hides it from both peers. Both collaborative conditions end with fresh Astra synthesis. Scoring uses a withheld letter. Only complete triplets enter paired accuracy. Inspect outcomes for abstentions and failures to avoid selection bias. The solo prompt matches the first Astra prompt in the trio. Compare the paired denominator, correct answers, reports, missing results, differing answers, usage where observed and elapsed times. A constant-A scripted control scores 2/8 for each arm. This checks scoring only. The exercises cannot establish real delivery speed, time saved, whether the model explanations are correct or an optimal assignment. A later real-project study needs blind grading, hidden acceptance checks and measured operator minutes.
 
 ## Engineering safeguards checked separately
 
