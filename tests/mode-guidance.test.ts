@@ -294,3 +294,19 @@ test("delivery restrictions survive paraphrases and explicit review receives no 
     await h.command("orchestrate", prompt);
   assert.deepEqual(h.events.filter(e => e.name === "pico:direct").map(e => e.data.mode), ["local", "local", "local"]);
 });
+
+test("starter binds distinct review priorities to read-only work without granting delivery", async t => {
+  const h = fixture(t);
+  await h.command("orchestrate", "Read only. Draft an abstract about clinical trials");
+  assert.match(h.prompts[0], /Methods reviewer/);
+  assert.match(h.prompts[0], /Editor/);
+  assert.equal(h.events.some(e => e.name === "pico:direct"), false);
+  const focus = h.events.find(e => e.name === "pico:review-focus")!.data;
+  assert.equal(focus.digest, createHash("sha256").update(h.prompts[0]).digest("hex"));
+  assert.match(String(focus.GeminiReview), /denominators/);
+  for (const guidance of ["off", "suggest"]) {
+    h.preferences("--guidance", guidance);
+    await h.command("orchestrate", "Draft an abstract about clinical trials");
+    assert.doesNotMatch(h.prompts.at(-1)!, /Methods reviewer/);
+  }
+});
