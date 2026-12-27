@@ -15,7 +15,7 @@ import workflowCommands from "../extensions/workflow-commands.ts";
 const ROOT = join(import.meta.dirname, "..");
 const EXTENSIONS_DIR = join(ROOT, "extensions");
 /** Helper modules imported by extensions; never passed to `pi -e`. */
-const LIBRARY_MODULES = new Set(["starter.ts", "batch-commands.ts", "mode-guidance.ts", "project-preferences.ts", "claude-backend-adapter.ts", "claude-worker.ts", "peer-review.ts", "context-budget.ts"]);
+const LIBRARY_MODULES = new Set(["reassessment.ts", "starter.ts", "batch-commands.ts", "mode-guidance.ts", "project-preferences.ts", "claude-backend-adapter.ts", "claude-worker.ts", "peer-review.ts", "context-budget.ts"]);
 const LAUNCHERS = ["scripts/use-latest.sh", "scripts/run-local.sh"];
 const OPTIONAL_EXTENSIONS = new Set(["provider-budget-guard.ts"]);
 

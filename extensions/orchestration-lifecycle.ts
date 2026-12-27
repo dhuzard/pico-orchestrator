@@ -12,6 +12,7 @@ import { isPeer, makePacket, PEERS, peerBackend, runPeerReview, type Packet, typ
 import { classifyClaudeInvocationError, resolveClaudeBackendModel } from "./claude-backend-adapter.ts";
 import { detectWorkerSandbox, inGitDirectory, runClaudeWorker, WorkerConfigError, workerSandboxConfig } from "./claude-worker.ts";
 import type { ClaudeWorkerOutcome, ClaudeWorkerPlan, SandboxProbe, WorkerSandboxConfig } from "./claude-worker.ts";
+import { Assessment, Reassessment } from "./reassessment.ts";
 import { initialBudgetState, observeContext } from "./context-budget.ts";
 import type { BudgetState } from "./context-budget.ts";
 
@@ -547,6 +548,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   // A review preference can change the review question, never the delivery grant.
   type ReviewFocus = Record<PeerPlan["tool"], string>;
   let pendingFocus: (ReviewFocus & { cwd: string; digest: string }) | undefined;
+  let planning = new Reassessment();
+  let statusReady = false;
   let reviewFocus: ReviewFocus | undefined;
   pi.events?.on("pico:review-focus", value => {
     const data = value as Json;
@@ -829,6 +832,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   }
   function resetRunState(): void {
     directRun = undefined;
+    planning = new Reassessment();
+    statusReady = false;
     reviewFocus = undefined;
     pendingDelivery = null;
     runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
@@ -1855,6 +1860,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (trio && (!isPeer(worker.tool) || ((result.details as Json)?.ok === true &&
           (result.details as Json)?.packet_digest === trio.packet?.digest))) {
         trio.done.add(worker.stepId);
+        if (isPeer(worker.tool) && (result.details as Json)?.verdict === "findings")
+          planning.flagReview();
         if (isPeer(worker.tool) && (result.details as Json)?.blocker === true) trio.blocker = true;
         if (isPeer(worker.tool) && (result.details as Json)?.verdict === "clear") trio.clear.add(worker.stepId);
       }
@@ -1917,6 +1924,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           ...(count(usage.cacheWrite) === null ? {} : { cache_write_tokens: count(usage.cacheWrite) }) });
       }
     }
+    if (worker?.taskId && isPeer(worker.tool) && (result.details as Json)?.error === "REVIEW_INSUFFICIENT") {
+      const digest = approvals.get(worker.taskId)?.trio?.packet?.digest;
+      if (digest && digest === (result.details as Json).packet_digest) planning.flagReview();
+    }
     if (worker?.taskId && isPeer(worker.tool) && !rejected && !result.isError &&
         (result.details as Json)?.verdict === "findings") {
       const writable = approvals.get(worker.taskId)?.steps.get("codex_worker")?.mode === "full";
@@ -1924,7 +1935,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         ? "After all reviews, verify each claim. For confirmed defects call spawn_subagent again with the same " +
           worker.taskId + ":codex_worker label and bound path. Repair and test together, then freeze new evidence and repeat reviews."
         : "Keep this audit read-only. For an authorized fix, route a separate implementation task for the confirmed defects.";
-      return { content: [...result.content, { type: "text" as const, text: next }] };
+      const reminder = planning.summary()?.review_pending && planning.revision < 6
+        ? " Reassess the affected assumption with verified evidence via assess." : "";
+      return { content: [...result.content, { type: "text" as const, text: next + reminder }] };
     }
     if (rejected) return { isError: true, content: [...result.content, { type: "text" as const,
       text: "Trio step incomplete (" + rejected + "). Check the worker result before continuing." }] };
@@ -2414,8 +2427,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   pi.registerTool({
     name: "orchestration_record",
     label: "Record parent orchestration outcome",
-    description: "Parent only. For local mode, finish after validation without GitHub writes. For direct GitHub delivery call deliver with the integration path, a PR-safe title, summary and criteria after completing the phases. It waits for CI and review and merges when authorized. Record phases, workers, child runs, mutation counts, concise numbered interaction summaries, or final status; bind mutating steps to prepared worktrees; declare waves; and bracket integration. Required fields by action: bind_workspace needs step_id and path; declare_wave needs wave_id and nonempty tasks; integrate_begin, integrate_end and integrate_abort need wave_id; event needs a nested event object, never a JSON string; finish needs status; status needs no other fields. A COMPLETED finish may include integrate_wave_id to explicitly end an already-begun integration through its normal checks before the completion checks, in one call. Do not record directive or feedback interactions: the extension records each worker call itself, with task, step, route, a contract excerpt and digest, and a bounded result summary, digest and commit (the full text stays in the Pi session transcript). Record a decision interaction only for your own judgment, with task/step ids and optional reply_to. Never include prompts, raw outputs, transcripts, or issue bodies.",
+    description: "Parent only. assess needs a nested assessment after status. Use revision 0 initially, then supply the returned revision and evidence for the previous test. For local mode, finish after validation without GitHub writes. For direct GitHub delivery call deliver with the integration path, a PR-safe title, summary and criteria after completing the phases. It waits for CI and review and merges when authorized. Record phases, workers, child runs, mutation counts, concise numbered interaction summaries, or final status; bind mutating steps to prepared worktrees; declare waves; and bracket integration. Required fields by action: bind_workspace needs step_id and path; declare_wave needs wave_id and nonempty tasks; integrate_begin, integrate_end and integrate_abort need wave_id; event needs a nested event object, never a JSON string; finish needs status; status needs no other fields. A COMPLETED finish may include integrate_wave_id to explicitly end an already-begun integration through its normal checks before the completion checks, in one call. Do not record directive or feedback interactions: the extension records each worker call itself, with task, step, route, a contract excerpt and digest, and a bounded result summary, digest and commit (the full text stays in the Pi session transcript). Record a decision interaction only for your own judgment, with task/step ids and optional reply_to. Never include prompts, raw outputs, transcripts, or issue bodies.",
     parameters: providerObjectUnion([
+      Type.Object({ action: Type.Literal("assess"), assessment: Assessment }, { additionalProperties: false }),
       Type.Object({ action: Type.Literal("status") }, { additionalProperties: false }),
       Type.Object({ action: Type.Literal("deliver"), path: Type.String({ minLength: 1 }),
         title: Type.String({ minLength: 1, maxLength: 200 }), summary: Type.String({ minLength: 1, maxLength: 4000 }),
@@ -2462,6 +2476,12 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: `NEXT STEP (PARENT_ROUTE_RECHECK_REQUIRED): the run is active and not stopped. Rerun route_task and complete backend preflight for ${[...pendingReroutes].sort().join(", ")}, then call status again before dispatching workers.` }],
           details: { ok: false, active: true, run_id: runId,
             result: { error_code: "PARENT_ROUTE_RECHECK_REQUIRED" } } };
+      }
+      if (params.action === "assess") {
+        if (!statusReady || parentBlocked || pendingReroutes.size || delivering || limitStopped || leaseLapsed())
+          return reply(false, "Assessment needs a successful active status and current routing.");
+        const decision = planning.assess(params.assessment);
+        return reply(decision.ok, "Advisory only. Required checks and routing still apply. " + JSON.stringify(decision), decision);
       }
       if (params.action === "deliver") {
         const canDispatch = () => !parentBlocked && !limitStopped && !leaseLapsed();
@@ -2623,6 +2643,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         }
         boundPaths.delete(params.event.phase);
       }
+      if (params.action === "status") statusReady = ok;
       if (params.action === "status" && ok) { parentFailure = null; parentBlocked = false; }
       if (params.action === "finish" && ok) {
         lastTerminal = result;
@@ -2641,6 +2662,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
         : ok ? (params.action === "status"
           ? `Parent orchestration record ${observedRunId} is ready (ok: true, active: ${runId !== null}).` +
             directStatus(result.delivery as Json | undefined) +
+            (planning.revision ? " Assessment " + JSON.stringify(planning.summary()) + "." : "") +
             (leadLimit && runId ? ` Lead calls: ${leadLimit.calls} of ${leadLimit.max}${leadLimit.reached ? " (limit reached: finish now)" : ""}.` : "")
         : params.action === "finish" ? completionSummary(result, observedRunId)
         : "Parent orchestration trace updated.")
