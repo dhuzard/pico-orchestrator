@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ORCH_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${1:-}" == "investigate" ]]; then
+  shift
+  exec python3 -B "$ORCH_REPO/tools/investigate.py" "$@"
+fi
 if [[ "${1:-}" == "configure" ]]; then
   shift
   exec python3 -B "$ORCH_REPO/tools/project_preferences.py" "$@"

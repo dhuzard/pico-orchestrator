@@ -1,0 +1,150 @@
+"""Offline contracts for the read-only investigation and paired decision pilot."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import benchmark_metrics
+import investigate as inv
+import investigation_pilot as pilot
+import parent_orchestration as parent
+import workspace_run
+
+RECORDS = {"S1": "Observed twenty trials."}
+REPORT = dict(answer="A", source="S1", quote="twenty trials", objection="Selection bias",
+              test="Repeat with a new sample", status="supported")
+
+
+def test_blind_parallel_then_adjudicate():
+    barrier = threading.Barrier(3)
+    packets = []
+
+    def call(role, system, prompt):
+        if "Adjudicate" not in system:
+            packets.append(prompt)
+            barrier.wait(timeout=5)
+            return dict(REPORT, answer="rival" if role == "claude" else "A"), {}
+        assert role == "codex" and "rival" in prompt
+        assert "claude" not in prompt
+        return REPORT, {}
+
+    result = inv.investigate("Which explanation fits?", RECORDS, call)
+    assert len(set(packets)) == 1 and len(packets) == 3 and "rival" not in packets[0]
+    assert result["status"] == "proposed" and result["differing_answers"] == {"claude": "rival"}
+    assert len(result["calls"]) == 4
+
+
+@pytest.mark.parametrize("change,status", [
+    ({"quote": "made up citation"}, "blocked"), ({"source": "S3"}, "blocked"),
+    ({"quote": "t"}, "blocked"), ({"status": "insufficient"}, "open"),
+    ({"status": "approved"}, "blocked"), ({"test": ""}, "blocked"),
+])
+def test_bad_evidence_never_returns_a_decision(change, status):
+    def call(role, *_):
+        return (dict(REPORT, **change) if role == "gemini" else REPORT), {}
+
+    result = inv.investigate("Test this claim", RECORDS, call)
+    assert result["status"] == status and result["answer"] is None
+    if status == "blocked":
+        assert "synthesis" not in result["reports"]
+
+
+def test_preflight_failure_and_one_arm_failure_never_score():
+    def fail(*args):
+        raise inv.cli.Failed("AUDIT_TIMEOUT", "no response")
+    result = pilot.compare({}, {"gemini": "missing"}, run=fail)
+    assert result["paired"] == 0 and result["correct_on_pairs"]["solo"] is None
+    assert all(r["trio"]["status"] == "skipped" for r in result["cases"])
+    assert result["cases"][0]["solo"]["status"] == "blocked"
+    assert result["cases"][1]["solo"]["status"] == "skipped"
+
+
+def test_whole_paired_harness_with_constant_response_control():
+    calls = []
+
+    def fixed(role, system, prompt, sessions):
+        sources = json.loads(prompt.split("\nReports\n")[0])["sources"]
+        calls.append(role)
+        return dict(REPORT, quote=sources["S1"]), {}
+    result = pilot.compare({}, {}, run=fixed)
+    assert result["paired"] == 8 and len(calls) == 40
+    assert result["correct_on_pairs"] == {"solo": 2, "trio": 2}
+    for r in result["cases"]:
+        assert r["solo"]["packet"] == r["trio"]["packet"]
+
+
+def test_snapshot_is_committed_bounded_and_no_links(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", tmp_path, *args], check=True)
+
+    git("init", "-q")
+    (tmp_path / "source").write_text("committed evidence")
+    (tmp_path / "link").symlink_to("source")
+    (tmp_path / "oversize").write_text("x" * 24001)
+    (tmp_path / "config").write_text("password=synthetic-secret")
+    git("add", ".")
+    git("-c", "user.name=Pico", "-c", "user.email=pico@example.org", "commit", "-qm", "test")
+    (tmp_path / "source").write_text("draft")
+    assert inv.snapshot(tmp_path, ["source"])[2] == {"S1": "committed evidence"}
+    other = tmp_path / "other"
+    other.mkdir()
+    git("-C", "other", "init", "-q")
+    (other / "source").write_text("secondary evidence")
+    git("-C", "other", "add", "source")
+    git("-C", "other", "-c", "user.name=Pico", "-c", "user.email=pico@example.org", "commit", "-qm", "other")
+    manifest, texts = inv.bundle(tmp_path, ["source"], [(str(other), "source")])
+    assert texts == {"S1": "committed evidence", "S2": "secondary evidence"}
+    assert manifest["S1"]["revision"] != manifest["S2"]["revision"]
+    for f in ["link", "oversize", "config", "../source", ".env", "missing"]:
+        with pytest.raises(ValueError):
+            inv.snapshot(tmp_path, [f])
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_partial_worker_measurements_are_lower_bounds(tmp_path, missing_first):
+    known = dict(input_tokens=100, output_tokens=10, cached_tokens=0, cache_write_tokens=0, total_tokens=110)
+    data = {}
+    events = [dict(duration_ms=80), known]
+    for e in events if missing_first else reversed(events):
+        parent._usage_event(data, dict(backend="pi-subagent", **e))
+    data["context"]["lead_usage"] = known
+    run = dict(run_id="check", parent_orchestration=data)
+    (tmp_path / "check.json").write_text(json.dumps(run))
+    report = benchmark_metrics.run_report(run)
+    assert report["spend_tokens"] == 220 and not report["spend_complete"]
+    assert report["context_efficiency"]["all_input_volume_tokens"] is None
+    budget = workspace_run.budget_state({"budget": {"max_tokens": 230}},
+                                        {"tasks": {"T": {"run_id": "check"}}}, tmp_path)
+    assert budget["incomplete"] and budget["spent_tokens"] == 220
+
+
+@pytest.mark.parametrize("error", ["tool", "model", "duplicate", "none"])
+def test_neon_stream_validation(monkeypatch, error):
+    identity = {"backend_executable": "/example/agy"}
+    monkeypatch.setattr(inv.pico_trio, "agy_identity", lambda: identity)
+    events = [{"event": "init", "init": {"model": "neon", "permission_mode": "request-review"}},
+              {"event": "result", "result": {"status": "SUCCESS", "num_turns": 1,
+                                             "response": json.dumps(REPORT)}}]
+    if error == "tool":
+        events.insert(1, {"event": "step_update", "step_update": {"step_type": "tool"}})
+    if error == "model":
+        events[0]["init"]["model"] = "other"
+    if error == "duplicate":
+        events.append(events[-1])
+
+    def execute(argv, **kwargs):
+        assert "evidence" not in argv and "--sandbox" in argv and "evidence" in kwargs["stdin"]
+        assert "GITHUB_TOKEN" not in kwargs["env"]
+        return 0, "\n".join(map(json.dumps, events)), ""
+
+    monkeypatch.setattr(inv.cli, "execute", execute)
+    session = dict(identity=identity, executable="/example/agy", model="neon")
+    if error == "none":
+        assert inv.neon(session, "evidence")[0] == REPORT
+    else:
+        with pytest.raises(ValueError):
+            inv.neon(session, "evidence")

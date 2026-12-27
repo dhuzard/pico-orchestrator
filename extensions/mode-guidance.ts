@@ -17,7 +17,7 @@ type Advice = {
 };
 type Context = { preferences: Preferences | null; advice: Advice; styles: Record<Preset, Style> };
 type Choice = { session: string; cwd: string; used: Preset; detected?: Preset; delivery?: string };
-type GuidedTask = { preferences: Preferences | null; style: Style | null; clarification?: string; choice?: Choice; continuation?: Choice };
+type GuidedTask = { auditOnly?: boolean; preferences: Preferences | null; style: Style | null; clarification?: string; choice?: Choice; continuation?: Choice };
 
 function inspect(cwd: string, command: string, objective: string) {
   return preferenceQuery<Context>(cwd, ["--advise", command], objective);
@@ -113,7 +113,7 @@ async function guideTask(ctx: ExtensionCommandContext, command: string, objectiv
   const style = name ? styles[name] : preferences;
   const choice = name ? { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, used: name,
     detected: advice.source === "prompt" ? advice.detected ?? advice.preset ?? undefined : undefined } : undefined;
-  return { preferences, style, clarification, choice, continuation };
+  return { preferences, style, clarification, choice, continuation, auditOnly: chosen === "audit" };
 }
 
 export function registerGuidance(pi: ExtensionAPI) {

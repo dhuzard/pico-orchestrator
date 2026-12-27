@@ -18,7 +18,7 @@ const answer = { verdict: "clear", coverage: "Checked both branches", findings: 
 const result = { status: "SUCCESS", response: JSON.stringify(answer), num_turns: 1,
   usage: { input_tokens: 45, output_tokens: 12, total_tokens: 57 } };
 const problem = { verdict: "findings", coverage: "Check boundary", findings: [
-  { category: "CORRECTNESS", location: "app.py:1", evidence: "x is 1", check: "Assert x is 2" },
+  { category: "BLOCKER", location: "app.py:1", evidence: "x is 1", check: "Assert x is 2" },
 ] };
 const init = { event: "init", init: { model: neon, permission_mode: "request-review" } };
 function executable(dir: string, name: string, body: string) {
@@ -222,6 +222,8 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
   assert.equal((await record(complete)).details.ok, false);
   if (mutate) {
     assert.match((await record(integrate)).content[0].text, /PARENT_REVIEW_MISSING/);
+    const rejected = await record({ ...decision, event: { ...decision.event, summary: "Acknowledged. Still unresolved." } });
+    assert.match(rejected.content[0].text, /PARENT_REVIEW_BLOCKER/);
     writeFileSync(join(candidate, "extra"), "unreviewed");
     assert.match((await call("spawn_subagent", "stale", producer)).reason, /REVIEW_STALE/);
     rmSync(join(candidate, "extra"));

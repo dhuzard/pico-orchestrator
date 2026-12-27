@@ -1051,6 +1051,7 @@
                 "mixed_models": {
                   "type": "boolean"
                 },
+                "partial_counts": {"type": "array", "uniqueItems": true, "items": {"enum": ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens"]}},
                 "total_tokens_complete": {
                   "type": "boolean"
                 },
@@ -2020,6 +2021,7 @@
           ],
           "minimum": 0
         },
+        "partial_counts": {"type": "array", "uniqueItems": true, "items": {"enum": ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens"]}},
         "total_tokens_complete": {
           "type": "boolean"
         },

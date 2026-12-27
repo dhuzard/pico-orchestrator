@@ -366,7 +366,7 @@ export type RouteApproval = { taskId: string; route: string; phase: string; work
   /** The complete route_task result, re-validated by the post-diff path-floor check at integrate_begin. */
   result: Json;
   trio?: { done: Set<string>; packet?: Packet; decided: boolean; integrated?: boolean;
-    clear: Set<string>; reopening?: boolean };
+    blocker?: boolean; clear: Set<string>; reopening?: boolean };
 };
 export type Attribution = { taskId: string; stepId: string };
 /** A ClaudeWorker run resolved by the guard from the task's route approval. */
@@ -1698,6 +1698,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
             state.packet = undefined;
             state.decided = false;
             state.clear.clear();
+            state.blocker = false;
             for (const id of state.done) if (id !== "codex_specifier") state.done.delete(id);
             if (floorRerouted.has(approval.taskId)) floorCompleted.set(approval.taskId, new Set(state.done));
           } finally {
@@ -1854,6 +1855,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (trio && (!isPeer(worker.tool) || ((result.details as Json)?.ok === true &&
           (result.details as Json)?.packet_digest === trio.packet?.digest))) {
         trio.done.add(worker.stepId);
+        if (isPeer(worker.tool) && (result.details as Json)?.blocker === true) trio.blocker = true;
         if (isPeer(worker.tool) && (result.details as Json)?.verdict === "clear") trio.clear.add(worker.stepId);
       }
     }
@@ -2521,6 +2523,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           const approval = approvals.get(e.task_id);
           if (!approval?.trio || approval.trio.reopening || !approval.trio.packet || approval.trio.done.size !== approval.steps.size)
             return reply(false, "PARENT_REVIEW_MISSING: wait for all routed results before recording the review decision");
+          if (approval.trio.blocker && approval.steps.get("codex_worker")?.mode === "full")
+            return reply(false, "PARENT_REVIEW_BLOCKER: repair and repeat both reviews or report blocked.");
           const live = await snapshot(approval.trio.packet.checkout);
           if (!live.ok || live.snapshot.digest !== approval.trio.packet.revision || approvals.get(e.task_id) !== approval)
             return reply(false, "REVIEW_STALE: route and review the revised candidate before deciding.");
@@ -2654,6 +2658,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     const state = approval.trio;
     if (!state?.packet || state.reopening || state.done.size !== approval.steps.size)
       return "PARENT_REVIEW_MISSING: finish the current producer and every required review.";
+    if (state.blocker && approval.steps.get("codex_worker")?.mode === "full")
+      return "PARENT_REVIEW_MISSING: unresolved peer BLOCKER. Repair and repeat both reviews.";
     const packet = state.packet;
     const live = await snapshot(packet.checkout);
     if (!live.ok || live.snapshot.digest !== packet.revision || state.packet !== packet || state.reopening ||

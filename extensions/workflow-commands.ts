@@ -131,6 +131,8 @@ export default function workflowCommands(pi: ExtensionAPI) {
   });
 
   const guidance = registerGuidance(pi);
+  // A local/draft ceiling belongs to this Pi session and checkout, regardless of phrasing.
+  const ceilings = new Map<string, string>();
   registerPreferences(pi, guidance.feedback);
   registerBatchCommands(pi);
 
@@ -172,9 +174,14 @@ export default function workflowCommands(pi: ExtensionAPI) {
           // Only explicit restrictions in a clarification can affect command options.
           const restriction = direct && clarification?.match(/^(?:--(?:local|draft)(?:\s+|$))+/)?.[0];
           const limit = restriction ? directOptions(restriction, options.delivery).delivery : options.delivery;
-          const mode = deliveryMode(limit, prefs, task.continuation?.delivery);
+          const session = ctx.sessionManager?.getSessionId?.();
+          const key = session && JSON.stringify([ctx.cwd, session]);
+          const mode = deliveryMode(limit, prefs, (key && ceilings.get(key)) || task.continuation?.delivery);
+          const inspectOnly = task.auditOnly || /\b(?:read[- ]only|(?:audit|review|inspect) only|do not (?:edit|modify|change)|lecture seule)\b/i
+            .test([objective, clarification].join(" "));
           const instructions = [built.prompt];
           if (clarification) instructions.push("User clarification · " + clarification);
+          if (inspectOnly) instructions.push("Read-only assessment. No edits, commits, publication or delivery.");
           if (task.continuation) instructions.push("Continue only the last concrete objective in this session. " +
             "Keep its scope and restrictions. If it is missing or complete, report that and stop.");
           if (task.choice) instructions.push("Infer the intended outcome and how to verify it from the request, " +
@@ -188,8 +195,11 @@ export default function workflowCommands(pi: ExtensionAPI) {
           }
           // A rendered prompt alone cannot turn a headless, audit or dispatcher run
           // into an autonomous publisher. Only a direct slash command arms it.
-          if (direct) pi.events?.emit("pico:direct", { digest, mode, cwd: ctx.cwd });
-          guidance.launching(digest, task.choice, direct ? mode : undefined);
+          if (direct && !inspectOnly) {
+            if (key && mode !== "merge") ceilings.set(key, mode);
+            pi.events?.emit("pico:direct", { digest, mode, cwd: ctx.cwd });
+          }
+          guidance.launching(digest, task.choice, direct && !inspectOnly ? mode : undefined);
           pi.sendUserMessage(prompt, {deliverAs:"followUp", expandPromptTemplates:false});
         } catch (error) {
           ctx.ui.notify(`/${command} failed: ${(error as Error).message}`, "error");
