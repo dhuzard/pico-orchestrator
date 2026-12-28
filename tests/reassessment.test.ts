@@ -84,3 +84,36 @@ test("closed input, independent state and zero additional benefit", () => {
   assert.ok(gap.ok);
   assert.equal(gap.next,"report_gaps");
 });
+
+test("coverage survives role renaming, reordered inputs and a shared check", () => {
+  for (const a of "abc") for (const b of "abc") for (const c of "abc") {
+    if (new Set([a,b,c]).size !== 3) continue;
+    const candidates = [
+      { ...role(a, "design"), check: "Inspect  protocol" },
+      { ...role(b, "design"), check: "audit allocation" },
+      { ...role(c, "statistics"), check: "inspect protocol" },
+    ];
+    for (const order of [candidates, [...candidates].reverse()]) {
+      const result = new Reassessment().assess({ ...initial, required:["design","statistics"],
+        covered:[], direct:[], candidates:order });
+      assert.ok(result.ok);
+      assert.deepEqual(result.unresolved, []);
+      assert.deepEqual(result.options.filter(o => o.reason === "consider").map(o => o.role), [b,c]);
+    }
+  }
+});
+
+test("maximum distinct coverage comes before margin, then stronger margins win", () => {
+  const candidates = [
+    { ...role("first","design"), check:"shared" },
+    { ...role("alternative","design"), overhead:"medium" as const },
+    { ...role("other","statistics"), check:"shared", overhead:"medium" as const },
+  ];
+  const run = (extra: ReturnType<typeof role>[]) => {
+    const result = new Reassessment().assess({ ...initial, covered:[], candidates:[...candidates,...extra] });
+    assert.ok(result.ok);
+    return result.options.filter(o => o.reason === "consider").map(o => o.role);
+  };
+  assert.deepEqual(run([]), ["alternative","other"]);
+  assert.deepEqual(run([role("strong","statistics")]), ["first","strong"]);
+});
