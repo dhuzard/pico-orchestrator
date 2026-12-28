@@ -38,6 +38,40 @@ type Mode = keyof typeof work;
 const normalize = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
   .replace(/[^a-z0-9]+/g, " ").trim();
 
+// Look at the requested artifact before vocabulary about its subject.
+// Each clause can contribute a deliverable. This never grants write access.
+function deliverables(request: string) {
+  let writing = false, coding = false, excluded = false;
+  const clauses = request.split(/[;!?\n]|\.(?=\s)|\b(?:and then|then|puis|ensuite)\b|\b(?:and|et)\s+(?=write|draft|edit|add|update|change|remove|delete|generate|build|create|fix|implement|test|review|summari|document|refactor|r[ée]dig|[ée]cri|corrig|modifi)/i);
+  for (const raw of clauses) {
+    const full = normalize(raw);
+    const clause = full.replace(/\b(?:do not|don t|without|ne pas|sans|no code)\b.*$/, "").trim();
+    if (full !== clause || /^ne \w+ pas\b/.test(full)) excluded = true;
+    if (!clause || /^ne \w+ pas\b/.test(clause)) continue;
+    const target = clause.split(/\b(?:about|describing|explaining|regarding|sur|a propos de|how to)\b/)[0];
+    if (/\b(?:test plan|verification plan|plan de test)\b/.test(target)) {
+      writing = true;
+      continue;
+    }
+    const prose = /\b(?:readme|handbook|guide|manual|documentation|docs|release notes|changelog|article|abstract|manuscript|letter|email|presentation|note|rapport|courriel|paragraph|paragraphe)\b/.test(target);
+    const software = /\b(?:code|functions?|scripts?|tests?|adapters?|parser|modules?|api|components?|yaml|toml|config(?:uration)?|schema|rows|records|fields?|columns?|database|workflow|layout|ui|ci|version|cache|artifacts?|endpoint|fonction\w*|logiciel|donnees|fichier\w*)\b/.test(target);
+    const change = /\b(?:write|rewrite|draft|edit|add|update|change|remove|delete|generate|build|create|clean up|bump|rename|modify|scaffold|ecri\w*|modifi\w*|ajout\w*|cree\w*)\b/.test(target);
+    const implement = /\b(?:implement|debug|refactor|migrate|fix|patch|repair|corrig\w*|repar\w*|migrer|migre|migrez)\b/.test(target);
+    if (/^(?:please )?(?:summari[sz]e|document|describe|redig\w*|reformul\w*|resum\w*)\b/.test(target)) {
+      writing = true;
+    } else if (/^(?:review|audit|inspect|explain|why|pourquoi|expliqu\w*)\b/.test(target)) {
+      continue;
+    } else if (prose && !/^(?:implement|debug|refactor|migrate)\b/.test(target)) {
+      writing = true;
+    } else if (implement || (change && software)) {
+      coding = true;
+    } else if (work.writing.signal.test(target)) {
+      writing = true;
+    }
+  }
+  return { writing, coding, excluded };
+}
+
 type Item = { name: string; description?: string };
 function rank(items: Item[], objective: string, terms: string) {
   const tokens = new Set(objective.split(" ").filter(t => t.length > 3 &&
@@ -58,13 +92,16 @@ function rank(items: Item[], objective: string, terms: string) {
 export function starter(pi: Pick<ExtensionAPI, "getActiveTools" | "getAllTools" | "getCommands">,
                         request: string, preset?: Preset, inspectOnly = false) {
   const objective = normalize(request.slice(0, 8192));
-  const modes = new Set((Object.keys(work) as Mode[]).filter(key => work[key].signal.test(objective)));
-  // Prose about software does not by itself imply an implementation task.
-  if (modes.has("writing") && !/\b(implement|debug|refactor|write (a |the )?(script|code|tests?|function))\b/.test(objective))
-    modes.delete("coding");
-  if (/\b(write|draft) (a |the )?(script|code|tests?|function)\b/.test(objective) &&
-      !/\b(article|abstract|email|documentation|manuscript)\b/.test(objective)) modes.delete("writing");
-  if (preset && (preset !== "coding" || !modes.size)) modes.add(preset === "hunt" ? "problem" : preset);
+  const intent = deliverables(request.slice(0, 8192));
+  const signals = (Object.keys(work) as Mode[]).filter(key => work[key].signal.test(objective));
+  const coding = intent.coding || (!intent.writing && !intent.excluded && preset !== "audit" &&
+    !signals.includes("problem") && !signals.includes("audit") && signals.includes("coding"));
+  const modes = new Set<Mode>();
+  if (intent.writing) modes.add("writing");
+  if (coding) modes.add("coding");
+  for (const signal of signals) if (signal !== "writing" && signal !== "coding") modes.add(signal);
+  if (preset && (preset !== "coding" || (!modes.size && !intent.excluded))) modes.add(preset === "hunt" ? "problem" : preset);
+  if (/\b(?:test plan|verification plan|plan de test)\b/.test(objective)) modes.add("problem");
   if (!modes.size) modes.add("problem");
   if (inspectOnly) modes.delete("coding");
   if (!modes.size) modes.add("audit");

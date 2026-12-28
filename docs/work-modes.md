@@ -166,3 +166,15 @@ the unresolved gap. A model identifier alone cannot establish expertise.
   reconstruct it from verified evidence at revision zero. Tool calls can
   appear in Pi session history. Use short non-sensitive references and
   observations, never raw records or private reasoning.
+
+### How the starter interprets deliverables
+
+The starter looks for action and artifact pairs within English and French
+clauses. Editing a workflow file calls for engineering checks. Editing a guide
+about that workflow calls for editorial checks. Asking for both combines the
+responsibilities. A test plan can be written and critiqued without authorizing
+a code change. The existing preset controls project style independently.
+
+These are bounded language heuristics. Scope, negation, unusual vocabulary
+and long mixed objectives can still be misread. The lead checks the plan
+against the full request. Only existing lifecycle controls govern execution.
