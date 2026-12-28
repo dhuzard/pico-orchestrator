@@ -92,3 +92,77 @@ space permits. It cannot enable trio, assign a model, bypass routing, enforce
 source quality or change delivery. A proposed check is not evidence that the
 check ran. Offline tests cover planning and handoff. Comparative performance
 and scientific accuracy remain unmeasured.
+
+## Reassessing an optional agent
+
+For consequential or disputed decisions, or before adding optional workers,
+the starter asks the parent to call `orchestration_record` with `action: "assess"`
+after successful status. Routine work can skip this step. Keep one pivotal
+assumption in focus. For example, a trial summary might begin with this
+assessment using synthetic labels.
+
+```json
+{
+  "action": "assess",
+  "assessment": {
+    "revision": 0,
+    "assumption": "Loss to follow-up is balanced across arms",
+    "test": "Compare missing outcome counts and denominators by arm",
+    "required": ["counts", "missing_data", "trial_design"],
+    "covered": ["trial_design"],
+    "direct": ["counts"],
+    "candidates": [
+      {
+        "role": "statistician",
+        "expertise": "missing_data",
+        "check": "Evaluate sensitivity to differential dropout",
+        "impact": "high",
+        "likelihood": "medium",
+        "overhead": "low",
+        "available": true
+      }
+    ]
+  }
+}
+```
+
+The next action is `check_direct`. Suppose a source table shows 12 versus
+2 withdrawals with equal denominators. Submit the full assessment at revision
+1 with counts covered, no remaining direct check, an assumption about possible
+attrition bias and a new sensitivity test. Include this evidence object.
+
+```json
+{"ref":"table-1","observation":"12 versus 2 withdrawals in equal arms","outcome":"contradicts"}
+```
+
+The earlier assumption is retired. The statistician is now a candidate for
+routing. The imbalance alone cannot establish the size or direction of bias.
+If no qualified resource is available, mark availability false and report
+the unresolved gap. A model identifier alone cannot establish expertise.
+
+### Interpreting the result
+
+- Rate each optional agent against the best simpler alternative. The lead
+  supplies low, medium or high judgments for decision impact, likelihood of
+  useful new evidence and overhead. The smaller of impact and likelihood
+  must exceed overhead. This conservative heuristic has no probability,
+  monetary or measured accuracy interpretation.
+- Already covered expertise, direct checks, unavailable agents and redundant
+  checks are discounted. Larger ordinal margins rank first. Role names break
+  ties. The result gives reasons per role and changes in expertise coverage.
+  Only the existing router and preflight authorize execution. Mandatory
+  reviewers and integration checks remain mandatory.
+- Verified packet identity links trio findings or insufficient reviews to a
+  pending review indicator in status. Verify the substance before assigning
+  an outcome. A finding alone does not disprove an assumption.
+- Each accepted update needs a fresh reference and observation pair. A
+  contradiction requires both a different assumption and a new test. An
+  inconclusive test requires a different check. Comparisons normalize case
+  and whitespace only. The lead remains responsible for source verification,
+  semantic duplication and the honesty of coverage and availability claims.
+- End optional exploration when the decision is settled, the budget runs
+  out or the sixth assessment is reached. Report outstanding gaps. Assessment
+  state is advisory and in memory for the active parent. After a restart
+  reconstruct it from verified evidence at revision zero. Tool calls can
+  appear in Pi session history. Use short non-sensitive references and
+  observations, never raw records or private reasoning.

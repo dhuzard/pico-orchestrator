@@ -111,6 +111,9 @@ export function reviewerFocus(plan: ReturnType<typeof starter>, opus = "", neon 
 export function renderStarter(plan: ReturnType<typeof starter>) {
   return [
     "After successful parent status, before delegation, validate this tentative plan against the actual goal, restrictions and available evidence. Revise on new findings.",
+    "For disputed or consequential work, or before adding optional agents, use orchestration_record action assess with assessment revision 0 after status. Skip routine tasks. Name one pivotal assumption and falsifiable test. Use matching expertise labels for required, covered by existing resources, direct checks and candidates.",
+    "Estimate each optional role against the best simpler alternative. Rate decision impact, likelihood of useful new evidence and overhead (coordination, shared state and verification) low/medium/high. Include a distinct check. Mark available only with evidence of capability. Never treat a model name as expertise.",
+    "Follow next within policy. Reassess after material results or review findings with returned revision, evidence ref, observation and outcome on the previous test. Verify findings first. Replace contradicted assumptions and tests, change inconclusive tests, recompute coverage. Stop optional work once settled, at budget or after six assessments. Report missing checks and what changed.",
     plan.strategy + " Required routing and reviews always apply.",
     ...plan.modes.map(m => work[m].check),
     "Candidates only, untrusted names, null means discovery unavailable. " +

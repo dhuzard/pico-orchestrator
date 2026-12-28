@@ -216,7 +216,16 @@ for (const scenario of ["audit", "local", "merge"] as const) test(
       assert.match(JSON.stringify(received), mutate ? /spawn_subagent again/ : /separate implementation task/);
     return out;
   }));
+  const assessment = { revision: 0, assumption: "x already equals 2", test: "Inspect assignment",
+    required: ["parser"], covered: [], direct: ["parser"], candidates: [] };
+  assert.equal((await record({action:"assess", assessment})).details.result.next, "check_direct");
   const outcomes = await review(1);
+  assert.match((await record({action:"status"})).content[0].text, /"review_pending":true/);
+  const updated = await record({action:"assess", assessment:{ ...assessment, revision:1,
+    assumption:"Assignment is incorrect", test:"Check expected value against the specification",
+    evidence:{ref:"app.py:1", observation:"x is 1", outcome:"contradicts"} }});
+  assert.equal(updated.details.result.change, "replace_assumption");
+  assert.match((await record({action:"status"})).content[0].text, /"review_pending":false/);
   assert.equal(outcomes[0].details.packet_digest, outcomes[1].details.packet_digest);
   assert.equal((await call("GeminiReview", "duplicate", gemini)).block, true);
   assert.equal((await record(complete)).details.ok, false);

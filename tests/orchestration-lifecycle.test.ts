@@ -3951,3 +3951,25 @@ test("snapshot budget: explicit option, bounded env override, default, and helpe
   assert.equal(snapshotTimeoutMs(undefined, {}), DEFAULT_SNAPSHOT_TIMEOUT_MS);
   assert.deepEqual([1000, 2000, 30_000, 120_000].map(snapshotHelperDeadlineMs), [750, 1600, 24_000, 110_000]);
 });
+
+test("advisory assessment requires active status, grants no route and resets across runs", async () => {
+  const h = harness({ ok:true, status:"READY" });
+  const tool = h.tools.get("orchestration_record");
+  const assess = () => tool.execute("planning", { action:"assess", assessment:{
+    revision:0, assumption:"Parser drops empty rows", test:"Run fixture",
+    required:["parser"], covered:[], direct:["parser"], candidates:[],
+  }});
+  assert.equal((await assess()).details.ok,false);
+  await h.handlers.get("before_agent_start")!({ prompt:"PI_ORCHESTRATION_RUN_V1" }, {cwd:"/work/repo",ui:{notify(){}}});
+  assert.equal((await assess()).details.ok,false);
+  await tool.execute("status",{action:"status"});
+  const count = h.calls.length;
+  assert.equal((await assess()).details.result.next,"check_direct");
+  assert.equal((await assess()).details.ok,false);
+  assert.equal(h.calls.length,count);
+  assert.match((await tool.execute("status",{action:"status"})).content[0].text, /"revision":1/);
+  await h.handlers.get("session_shutdown")!({reason:"new"});
+  await h.handlers.get("before_agent_start")!({ prompt:"PI_ORCHESTRATION_RUN_V1" }, {cwd:"/work/other",ui:{notify(){}}});
+  await tool.execute("status",{action:"status"});
+  assert.equal((await assess()).details.result.revision,1);
+});

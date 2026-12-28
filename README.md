@@ -120,6 +120,7 @@ or `/orchestrate --preset research <objective>` to choose a mode for one task.
 For a new direct command with automatic or ask guidance, the [starter](docs/work-modes.md#adaptive-starter)
 combines writing, coding, research, audit, problem solving and creative work.
 It suggests active tools and loaded skills and tailors reviewer instructions.
+For disputed decisions and optional workers, the [assessment loop](docs/work-modes.md#reassessing-an-optional-agent) compares each role with a direct check and revisits assumptions when evidence changes.
 After a workflow, use **Give feedback** in `/pico` to correct future suggestions.
 
 Open `/pico` in a running Pi session. Choose **Hunt** to test competing clues,

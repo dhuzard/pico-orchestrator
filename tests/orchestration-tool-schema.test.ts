@@ -61,6 +61,8 @@ test("recorder preserves every action branch and rejects malformed calls before 
   const originalUnion = { anyOf: schema.anyOf };
   const valid: JsonObject[] = [
     { action: "status" },
+    { action: "assess", assessment: { revision: 0, assumption: "A", test: "B",
+      required: ["tests"], covered: [], direct: ["tests"], candidates: [] } },
     { action: "bind_workspace", task_id: "one-line", step_id: "claude_worker", path: "/tmp/worker" },
     { action: "declare_wave", wave_id: "wave-1", tasks: [{ task_id: "one-line", write_scope: ["settings.json"] }] },
     { action: "integrate_begin", wave_id: "wave-1", path: "/tmp/integration" },
@@ -71,6 +73,8 @@ test("recorder preserves every action branch and rejects malformed calls before 
     { action: "finish", status: "PARTIAL", blocker_code: "TEST_BLOCKER" },
   ];
   const invalid: JsonObject[] = [
+    { action: "assess" },
+    { action: "assess", assessment: { revision: 0, permission: "merge" } },
     { action: "event", event: JSON.stringify(completedPhase.event) },
     { action: "event", ...completedPhase.event },
     { action: "event" },
