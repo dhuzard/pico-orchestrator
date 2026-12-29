@@ -302,6 +302,18 @@ def probe(sessions, failures):
 
 
 def main():
+    # Embedded callers and subsequent commands must retain their own routing profile.
+    previous = os.environ.get("PICO_PROFILE")
+    try:
+        return run_cli()
+    finally:
+        if previous is None:
+            os.environ.pop("PICO_PROFILE", None)
+        else:
+            os.environ["PICO_PROFILE"] = previous
+
+
+def run_cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", type=Path)
     parser.add_argument("--source", action="append", default=[])

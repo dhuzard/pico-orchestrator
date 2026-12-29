@@ -1,5 +1,6 @@
 """Offline investigation graph and scientific memory regressions."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -127,7 +128,9 @@ def test_cli_recall_across_processes_invalidation_and_erasure(tmp_path, monkeypa
     monkeypatch.setattr(inv, "prepare", lambda: ({}, {}))
     monkeypatch.setattr(inv, "invoke", lambda *_: (report("S1", SOURCES["S1"]), {}))
     monkeypatch.setattr(sys,"argv",[*args,"--remember"])
+    previous = os.environ.get("PICO_PROFILE")
     assert inv.main() == 0
+    assert os.environ.get("PICO_PROFILE") == previous
     saved = json.loads(capsys.readouterr().out)
     assert saved["memory"]["status"] == "saved"
     assert SOURCES["S1"] not in next(tmp_path.rglob("history.json")).read_text()
