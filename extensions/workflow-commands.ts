@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { deliveryMode, personalize, projectPreferences, registerPreferences, type Preset } from "./project-preferences.ts";
 import { initializeMode, isPreset, registerGuidance } from "./mode-guidance.ts";
-import { starter, renderStarter, reviewerFocus } from "./starter.ts";
+import { sourceOnly, starter, renderStarter, reviewerFocus } from "./starter.ts";
 import { registerBatchCommands } from "./batch-commands.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -178,10 +178,12 @@ export default function workflowCommands(pi: ExtensionAPI) {
           const session = ctx.sessionManager?.getSessionId?.();
           const key = session && JSON.stringify([ctx.cwd, session]);
           const mode = deliveryMode(limit, prefs, (key && ceilings.get(key)) || task.continuation?.delivery);
-          const inspectOnly = task.auditOnly || /\b(?:read[- ]only|(?:audit|review|inspect) only|do not (?:edit|modify|change)|lecture seule)\b/i
+          const limited = sourceOnly([objective, clarification].filter(Boolean).join(" "));
+          const inspectOnly = limited || task.auditOnly || /\b(?:read[- ]only|(?:audit|review|inspect) only|do not (?:edit|modify|change)|lecture seule)\b/i
             .test([objective, clarification].join(" "));
           const instructions = [built.prompt];
           if (clarification) instructions.push("User clarification · " + clarification);
+          if (limited) instructions.push("Source-only assessment. Use local read, grep, find and ls only. No shell, external tools or workers. If required routing cannot run within this restriction, report blocked.");
           if (inspectOnly) instructions.push("Read-only assessment. No edits, commits, publication or delivery.");
           if (task.continuation) instructions.push("Continue only the last concrete objective in this session. " +
             "Keep its scope and restrictions. If it is missing or complete, report that and stop.");
@@ -196,6 +198,7 @@ export default function workflowCommands(pi: ExtensionAPI) {
           }
           const prompt = personalize(instructions.join("\n\n"), prefs, style);
           const digest = createHash("sha256").update(prompt).digest("hex");
+          if (limited) pi.events?.emit("pico:source-only", { digest, cwd:ctx.cwd });
           if (focus.OpusReview || focus.GeminiReview) {
             pi.events?.emit("pico:review-focus", { digest, cwd: ctx.cwd, ...focus });
           }

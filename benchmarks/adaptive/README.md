@@ -27,7 +27,7 @@ Neither control estimates real model quality.
    profile. A supported update marks the check covered for this experiment.
    A contradiction reopens the assumption. Inconclusive evidence requires
    a different test. This mapping is experimental. A provider's judgment
-   is not ground truth. Rejected transitions stop the run and stay unscored.
+   is not ground truth. Rejected transitions skip that pair and stay unscored.
 3. Both conditions get identical sources, task, provisional answer, evidence
    classification, old and new tests and possible specialist check. Only
    adaptive receives the structured decisions and corresponding instruction.
@@ -75,3 +75,30 @@ Shared planning costs are reported separately. Token totals are null on
 missing usage, failures, retries or reused calls. Times are observed stage
 times for this invocation. Resumed or partial runs cannot establish full
 fresh-run cost. The revision and file hashes identify the treatment.
+
+## Marginal value of an additional specialist
+
+Add `--specialist` to compare identical adaptive guidance with and without
+one extra independent Codex check per case. The arm names remain static
+(baseline) and adaptive (extra report). Both trios see original records only
+before synthesis. Only the treatment synthesis sees the extra report. This
+costs 88 nominal calls, including 56 Codex calls. It estimates the effect of
+adding this report, including extra computation and context. It cannot
+separate expertise from an extra draw. Use `--reverse` on an independent
+repeat with a fresh ID to swap arm order. Both options also work offline.
+
+After collecting complete fresh live runs on one revision, aggregate locally.
+
+```bash
+python benchmarks/adaptive/run.py --specialist --learn first.json reversed.json
+```
+
+Omit `--specialist` for the original feedback contrast. Use trusted local
+reports only. The reader checks protocol, pinned policy, source packets,
+case order and report consistency. It rejects scripted mode, incomplete
+pairs, reused calls, repeated IDs and exact row copies. These checks do
+not authenticate a provider or detect deliberate forgery. Inspect incomplete
+runs separately for selection bias. Estimates give each case equal weight
+and show gains and losses separately. The public pilot always holds policy
+fixed, even with repeated positive results. No dispatch weights are learned
+from these eight cases.

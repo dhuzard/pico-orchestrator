@@ -65,3 +65,14 @@ test("identify the deliverable separately from the subject in English and French
   assert.ok(!starter(missing, "Do not fix the code", "coding").modes.includes("coding"));
   assert.ok(!starter(missing, "Fix the parser and write a guide", "coding", true).modes.includes("coding"));
 });
+
+test("source exclusions supersede active inventory matches", () => {
+  const host = {getActiveTools:()=>["mcp__pubmed__search"],getAllTools:()=>[{name:"mcp__pubmed__search"}],
+    getCommands:()=>[{name:"skill:pubmed",source:"skill"}]} as unknown as ExtensionAPI;
+  for (const q of ["Use only supplied papers. No external calls.","Stay offline.","Travaille hors ligne."]) {
+    const plan = starter(host,"PubMed RCT "+q);
+    assert.deepEqual(plan.tools,[]);
+    assert.deepEqual(plan.skills,[]);
+    assert.ok(plan.modes.includes("research"));
+  }
+});

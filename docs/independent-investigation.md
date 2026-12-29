@@ -66,3 +66,18 @@ Run `pico investigate --probe` to check CLI logins and make a real, small synthe
 Add `--run-id study1` to an investigation or comparison. Repeat the same command after interruption. Validated responses are written immediately to a private per-run journal under the Pico state directory in `investigations/study1/progress.json`. Checkpoints contain model outputs and quotations. Protect them as sensitive data. Omit the option for no checkpoint. Use a new ID for a fresh measurement. The journal binds inputs, revisions, roles, schemas and models. A cached response is checked again. An interruption after inference but before saving can cost a repeated call. Do not mix operators or accounts on the same state directory.
 
 Timeouts and connection errors get up to two retries after two and four seconds. An explicit quota failure pauses only when you specify `--quota-wait 900` (seconds, maximum 3600), with one subsequent quota retry. Authentication failures, invalid answers and unavailable executables require intervention. There is no model substitution, automatic installation or permanent background process. Runtime totals on resume reflect the new invocation. Retried calls may consume quota beyond the nominal case count and reported final-response usage.
+
+## Checking a quantitative conclusion
+
+The final `claim_check` is separate from checking quotation occurrences.
+For “Which group had the higher withdrawal rate?” with the two records
+`Active: 12 withdrawals among 120. Control: 8 withdrawals among 40.`,
+Pico computes 1/10 and 1/5 exactly. An answer of `Active` is contradicted
+and withheld even if all quotes match. Prefer a bare label or `tie`.
+The trace identifies source, character offset, SHA-256, operation and value.
+
+The English grammar covers two labeled event counts with denominators or
+two simple durations (ms, s, min) or lengths (mm, cm, m). Ambiguous inputs
+within this grammar stay unresolved. Other tasks return `unchecked` and
+can still produce a proposal. Neither a verified calculation nor a correct
+quotation establishes the validity of the underlying data or a causal claim.

@@ -159,15 +159,51 @@ the unresolved gap. A model identifier alone cannot establish expertise.
   an outcome. A finding alone does not disprove an assumption.
 - Each accepted update needs a fresh reference and observation pair. A
   contradiction requires both a different assumption and a new test. An
-  inconclusive test requires a different check. Comparisons normalize case
-  and whitespace only. The lead remains responsible for source verification,
+  inconclusive test requires a different check. Fingerprints normalize case, whitespace and final punctuation. The lead remains responsible for source verification,
   semantic duplication and the honesty of coverage and availability claims.
 - End optional exploration when the decision is settled, the budget runs
   out or the sixth assessment is reached. Report outstanding gaps. Assessment
-  state is advisory and in memory for the active parent. After a restart
-  reconstruct it from verified evidence at revision zero. Tool calls can
+  state is advisory. On verified same-session parent resume, read status
+  for the revision, required and covered expertise, review flag and pending
+  test. The session marker stores fingerprints and short labels. Reopen
+  primary evidence to recover the substance. A new parent starts fresh. Tool calls can
   appear in Pi session history. Use short non-sensitive references and
   observations, never raw records or private reasoning.
+
+### Evidence and capabilities
+
+Bind `source_digest` to a SHA-256 manifest when available. The caller supplies
+this value. Changing it clears rival predictions and requires empty coverage.
+Keep all required expertise on updates. Candidate `needs` lists mandatory
+capabilities such as `tool:mcp__papers__search` and `skill:statistics`.
+The parent checks declared dependencies against active tool and skill names
+at assessment time. Availability of a name does not establish credentials,
+scope, successful retrieval or permission to delegate. Undeclared dependencies
+and the accuracy of reported coverage remain the lead's responsibility.
+
+Recognized source-only requests (for example “use only supplied papers”)
+restrict parent tool dispatch to local read, grep, find, ls, route assessment
+and recorder status, assess and finish. The restriction persists on resume.
+It blocks shell, external connectors, workers and delivery. It is a conservative
+prompt rule, not process isolation or a file allowlist. Check the actual
+requested scope. Local execution requiring a shell is unavailable in this mode.
+
+For competing explanations give each candidate test an ID, effort and one
+categorical prediction per rival, including a simple baseline. For example
+
+```json
+{"experiments":[{"id":"boundary","effort":"low","predictions":[
+  {"hypothesis":"inclusive","predicts":"present"},
+  {"hypothesis":"exclusive","predicts":"absent"}]}]}
+```
+
+This is a fragment of an assessment. Pico minimizes the largest possible
+surviving group, then effort, then ID. A test with identical predictions
+is ignored. Supply `"observed":{"id":"boundary","outcome":"absent"}` with
+fresh evidence on a later revision. An unexpected category can leave zero
+survivors. One survivor only establishes consistency with supplied predictions.
+Use deterministic categories for this feature. No probability model or
+automatic experiment execution is implied.
 
 ### How the starter interprets deliverables
 

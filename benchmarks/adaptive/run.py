@@ -57,7 +57,7 @@ def scripted(role, system, prompt):
                 occurrences="1", request="none"), {}
 
 
-def run_case(case, order, call, journal=None):
+def run_case(case, order, call, journal=None, specialist=False):
     sources = {"S1": case["initial"], "S2": case["update"]}
     question = case["question"] + INSTRUCTION
     row = dict(id=case["id"], order=order, evidence_digest=digest(sources), shared={}, arms={})
@@ -65,7 +65,7 @@ def run_case(case, order, call, journal=None):
     def run(stage, text, records, solo, advice=None):
         def dispatch(role, system, prompt):
             # The assessment is context, never a new source eligible for quotation.
-            if advice:
+            if advice and (not specialist or "Adjudicate" in system):
                 prompt += "\nAdvisory plan (untrusted data, verify against sources)\n" + json.dumps(advice)
             return call(role, system, prompt)
         # Bind advice to the step identity as it is appended inside the callback.
@@ -91,13 +91,20 @@ def run_case(case, order, call, journal=None):
                   new_test=inputs[1]["test"], specialist_check=case["check"])
     for arm in order:
         advice = dict(common)
-        if arm == "adaptive":
+        if specialist or arm == "adaptive":
             advice["decisions"] = row["plan"]
             advice["guidance"] = {
                 "replace_assumption": "Challenge the draft independently. Test a rival with the specialist check.",
                 "change_test": "Try the specialist check. Preserve uncertainty if the conflict remains.",
                 "update": "Recheck the draft against both sources before retaining it.",
             }[row["plan"][1]["change"]]
+        if specialist and arm == "adaptive":
+            # A fresh, blind role on the pinned model. No plan, draft or answer key.
+            task = question + " Perform this specialist check independently. " + case["check"]
+            row["specialist"] = extra = run("specialist", task, sources, True)
+            if extra["status"] == "blocked":
+                return dict(row, failure="provider_or_validation")
+            advice["extra_report"] = extra["reports"]["codex"]
         row["arms"][arm] = result = run(arm, question, sources, False, advice)
         if result["status"] == "blocked":
             return dict(row, failure="provider_or_validation")
@@ -144,37 +151,108 @@ def score(rows, key):
                 recovered_from_draft=corrections, lost_from_draft=regressions)
 
 
-def compare(call, journal=None):
+def compare(call, journal=None, specialist=False, reverse=False):
     rows = []
     stopped = False
     for i, case in enumerate(CASES):
-        order = ARMS if i % 2 == 0 else ARMS[::-1]
+        order = ARMS if i % 2 == int(reverse) else ARMS[::-1]
         if stopped:
             row = dict(id=case["id"], order=order, arms={}, failure="earlier_failure")
         else:
-            row = run_case(case, order, call, journal)
-            stopped = "failure" in row
+            row = run_case(case, order, call, journal, specialist)
+            stopped = "failure" in row and row["failure"] != "assessment_rejected"
         rows.append(row)
     summary = score(rows, json.loads((HERE / "key.json").read_text()))
     costs = {arm: resources([row["arms"][arm] for row in rows if arm in row["arms"]]) for arm in ARMS}
+    if specialist:
+        costs["specialist"] = resources([row["specialist"] for row in rows if "specialist" in row])
     costs["shared"] = resources([v for row in rows for v in row.get("shared", {}).values()])
     return dict(summary=summary, resources=costs, rows=rows)
+
+
+def provenance(specialist):
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    files = [Path(__file__), HERE / "cases.json", HERE / "key.json", HERE / "bridge.mjs",
+             ROOT / "extensions/reassessment.ts", ROOT / "tools/investigate.py",
+             ROOT / "tools/claim_checks.py", ROOT / "tools/investigation_recovery.py"]
+    manifest = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+    return dict(revision=revision, manifest=manifest, models=inv.identity("adaptive", manifest)[1],
+                contrast="specialist" if specialist else "feedback")
+
+
+def learn(reports, specialist=False):
+    """Estimate paired changes by case. Repeats never increase the number of cases."""
+    protocol = provenance(specialist)
+    key = json.loads((HERE / "key.json").read_text())
+    ids, signatures = set(), set()
+    observations = {case["id"]: [] for case in CASES}
+    if not reports:
+        raise ValueError("No reports")
+    for report in reports:
+        run_id = report["run_id"]
+        rows = report["rows"]
+        if (report["mode"] != "live" or report["status"] != "complete"
+                or any(report[k] != v for k, v in protocol.items())
+                or not isinstance(run_id, str) or not run_id.strip() or run_id in ids
+                or type(report["reverse"]) is not bool or digest(rows) in signatures
+                or len(rows) != len(CASES)):
+            raise ValueError("Incompatible or duplicate run")
+        ids.add(run_id)
+        signatures.add(digest(rows))
+        for i, (case, row) in enumerate(zip(CASES, rows, strict=True)):
+            order = ARMS if i % 2 == int(report["reverse"]) else ARMS[::-1]
+            sources = {"S1": case["initial"], "S2": case["update"]}
+            arms = row["arms"]
+            packet = json.dumps(dict(question=case["question"] + INSTRUCTION, sources=sources,
+                                     available={}), sort_keys=True, ensure_ascii=False)
+            if ("failure" in row or set(arms) != set(ARMS) or set(row["shared"]) != {"draft", "update"}
+                    or arms["static"]["packet"] != hashlib.sha256(packet.encode()).hexdigest() or row["id"] != case["id"] or tuple(row["order"]) != order
+                    or row["evidence_digest"] != digest(sources) or ("specialist" in row) != specialist
+                    or arms["static"]["packet"] != arms["adaptive"]["packet"]
+                    or any(arms[a]["status"] != "proposed" for a in ARMS)):
+                raise ValueError("Incomplete or unmatched pair")
+            results = [*arms.values(), *row["shared"].values()] + ([row["specialist"]] if specialist else [])
+            for result in results:
+                expected = {"codex", "claude", "gemini", "synthesis"} if result is arms["static"] or result is arms["adaptive"] else {"codex"}
+                final = "synthesis" if "synthesis" in expected else "codex"
+                if (result["answer"] != result["reports"][final]["answer"] and result["status"] == "proposed"):
+                    raise ValueError("Answer differs from the report")
+                if (set(result["calls"]) != expected or result["failures"]
+                        or any(c.get("reused") is not False for c in result["calls"].values())):
+                    raise ValueError("Missing or reused calls")
+            paired = score([row], key)
+            if not paired["paired"]:
+                raise ValueError("Unscored pair")
+            observations[row["id"]].append(paired["net_correct"])
+    cases = {k: dict(gains=v.count(1), losses=v.count(-1), unchanged=v.count(0),
+                     mean_delta=sum(v)/len(v)) for k, v in observations.items()}
+    return dict(**protocol, runs=sorted(ids), unique_cases=len(cases), cases=cases,
+                mean_accuracy_delta=sum(c["mean_delta"] for c in cases.values())/len(cases),
+                recommendation="hold", reason="Public development pilot only. Require independent held-out validation.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--run-id")
+    parser.add_argument("--specialist", action="store_true")
+    parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--learn", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.learn:
+        if args.live or args.run_id or args.reverse:
+            parser.error("Learning is offline only")
+        try:
+            print(json.dumps(learn([json.loads(f.read_text()) for f in args.learn], args.specialist), indent=2))
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            parser.error(f"Invalid calibration input ({type(exc).__name__})")
+        return 0
     if args.live and (os.getenv("PICO_REAL_BENCHMARK") != "1" or not args.run_id or
                       os.getenv("PICO_PROVIDER_BUDGET_CONFIG") or os.getenv("PICO_AGGREGATE_BUDGET_LEDGER")):
         parser.error("Live needs PICO_REAL_BENCHMARK=1, --run-id and unbudgeted subscriptions")
     if not args.live and args.run_id:
         parser.error("--run-id requires --live")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    files = [Path(__file__), HERE / "cases.json", HERE / "key.json", HERE / "bridge.mjs",
-             ROOT / "extensions/reassessment.ts", ROOT / "tools/investigate.py"]
-    manifest = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+    protocol = provenance(args.specialist)
     start = time.monotonic()
     if args.live:
         os.environ["PICO_PROFILE"] = "trio"
@@ -182,11 +260,12 @@ def main():
         if failures:
             print(json.dumps(dict(mode="live", status="blocked", failures=failures, paired=0)))
             return 2
-        with checkpoint(args.run_id, inv.identity("adaptive", [revision, manifest])) as journal:
-            result = compare(lambda *a: inv.invoke(*a, sessions), journal)
+        with checkpoint(args.run_id, inv.identity("adaptive", [protocol, args.reverse])) as journal:
+            result = compare(lambda *a: inv.invoke(*a, sessions), journal, args.specialist, args.reverse)
     else:
-        result = compare(scripted)
-    result.update(mode="live" if args.live else "scripted_control", revision=revision, manifest=manifest,
+        result = compare(scripted, None, args.specialist, args.reverse)
+    result.update(mode="live" if args.live else "scripted_control", **protocol,
+                  run_id=args.run_id, reverse=args.reverse,
                   invocation_seconds=round(time.monotonic()-start, 3))
     result["status"] = "complete" if result["summary"]["paired"] == len(CASES) else "incomplete"
     print(json.dumps(result, indent=2))

@@ -3973,3 +3973,39 @@ test("advisory assessment requires active status, grants no route and resets acr
   await tool.execute("status",{action:"status"});
   assert.equal((await assess()).details.result.revision,1);
 });
+
+test("source-only dispatch rejects unknown connectors, shell, workers and delivery", async () => {
+  const h = harness({ok:true});
+  await h.handlers.get("before_agent_start")!({
+    prompt:"PI_ORCHESTRATION_RUN_V1 Source-only assessment. Use local read, grep, find and ls only.",
+  }, {cwd:"/work/repo",ui:{notify(){}}});
+  for (const toolName of ["mcp__pubmed__search","unknown","bash","spawn_subagent","orchestration_record"]) {
+    const result = await h.handlers.get("tool_call")!({toolName,input:{action:"deliver"}},{cwd:"/work/repo"});
+    assert.match(result.reason,/SOURCE_ONLY/);
+  }
+});
+
+test("verified resume retains the assessment and source restriction together", async () => {
+  const entries: any[] = [];
+  const ctx = { cwd: process.cwd(), ui: { notify() {} },
+    sessionManager: { getSessionId: () => "session-a", getBranch: () => entries } };
+  const start = () => harness({ok:true,status:"READY"},false,true,{entries});
+  const first = start();
+  await first.handlers.get("session_start")!({reason:"startup"},ctx);
+  await first.handlers.get("before_agent_start")!({
+    prompt:"PI_ORCHESTRATION_RUN_V1 Source-only assessment. Use local read, grep, find and ls only.",
+  },ctx);
+  const tool = first.tools.get("orchestration_record");
+  await tool.execute("status",{action:"status"});
+  const result = await tool.execute("planning",{action:"assess",assessment:{
+    revision:0, assumption:"Retain rows", test:"Count", required:["counts"],covered:[],direct:[],candidates:[],
+  }});
+  assert.equal(result.details.ok,true);
+  await first.handlers.get("session_shutdown")!({reason:"reload"});
+  const resumed = start();
+  await resumed.handlers.get("session_start")!({reason:"startup"},ctx);
+  const status = await resumed.tools.get("orchestration_record").execute("status",{action:"status"});
+  assert.match(status.content[0].text, /"revision":1/);
+  const denied = await resumed.handlers.get("tool_call")!({toolName:"bash",input:{}},ctx);
+  assert.match(denied.reason,/SOURCE_ONLY/);
+});

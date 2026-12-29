@@ -128,3 +128,37 @@ def test_incomplete_preflight_makes_no_calls(monkeypatch, capsys):
     monkeypatch.setattr(pilot.inv, "invoke", lambda *_: pytest.fail("No incomplete team"))
     assert pilot.main() == 2
     assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+
+
+def test_specialist_contrast_and_learning_guards(monkeypatch):
+    monkeypatch.setattr(pilot, "CASES", pilot.CASES[:1])
+    prompts = []
+
+    def spy(role, system, prompt):
+        prompts.append((system, prompt))
+        report, usage = pilot.scripted(role, system, prompt)
+        if '"extra_report"' in prompt:
+            report["answer"] = "B"
+        return report, usage
+
+    control = pilot.compare(spy, specialist=True, reverse=True)
+    assert len(prompts) == 11
+    assert sum('"extra_report"' in p for _, p in prompts) == 1
+    assert all('"decisions"' not in p for s, p in prompts if "Adjudicate" not in s)
+    assert control["rows"][0]["order"][0] == "adaptive"
+    fixture = dict(control, **pilot.provenance(True), mode="live", status="complete", run_id="fixture", reverse=True)
+    fixture["summary"] = {}
+    learned = pilot.learn([fixture], True)
+    assert learned["mean_accuracy_delta"] == 1
+    assert learned["recommendation"] == "hold"
+    for invalid in [dict(fixture, mode="scripted_control"), dict(fixture, revision="other"),
+                    dict(fixture, rows=[]), dict(fixture, reverse=False), dict(fixture, status="incomplete")]:
+        with pytest.raises(ValueError):
+            pilot.learn([invalid], True)
+    with pytest.raises(ValueError):
+        pilot.learn([fixture, dict(fixture, run_id="copy")], True)
+    with pytest.raises(ValueError):
+        pilot.learn([fixture])
+    fixture["rows"][0]["arms"]["static"]["calls"]["codex"]["reused"] = True
+    with pytest.raises(ValueError):
+        pilot.learn([fixture], True)

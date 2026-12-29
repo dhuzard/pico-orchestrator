@@ -550,6 +550,13 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
   let pendingFocus: (ReviewFocus & { cwd: string; digest: string }) | undefined;
   let planning = new Reassessment();
   let statusReady = false;
+  let sourceOnlyRun = false;
+  let pendingRestriction: {digest:string; cwd:string} | undefined;
+  pi.events?.on("pico:source-only", value => {
+    const data = value as Json;
+    if (typeof data?.digest === "string" && typeof data.cwd === "string")
+      pendingRestriction = {digest:data.digest, cwd:data.cwd};
+  });
   let reviewFocus: ReviewFocus | undefined;
   pi.events?.on("pico:review-focus", value => {
     const data = value as Json;
@@ -714,7 +721,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
 
   function persist(active: boolean): void {
     if (sessionId && lastRunId && targetCwd) pi.appendEntry(SESSION_ENTRY,
-      { run_id: lastRunId, session_id: sessionId, target_cwd: targetCwd, active });
+      { run_id: lastRunId, session_id: sessionId, target_cwd: targetCwd, active, ...(sourceOnlyRun ? {sourceOnly:true} : {}), ...(active && planning.revision ? {assessment:planning.snapshot()} : {}) });
   }
 
   async function restore(ctx: ExtensionContext): Promise<void> {
@@ -760,6 +767,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     parentFailure = null;
     // Runtime permissions, waves, and worker handles are deliberately not restored.
     resetRunState();
+    sourceOnlyRun = data.sourceOnly === true;
+    if (data.assessment && !planning.restore(data.assessment)) {
+      ctx.ui.notify("Invalid assessment checkpoint. Reconstruct from primary evidence.", "warning");
+    }
     directRun = result.delivery as Json | undefined;
     for (const phase of Array.isArray(result.reroute_phases) ? result.reroute_phases : []) {
       if (typeof phase === "string") pendingReroutes.add(phase);
@@ -834,6 +845,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     directRun = undefined;
     planning = new Reassessment();
     statusReady = false;
+    sourceOnlyRun = false;
     reviewFocus = undefined;
     pendingDelivery = null;
     runSubagents.clear(); workerStarts.clear(); recordedPeak = 0;
@@ -1358,7 +1370,8 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     lastCtx = ctx;
     compactionFailed = false;
     // Pi >= 1.3 only carries `prompt` on runs started by a user prompt.
-    const direct = launch, focus = pendingFocus;
+    const direct = launch, focus = pendingFocus, restriction = pendingRestriction;
+    pendingRestriction = undefined;
     launch = undefined;
     pendingFocus = undefined;
     if (!("prompt" in trigger) || !trigger.prompt.includes(MARKER)) return;
@@ -1382,8 +1395,10 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     args.push(...leaseArgs());
     const result = await command(PARENT, args);
     runId = typeof result.run_id === "string" ? result.run_id : null;
-    if (runId) { lastRunId = runId; lastTerminal = null; persist(true); leaseGranted(result); }
     resetRunState();
+    sourceOnlyRun = (restriction?.cwd === ctx.cwd && restriction?.digest === digest) ||
+      trigger.prompt.includes("Source-only assessment. Use local read, grep, find and ls only.");
+    if (runId) { lastRunId = runId; lastTerminal = null; persist(true); leaseGranted(result); }
     if (focus?.cwd === ctx.cwd && focus.digest === digest) reviewFocus = focus;
     directRun = result.delivery as Json | undefined;
     parentBlocked = !runId || result.status !== "IN_PROGRESS";
@@ -1544,6 +1559,9 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     lastCtx = ctx;
     // No successful renewal for most of the lease's lifetime: stop before another owner may take it.
     if (leaseLapsed()) selfExpire();
+    if (runId && sourceOnlyRun && !["read","grep","find","ls","route_task"].includes(call.toolName) &&
+        !(call.toolName === "orchestration_record" && ["status","assess","finish"].includes(String(call.input.action))))
+      return {block:true, reason:"SOURCE_ONLY: external tools, shell, workers and delivery are disabled."};
     if (delivering && !(call.toolName === "orchestration_record" && call.input.action === "status"))
       return { block: true, reason: "DELIVERY_IN_PROGRESS: wait for the candidate's delivery result" };
     if (limitStopped && !(call.toolName === "orchestration_record" && call.input.action === "status")) {
@@ -1861,7 +1879,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
           (result.details as Json)?.packet_digest === trio.packet?.digest))) {
         trio.done.add(worker.stepId);
         if (isPeer(worker.tool) && (result.details as Json)?.verdict === "findings")
-          planning.flagReview();
+          { planning.flagReview(); if (planning.revision) persist(true); }
         if (isPeer(worker.tool) && (result.details as Json)?.blocker === true) trio.blocker = true;
         if (isPeer(worker.tool) && (result.details as Json)?.verdict === "clear") trio.clear.add(worker.stepId);
       }
@@ -1926,7 +1944,7 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
     }
     if (worker?.taskId && isPeer(worker.tool) && (result.details as Json)?.error === "REVIEW_INSUFFICIENT") {
       const digest = approvals.get(worker.taskId)?.trio?.packet?.digest;
-      if (digest && digest === (result.details as Json).packet_digest) planning.flagReview();
+      if (digest && digest === (result.details as Json).packet_digest) { planning.flagReview(); if (planning.revision) persist(true); }
     }
     if (worker?.taskId && isPeer(worker.tool) && !rejected && !result.isError &&
         (result.details as Json)?.verdict === "findings") {
@@ -2480,7 +2498,16 @@ return function orchestrationLifecycle(pi: ExtensionAPI) {
       if (params.action === "assess") {
         if (!statusReady || parentBlocked || pendingReroutes.size || delivering || limitStopped || leaseLapsed())
           return reply(false, "Assessment needs a successful active status and current routing.");
-        const decision = planning.assess(params.assessment);
+        const capabilities = new Set<string>();
+        if (!sourceOnlyRun) {
+          try { for (const name of pi.getActiveTools()) capabilities.add("tool:" + name); } catch { /* unavailable */ }
+          try {
+            for (const command of pi.getCommands())
+              if (command.source === "skill") capabilities.add(command.name.startsWith("skill:") ? command.name : "skill:" + command.name);
+          } catch { /* unavailable */ }
+        }
+        const decision = planning.assess(params.assessment, capabilities, !sourceOnlyRun);
+        if (decision.ok) persist(true);
         return reply(decision.ok, "Advisory only. Required checks and routing still apply. " + JSON.stringify(decision), decision);
       }
       if (params.action === "deliver") {
