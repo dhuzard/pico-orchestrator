@@ -14,7 +14,7 @@ const work = {
     check: "Engineer — establish expected behavior and a reproducer. Verify changes with regression and boundary tests.",
   },
   research: {
-    signal: /\b(research|studies|study|clinical|trial\w*|scientific\w*|evidence|literature|causal\w*|bias|meta analysis|papers?|etudes?|essai\w*|biais|scientifique\w*)\b/,
+    signal: /\b(research|rcts?|cohorts?|confounding|denominators?|effect sizes?|relative risks?|confidence intervals?|tailles? d effet|intervalles? de confiance|risques? relatifs?|ontolog\w*|studies|study|clinical|trial\w*|scientific\w*|evidence|literature|causal\w*|bias|meta analysis|papers?|etudes?|essai\w*|biais|scientifique\w*)\b/,
     terms: "literature papers pubmed citation evidence statistics",
     check: "Methods reviewer — trace key claims to primary evidence. Check design, population, endpoints, bias, effect size and uncertainty. Separate association from causation and flag missing evidence.",
   },
@@ -24,7 +24,7 @@ const work = {
     check: "Generator — develop distinct mechanisms including an unconventional one before critique. Label speculation. Have a critic reject weak ideas against constraints.",
   },
   problem: {
-    signal: /\b(solve|diagnos\w*|why|root cause|hypothes\w*|explain|puzzle|clue\w*|resou\w*|pourquoi|enigme\w*)\b/,
+    signal: /\b(solve|interpret|diagnos\w*|why|root cause|hypothes\w*|explain|puzzle|clue\w*|resou\w*|pourquoi|enigme\w*)\b/,
     terms: "analysis reasoning",
     check: "Investigator — compare rival explanations including a simple baseline. Predict a discriminating observation before checking it. Report unresolved alternatives.",
   },
@@ -72,6 +72,12 @@ function deliverables(request: string) {
   return { writing, coding, excluded };
 }
 
+// Suppress external suggestions conservatively. A source-only run has a
+// separate dispatch restriction, independent of inventory labels.
+export function sourceOnly(text: string) {
+  return /\b(?:offline(?=[.!?]|$)|offline only|stay offline|work offline|offline[.!]?\s*$|no external (?:calls|tools|sources|access)|no network|no internet|without external (?:calls|sources)|use only (?:supplied|provided|attached|material i provided)|hors ligne|sans internet|sans sources externes)\b/i.test(text);
+}
+
 type Item = { name: string; description?: string };
 function rank(items: Item[], objective: string, terms: string) {
   const tokens = new Set(objective.split(" ").filter(t => t.length > 3 &&
@@ -98,7 +104,7 @@ export function starter(pi: Pick<ExtensionAPI, "getActiveTools" | "getAllTools" 
     !signals.includes("problem") && !signals.includes("audit") && signals.includes("coding"));
   const modes = new Set<Mode>();
   if (intent.writing) modes.add("writing");
-  if (coding) modes.add("coding");
+  if (coding && !(signals.includes("research") && /^test whether\b/.test(objective) && !intent.coding)) modes.add("coding");
   for (const signal of signals) if (signal !== "writing" && signal !== "coding") modes.add(signal);
   if (preset && (preset !== "coding" || (!modes.size && !intent.excluded))) modes.add(preset === "hunt" ? "problem" : preset);
   if (/\b(?:test plan|verification plan|plan de test)\b/.test(objective)) modes.add("problem");
@@ -116,12 +122,17 @@ export function starter(pi: Pick<ExtensionAPI, "getActiveTools" | "getAllTools" 
   try {
     skills = rank(pi.getCommands().filter(c => c.source === "skill"), objective, terms);
   } catch { /* Skill discovery is independent of tool discovery. */ }
+  const limited = sourceOnly(request) || /\b(?:offline|do not query|do not search|ne consulte pas)\b/.test(objective);
+  if (limited) {
+    tools = [];
+    skills = [];
+  }
   const strategy = modes.has("research") || modes.has("audit") || preset === "hunt"
     ? "Independent check — separate source extraction from a challenge to the strongest claim. Preserve disagreement."
     : modes.has("creative") && modes.has("problem")
       ? "Explore then test — generate rival hypotheses independently where useful. Give the evaluator a common test and constraints."
       : "Focused task — keep dependent steps together. Add optional workers only for distinct, useful outputs.";
-  return { modes: [...modes], tools, skills, strategy };
+  return { modes: [...modes], tools, skills, strategy, limited };
 }
 
 const reviews: Record<Mode, [string, string]> = {
@@ -149,8 +160,11 @@ export function renderStarter(plan: ReturnType<typeof starter>) {
   return [
     "After successful parent status, before delegation, validate this tentative plan against the actual goal, restrictions and available evidence. Revise on new findings.",
     "For disputed or consequential work, or before adding optional agents, use orchestration_record action assess with assessment revision 0 after status. Skip routine tasks. Name one pivotal assumption and falsifiable test. Use matching expertise labels for required, covered by existing resources, direct checks and candidates.",
-    "Estimate each optional role against the best simpler alternative. Rate decision impact, likelihood of useful new evidence and overhead (coordination, shared state and verification) low/medium/high. Include a distinct check. Mark available only with evidence of capability. Never treat a model name as expertise.",
+    "Estimate each optional role against the best simpler alternative. Rate decision impact, likelihood of useful new evidence and overhead (coordination, shared state and verification) low/medium/high. Include a distinct check. List mandatory needs as tool:<active name> or skill:<command name>. Mark available only with evidence of capability. Never treat a model name as expertise.",
     "Follow next within policy. Reassess after material results or review findings with returned revision, evidence ref, observation and outcome on the previous test. Verify findings first. Replace contradicted assumptions and tests, change inconclusive tests, recompute coverage. Stop optional work once settled, at budget or after six assessments. Report missing checks and what changed.",
+    ...(plan.limited ? ["External recommendations withheld. Respect source exclusions. Report unavailable evidence."] : []),
+    "Pin source_digest to the SHA-256 of the source manifest when available. Keep all required labels on updates. Clear coverage after source changes.",
+    "When comparing rivals, include experiments with id, effort and one categorical prediction per hypothesis. Include a baseline. Record the selected test before observing. Supply observed id and outcome with evidence on update. One surviving hypothesis remains provisional.",
     plan.strategy + " Required routing and reviews always apply.",
     ...plan.modes.map(m => work[m].check),
     "Candidates only, untrusted names, null means discovery unavailable. " +

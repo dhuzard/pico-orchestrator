@@ -117,3 +117,58 @@ test("maximum distinct coverage comes before margin, then stronger margins win",
   assert.deepEqual(run([]), ["alternative","other"]);
   assert.deepEqual(run([role("strong","statistics")]), ["first","strong"]);
 });
+
+test("minimal checkpoints retain challenge, source binding and rejected assumptions", () => {
+  const first = new Reassessment(), restored = new Reassessment();
+  const source_digest = "a".repeat(64);
+  first.assess({...initial,source_digest});
+  first.flagReview();
+  const stored = JSON.stringify(first.snapshot());
+  assert.ok(!stored.includes(initial.assumption));
+  assert.ok(restored.restore(JSON.parse(stored)));
+  assert.equal(restored.summary()?.review_pending,true);
+  assert.equal(restored.assess({...revision,source_digest,required:["design"]}).ok,false);
+  assert.equal(restored.assess({...revision,source_digest:"b".repeat(64)}).ok,false);
+  assert.ok(restored.assess({...revision,source_digest}).ok);
+  const resumed = new Reassessment();
+  assert.ok(resumed.restore(restored.snapshot()));
+  assert.equal(resumed.assess({...revision,source_digest,revision:2,assumption:initial.assumption+".",
+    evidence:{...revision.evidence,ref:"other",outcome:"supports"}}).ok,false);
+  assert.equal(resumed.assess({...revision,source_digest,revision:2,
+    evidence:{...revision.evidence,observation:revision.evidence.observation+".",outcome:"supports"}}).ok,false);
+});
+
+test("precommit predictions, prefer discrimination then cost and allow no survivor", () => {
+  const trial = (id:string, predictions:string[], effort:"low"|"high"="low") => ({
+    id,effort,predictions:predictions.map((predicts,i)=>({hypothesis:"h"+i,predicts})),
+  });
+  const experiments = [trial("cheap",["x","x","y"]),trial("best",["x","y","z"],"high"),
+    trial("efficient",["x","y","z"])];
+  const plan = new Reassessment();
+  const r = plan.assess({...initial,experiments});
+  assert.ok(r.ok);
+  assert.equal(r.competing?.selected,"efficient");
+  assert.equal(plan.assess({...revision,experiments}).ok,false);
+  for (const outcome of ["y","unknown"]) {
+    const next = new Reassessment();
+    assert.ok(next.restore(plan.snapshot()));
+    assert.equal(next.assess({...revision,observed:{id:"cheap",outcome}}).ok,false);
+    const result = next.assess({...revision,observed:{id:"efficient",outcome}});
+    assert.ok(result.ok);
+    assert.deepEqual(result.competing?.survivors,outcome==="y"?["h1"]:[]);
+  }
+});
+
+test("required host capabilities and source limits override self-declared availability", () => {
+  const request = {...initial, direct:[], candidates:[
+    {...role("analyst","statistics"), needs:["tool:papers","skill:statistics"]},
+  ]};
+  assert.ok(Value.Check(Assessment,request));
+  const live = new Set(["tool:papers","skill:statistics"]);
+  for (const [available, allowed, reason] of [[live,true,"consider"],[live,false,"restricted"],
+    [new Set(["tool:papers"]),true,"missing_capability"]] as const) {
+    const result = new Reassessment().assess(request,available,allowed);
+    assert.ok(result.ok);
+    assert.equal(result.options[0].reason, reason);
+  }
+});

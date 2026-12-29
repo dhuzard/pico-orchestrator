@@ -252,3 +252,28 @@ def test_candidate_visibility(review):
         return (dict(REPORT, answer="private candidate") if role == "codex" else REPORT), {}
 
     assert inv.investigate("Q", RECORDS, reply, review=review)["status"] == "proposed"
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("Active", "contradicted"), ("Control", "proposed"),
+                                                  ("Control, probably", "open")])
+def test_rate_check_overrides_exact_quotes(answer, expected):
+    source = "Active: 12 withdrawals among 120. Control: 8 withdrawals among 40."
+    result = inv.investigate("Which group had the higher withdrawal rate?", {"S1": source},
+                             lambda *_: (dict(REPORT, quote=source, answer=answer), {}))
+    assert result["status"] == expected
+    assert [x["exact"] for x in result["claim_check"]["trace"]] == ["1/10", "1/5"]
+    assert result["answer"] == ("Control" if expected == "proposed" else None)
+
+
+def test_claim_dimensions_and_invalid_input():
+    verify = inv.claim_checks.verify
+    assert verify("Which arm has the longer duration?", {"S1":"A: 1200 ms. B: 1 s"}, "A")["status"] == "verified"
+    assert verify("Which site has the shorter distance?", {"S1":"A: 1.5 m. B: 150 cm"}, "tie")["status"] == "verified"
+    for text in ("A: 3 m. B: 1 s", "A: 1 m. A: 2 m", "A: 2 m. B: 3 m. Note an error."):
+        assert verify("Which site has the shorter distance?", {"S1":text}, "A")["status"] == "unresolved"
+    assert verify("Which group had the higher rate?", {"S1":"A: 1 events of 0. B: 2 events of 3"}, "A")["status"] == "unresolved"
+
+
+def test_rate_control_with_indefinite_article():
+    source = {"S1": "Active: 12 withdrawals among 120. Control: 8 withdrawals among 40."}
+    assert inv.claim_checks.verify("Which group had a higher rate?", source, "Active")["status"] == "contradicted"

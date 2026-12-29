@@ -1327,3 +1327,12 @@ override to a different executable blocks launch. Preflight and the lifecycle
 recheck the resolved executable and version before creating a worktree and
 before every routed Claude call. `ClaudeWorker` runs the preflighted file
 itself (the resolved `backend_executable`), never a fresh `PATH` lookup.
+
+### Scientific decisions
+
+The [assessment loop](docs/work-modes.md#evidence-and-capabilities) can resume
+unresolved gaps, check declared tool and skill availability and record rival
+predictions before observation. [Investigation](docs/independent-investigation.md#checking-a-quantitative-conclusion)
+recomputes a limited set of two-group comparisons. The [paired pilot](benchmarks/adaptive/README.md)
+measures feedback and extra specialist contributions separately. Scripted
+controls do not change production routing.
