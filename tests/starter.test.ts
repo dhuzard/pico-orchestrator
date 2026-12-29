@@ -40,3 +40,28 @@ test("only active matches and skill commands, names only, bounded and stable", (
   names.length = 0;
   assert.deepEqual(starter(host, "Review clinical studies").tools, []);
 });
+
+test("identify the deliverable separately from the subject in English and French", () => {
+  for (const prompt of [
+    "Fix an outdated URL in the API handbook", "Write a note about how to migrate records",
+    "Corrige le lien dans le guide de migration", "Draft release notes about the parser patch",
+    "Document the database migration", "Summarize the fix without changing code",
+  ]) assert.deepEqual(starter(missing, prompt, "coding").modes, ["writing"], prompt);
+  for (const prompt of [
+    "Rewrite customer rows into a new schema", "Edit the workflow YAML", "Migrate the database",
+    "Écris une fonction de conversion", "Add a new field to the account model",
+    "Bump the runtime version in CI", "Generate Python adapters for the interface",
+  ]) assert.deepEqual(starter(missing, prompt).modes, ["coding"], prompt);
+  for (const prompt of [
+    "Fix the parser and update the README", "Write a Python script, then draft a guide",
+    "Document the API and implement the endpoint", "Corrige le module puis rédige une note",
+  ]) assert.deepEqual(starter(missing, prompt).modes, ["writing","coding"], prompt);
+  assert.deepEqual(starter(missing, "Review the parser. Do not fix it.", "audit").modes, ["audit"]);
+  assert.deepEqual(starter(missing, "Explain why the code fails without editing it").modes, ["problem"]);
+  assert.deepEqual(starter(missing, "Write a guide to clinical study design").modes, ["writing","research"]);
+  assert.deepEqual(starter(missing, "Produce a read-only test plan. Do not implement changes.", "coding", true).modes,
+    ["writing","problem"]);
+  assert.deepEqual(starter(missing, "Edit the API docs and fix the login bug").modes, ["writing","coding"]);
+  assert.ok(!starter(missing, "Do not fix the code", "coding").modes.includes("coding"));
+  assert.ok(!starter(missing, "Fix the parser and write a guide", "coding", true).modes.includes("coding"));
+});
