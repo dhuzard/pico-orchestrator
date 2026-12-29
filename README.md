@@ -14,6 +14,7 @@ For an evidence question, use [independent trio investigation](docs/independent-
 Run `pico investigate . --source notes.md --question "What would disprove this?" --preview`
 to inspect the committed sources before sharing them with all three providers.
 The separate decision pilot compares Codex alone with the trio.
+The [adaptive planning benchmark](benchmarks/adaptive/README.md) compares static and revised advice with the same reviewers. It runs offline by default.
 
 ## What is PICO
 

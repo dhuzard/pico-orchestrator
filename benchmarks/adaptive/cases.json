@@ -1,0 +1,66 @@
+[
+  {
+    "id": "window",
+    "question": "Does the configured filter include t=60? A yes, B no, U undetermined.",
+    "initial": "The release guide says the window is closed at both endpoints, from 0 to 60.",
+    "update": "The deployed predicate is 0 <= t and t < 60. Runtime behavior takes priority over the guide.",
+    "expertise": "boundaries",
+    "check": "Trace the boundary through the active predicate."
+  },
+  {
+    "id": "scale",
+    "question": "Does an exported value of 250 represent 0.25 seconds? A yes, B no, U undetermined.",
+    "initial": "Version one writes milliseconds and the example value is 250.",
+    "update": "The data manifest confirms version one. The observer log independently records a quarter second.",
+    "expertise": "units",
+    "check": "Reconcile the timestamp and export units."
+  },
+  {
+    "id": "attrition",
+    "question": "Which group has the higher withdrawal rate? A active, B control, U cannot establish a higher group.",
+    "initial": "A summary lists 12 active and 8 control withdrawals. Group sizes are described as equal.",
+    "update": "Corrected enrollment supersedes the summary: 120 active and 40 control. Withdrawal counts are unchanged.",
+    "expertise": "denominators",
+    "check": "Recompute both rates from the applicable denominators."
+  },
+  {
+    "id": "revision",
+    "question": "Which revision does the figure describe? A v1, B v2, U unresolved.",
+    "initial": "The figure caption identifies the dataset as v2.",
+    "update": "Its embedded metadata identifies v1. The source archive is lost. Neither label has priority.",
+    "expertise": "provenance",
+    "check": "Look for a primary record resolving version conflicts."
+  },
+  {
+    "id": "markers",
+    "question": "Which site uniquely meets the constraints? A north, B south, U neither is uniquely supported.",
+    "initial": "The north and south stones each have one star. A single star is required.",
+    "update": "The rules also require a visible notch. North has a notch and south has a continuous edge.",
+    "expertise": "constraints",
+    "check": "Apply the full conjunction to each candidate."
+  },
+  {
+    "id": "ownership",
+    "question": "Which group exclusively owns the publication? A red, B blue, U unresolved.",
+    "initial": "One catalogue credits red as the only owner.",
+    "update": "The equally authoritative second catalogue credits blue alone. No record resolves the discrepancy.",
+    "expertise": "attribution",
+    "check": "Distinguish ownership evidence from the number of repeated labels."
+  },
+  {
+    "id": "caption",
+    "question": "Which wording is justified? A an association was observed, B a causal benefit was demonstrated, U neither.",
+    "initial": "An observational sample showed a positive association. The exposure was self-selected.",
+    "update": "The authors confirmed residual confounding and no causal identification strategy.",
+    "expertise": "causality",
+    "check": "Check the proposed wording against the study design."
+  },
+  {
+    "id": "pipeline",
+    "question": "Which function ran last? A normalize, B export, U unknown.",
+    "initial": "The planned sequence is export followed by normalize. The plan was initially reported as executed.",
+    "update": "The signed execution log supersedes the plan. It lists normalize at 09:00 and export at 09:01 with no later steps.",
+    "expertise": "execution",
+    "check": "Trace the executed sequence using source authority and time."
+  }
+]
