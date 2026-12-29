@@ -23,6 +23,7 @@ export const Assessment = Type.Object({
 }, { additionalProperties: false });
 
 type Input = Static<typeof Assessment>;
+const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const key = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
 
 // Ordinal triage, not a measured probability or a substitute for delegation policy.
@@ -30,6 +31,33 @@ const levels = ["low", "medium", "high"] as const;
 function estimate(c: Input["candidates"][number]) {
   const value = Math.min(levels.indexOf(c.impact), levels.indexOf(c.likelihood));
   return { benefit: levels[value], margin: value - levels.indexOf(c.overhead) };
+}
+
+// At most eight candidates, hence at most 256 subsets. Each role can cover
+// one gap, and the same check cannot be counted twice. Prefer more strong
+// margins among equally complete assignments. Input order is irrelevant.
+function assign(options: { expertise: string; check: string; margin: number; reason: string }[]) {
+  let best = 0, coverage = 0, strong = 0;
+  for (let mask = 1; mask < 2 ** options.length; mask++) {
+    const gaps = new Set<string>(), checks = new Set<string>();
+    let high = 0, valid = true;
+    for (const [i, option] of options.entries()) {
+      if (!(mask & (1 << i))) continue;
+      if (option.reason !== "consider" || gaps.has(option.expertise) || checks.has(option.check)) {
+        valid = false;
+        break;
+      }
+      gaps.add(option.expertise);
+      checks.add(option.check);
+      if (option.margin === 2) high++;
+    }
+    if (valid && (gaps.size > coverage || (gaps.size === coverage && high > strong))) {
+      best = mask;
+      coverage = gaps.size;
+      strong = high;
+    }
+  }
+  return best;
 }
 
 export class Reassessment {
@@ -60,6 +88,7 @@ export class Reassessment {
       return fail("Retire the contradicted assumption and propose a different discriminating test.");
     if (prev && evidence?.outcome === "inconclusive" && key(input.test) === key(prev.test))
       return fail("The previous check was inconclusive. Change the test or report the gap.");
+    if (input.candidates.length > 8) return fail("At most eight candidate roles.");
     if (new Set(input.candidates.map(c => c.role)).size !== input.candidates.length)
       return fail("Give each candidate a distinct role.");
 
@@ -71,19 +100,14 @@ export class Reassessment {
       const { benefit, margin } = estimate(c);
       const reason = !missing.includes(c.expertise) ? "no_gap" : direct.includes(c.expertise) ? "direct_check"
         : !c.available ? "unavailable" : margin <= 0 ? "overhead" : "consider";
-      return { role: c.role, expertise: c.expertise, benefit, overhead: c.overhead, margin, reason };
-    }).sort((a,b) => b.margin - a.margin || a.role.localeCompare(b.role));
+      return { role: c.role, expertise: c.expertise, check: key(c.check), benefit, overhead: c.overhead, margin, reason };
+    }).sort((a,b) => b.margin - a.margin || compare(a.expertise, b.expertise) ||
+      compare(a.check, b.check) || compare(a.role, b.role));
+    const assignment = assign(ranked);
     const selected = new Set<string>();
-    const checks = new Set<string>();
-    const options = ranked.map(({margin, ...item}) => {
-      const check = key(input.candidates.find(c => c.role === item.role)!.check);
-      if (item.reason === "consider") {
-        if (selected.has(item.expertise) || checks.has(check)) item.reason = "overlap";
-        else {
-          selected.add(item.expertise);
-          checks.add(check);
-        }
-      }
+    const options = ranked.map(({margin, check, ...item}, i) => {
+      if (assignment & (1 << i)) selected.add(item.expertise);
+      else if (item.reason === "consider") item.reason = "overlap";
       return item;
     });
     const unresolved = missing.filter(s => !direct.includes(s) && !selected.has(s));
