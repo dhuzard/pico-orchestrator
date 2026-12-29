@@ -148,8 +148,10 @@ the unresolved gap. A model identifier alone cannot establish expertise.
   must exceed overhead. This conservative heuristic has no probability,
   monetary or measured accuracy interpretation.
 - Already covered expertise, direct checks, unavailable agents and redundant
-  checks are discounted. Larger ordinal margins rank first. Role names break
-  ties. The result gives reasons per role and changes in expertise coverage.
+  checks are discounted. Pico considers all eligible subsets (at most 256).
+  It maximizes distinct gaps covered by distinct checks, then prefers more
+  high-margin roles. Expertise and normalized check order precede role names
+  in ties. A role name can distinguish equivalent assignments only. The result gives reasons per role and changes in expertise coverage.
   Only the existing router and preflight authorize execution. Mandatory
   reviewers and integration checks remain mandatory.
 - Verified packet identity links trio findings or insufficient reviews to a
