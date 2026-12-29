@@ -174,7 +174,8 @@ def provenance(specialist):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     files = [Path(__file__), HERE / "cases.json", HERE / "key.json", HERE / "bridge.mjs",
              ROOT / "extensions/reassessment.ts", ROOT / "tools/investigate.py",
-             ROOT / "tools/claim_checks.py", ROOT / "tools/investigation_recovery.py"]
+             ROOT / "tools/claim_checks.py", ROOT / "tools/scientific_evidence.py",
+             ROOT / "tools/investigation_recovery.py"]
     manifest = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
     return dict(revision=revision, manifest=manifest, models=inv.identity("adaptive", manifest)[1],
                 contrast="specialist" if specialist else "feedback")

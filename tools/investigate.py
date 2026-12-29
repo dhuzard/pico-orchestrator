@@ -13,6 +13,8 @@ import time
 
 import audit_backends as cli
 import claim_checks
+import scientific_evidence as evidence
+from scientific_memory import memory
 from investigation_recovery import checkpoint, recover
 import pico_trio
 import provenance
@@ -185,7 +187,7 @@ def invoke(role, system, prompt, sessions):
 
 
 def investigate(question, sources, call, *, solo=False, journal=None, scope="run", quota_wait=0,
-                reserve=None, review=False, prior=()):
+                reserve=None, review=False, prior=(), origins=None):
     """Only original data enters round one. A new Codex context sees every counterargument."""
     start = time.monotonic()
     reserve = reserve or {}
@@ -232,15 +234,21 @@ def investigate(question, sources, call, *, solo=False, journal=None, scope="run
             expanded = {**sources, **{k: reserve[k][1] for k in requested}}
             repeated = investigate(question, expanded, call, journal=journal,
                                    scope=scope + "/expanded", quota_wait=quota_wait,
-                                   prior=sorted(r["objection"] for r in reports.values()))
+                                   origins=origins, prior=sorted(r["objection"] for r in reports.values()))
             repeated["initial"] = dict(ledger=ledger, packet=digest, reports=reports, calls=calls, requested=requested)
+            repeated["initial"]["graph"] = evidence.build(question, sources, dict(
+                repeated["initial"], status="open", claim_check={"status": "unchecked"}, differing_answers={}), origins)
             repeated["seconds"] = round(time.monotonic() - start, 3)
             return repeated
         if not failures and not solo and not contradicted:
             instruction = ("Adjudicate these anonymous reports against the original sources. "
                            "Test the strongest dissent, never vote. Explain any unresolved conflict in objection. "
+                           "Treat citations in the same source_family as potentially dependent. "
+                           "Different families do not prove independence. Check whether quotes actually support claims. "
                            "If the evidence cannot settle the disagreement, return insufficient.")
-            opinions = sorted([dict(r, observation=ledger[k]["verification"]) for k, r in reports.items()],
+            groups, _ = evidence.families(sources, origins or {}, (reports[r] for r in sorted(reports)))
+            opinions = sorted([dict(r, source_family=groups[r["source"]], observation=ledger[k]["verification"])
+                               for k, r in reports.items()],
                               key=lambda r: json.dumps(r, sort_keys=True))
             if prior:
                 instruction += " Address earlier objections in light of the new evidence."
@@ -264,10 +272,12 @@ def investigate(question, sources, call, *, solo=False, journal=None, scope="run
     # Report dissent explicitly. String differences are not semantic contradictions.
     alternatives = {k: r["answer"] for k, r in reports.items()
                     if final and k != "synthesis" and r["answer"] != final["answer"]}
-    return dict(status=status, claim_check=claim, packet=digest, ledger=ledger, reports=reports, calls=calls, failures=failures,
+    result = dict(status=status, claim_check=claim, packet=digest, ledger=ledger, reports=reports, calls=calls, failures=failures,
                 differing_answers=alternatives,
                 answer=final["answer"] if status == "proposed" else None,
                 seconds=round(time.monotonic()-start, 3))
+    result["graph"] = evidence.build(question, sources, result, origins, solo=solo)
+    return result
 
 
 def identity(question, manifest):
@@ -304,8 +314,26 @@ def main():
     parser.add_argument("--probe", action="store_true", help="Test actual access with one synthetic request per available provider")
     parser.add_argument("--compare", action="store_true", help="Run eight paired synthetic decisions (72 nominal calls plus retries)")
     parser.add_argument("--preview", action="store_true", help="Inspect the source manifest without contacting providers")
+    parser.add_argument("--origin", nargs=2, action="append", default=[], metavar=("SOURCE_ID", "STUDY"),
+                        help="Declare shared data lineage. Repeat for multiple origins")
+    history = parser.add_mutually_exclusive_group()
+    history.add_argument("--remember", action="store_true", help="Save a private scientific history entry")
+    history.add_argument("--recall", action="store_true", help="Read matching history offline")
+    history.add_argument("--forget-memory", action="store_true", help="Erase this checkout and question's history")
     args = parser.parse_args()
-    if os.getenv("PICO_PROVIDER_BUDGET_CONFIG") or os.getenv("PICO_AGGREGATE_BUDGET_LEDGER"):
+    if (args.probe or args.compare) and (args.remember or args.origin or args.recall or args.forget_memory):
+        parser.error("Scientific history and origins require a project investigation")
+    if args.preview and (args.remember or args.recall or args.forget_memory):
+        parser.error("Choose preview or a history action")
+    if (args.recall or args.forget_memory) and (args.run_id or args.quota_wait):
+        parser.error("Offline history does not use a provider checkpoint")
+    if args.forget_memory:
+        if not args.target or not args.question or args.source or args.reference or args.reserve or args.origin:
+            parser.error("For deletion supply only target, --question and --forget-memory")
+        print(json.dumps(memory(args.target, args.question, forget=True)))
+        return 0
+    if not (args.recall or args.preview) and (
+            os.getenv("PICO_PROVIDER_BUDGET_CONFIG") or os.getenv("PICO_AGGREGATE_BUDGET_LEDGER")):
         parser.error("Investigation requires unbudgeted subscription mode")
     os.environ["PICO_PROFILE"] = "trio"
     if not 0 <= args.quota_wait <= 3600:
@@ -335,15 +363,26 @@ def main():
             manifest[number]["label"] = label
             manifest[number]["reserve"] = True
         check_text(args.question)
-        result = dict(manifest=manifest, status="preview")
+        origins = evidence.origins_for(manifest, args.origin)
+        if args.recall:
+            recalled = memory(args.target, args.question, manifest, origins)
+            print(json.dumps(recalled, indent=2))
+            return 0 if recalled["status"] == "recalled" else 2
+        result = dict(manifest=manifest, status="preview", origins=origins)
         if not args.preview:
             sessions, failures = prepare()
             if failures:
                 result.update(status="blocked", failures=failures)
             else:
-                with checkpoint(args.run_id, identity(args.question, manifest)) as journal:
+                with checkpoint(args.run_id, identity(args.question, [manifest, origins])) as journal:
                     result.update(investigate(args.question, sources, lambda *a: invoke(*a, sessions),
-                                              journal=journal, quota_wait=args.quota_wait, reserve=reserve))
+                                              journal=journal, quota_wait=args.quota_wait, reserve=reserve,
+                                              origins=origins))
+                result["models"] = {role: profile["model"] for role, profile in
+                                    routing_engine.load_policy_assets(pico_trio.ROOT).policy["trio"].items()
+                                    if role in ROLES}
+                if args.remember and result["status"] != "blocked":
+                    result["memory"] = memory(args.target, args.question, manifest, origins, save=result)
     if args.run_id:
         result["run_id"] = args.run_id
     if not args.probe and result["status"] in ("blocked", "incomplete"):

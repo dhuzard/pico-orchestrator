@@ -81,3 +81,79 @@ two simple durations (ms, s, min) or lengths (mm, cm, m). Ambiguous inputs
 within this grammar stay unresolved. Other tasks return `unchecked` and
 can still produce a proposal. Neither a verified calculation nor a correct
 quotation establishes the validity of the underlying data or a causal claim.
+
+## Claim graph and source independence
+
+Each completed investigation emits a version 1 `graph` alongside the existing
+decision. Start at `graph.target` if present. This identifies the adjudicated
+claim even if it was rejected. Only the top-level `answer` represents an
+accepted proposal. A blocked or open result never becomes an answer through
+the graph.
+
+- Claim IDs hash the exact question and answer. Paraphrases remain separate.
+  A report represents one claim, which can contain multiple sentences.
+- Each edge has `start`, `relation` and `end` node IDs. Follow a report's
+  `proposes` or `withholds` edge to a claim and its `cites` edge to an excerpt.
+  The excerpt's `from` edge names a manifest source. Slice the committed UTF-8
+  text by zero-based Python character offset and length, then compare the
+  SHA-256 of that excerpt. The first occurrence is recorded. Matching quotes
+  do not prove entailment.
+- Objections challenge claims. Suggested tests remain proposals. The final
+  calculation records operands and links to the sources it used. Individual
+  answers also receive the supported arithmetic checks, including dissent.
+  A reserve expansion has an additional `initial.graph`.
+- Only supported first-pass reports with verified occurrence counts contribute
+  to a claim's cited families. Synthesis contributes no extra corroboration.
+  The synthesizer receives anonymous family IDs. First-pass prompts receive
+  neither other answers nor family annotations. No origin labels go to models.
+- Same normalized content, shared cited passages and common declared origins
+  connect records transitively. Case and punctuation matter. A generic excerpt
+  can overgroup sources. Reworded copies may go undetected. Distinct filenames,
+  authors or models cannot establish independent samples.
+
+Use `--preview` first to inspect source IDs. Assign an origin to each underlying
+dataset or cohort. Use the same short case-sensitive label for all reports on
+one cohort. Repeat `--origin` for pooled data. Omit unknown origins.
+
+```bash
+pico investigate . --question "Which group had a higher rate?" \
+  --source trial.txt --source followup.txt --origin S1 cohort7 --origin S2 cohort7 --preview
+```
+
+The graph distinguishes `blocked`, `citation_failed`, `unresolved`,
+`calculation_verified`, `calculation_contradicted`, `divergent_answers`,
+`multiple_declared_origins` and `provisional`. The latter two describe
+reported support only. Missing lineage is explicit on each claim. Inspect
+`dissent` even for a verified calculation. No classification estimates a
+probability of truth. Use a fresh checkpoint ID when moving to this protocol.
+
+## Scientific memory
+
+Saving is opt-in. Replace `--preview` above with `--remember` for a live
+investigation. This uses the normal provider calls. The following actions
+run offline, without calls or login checks.
+
+```bash
+pico investigate . --question "Which group had a higher rate?" \
+  --source trial.txt --source followup.txt --origin S1 cohort7 --origin S2 cohort7 --recall
+pico investigate . --question "Which group had a higher rate?" --forget-memory
+```
+
+Recall uses the resolved checkout path and exact question. Repeat the source
+selection and origin declarations. The current manifest must match, including
+commit IDs, paths, reserve labels and reference repositories. Even unrelated
+commits can invalidate recall. Missing or stale history returns exit 2 without
+prior conclusions. Matching records are chronological. Compare targets and
+inspect previous objections and tests when `review_needed` is true. Its
+absence never certifies a conclusion. Recalled material is untrusted history
+and never enters a model prompt automatically.
+
+Pico keeps the latest 16 records per checkout and question, skipping consecutive
+identical records and blocked runs. The private state directory contains
+`scientific-memory/<digest>/history.json`. This includes the manifest,
+configured model names, claims, objections, proposed tests and calculation
+traces. Raw source and quote fields are omitted, but generated text can repeat
+sensitive material. Storage is local plaintext. A checksum detects accidental
+changes and does not authenticate the writer. Forgetting removes the history
+for that question, including stale records. Provider checkpoints, output files
+and backups have separate lifetimes.
