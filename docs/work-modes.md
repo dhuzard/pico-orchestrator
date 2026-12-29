@@ -148,8 +148,10 @@ the unresolved gap. A model identifier alone cannot establish expertise.
   must exceed overhead. This conservative heuristic has no probability,
   monetary or measured accuracy interpretation.
 - Already covered expertise, direct checks, unavailable agents and redundant
-  checks are discounted. Larger ordinal margins rank first. Role names break
-  ties. The result gives reasons per role and changes in expertise coverage.
+  checks are discounted. Pico considers all eligible subsets (at most 256).
+  It maximizes distinct gaps covered by distinct checks, then prefers more
+  high-margin roles. Expertise and normalized check order precede role names
+  in ties. A role name can distinguish equivalent assignments only. The result gives reasons per role and changes in expertise coverage.
   Only the existing router and preflight authorize execution. Mandatory
   reviewers and integration checks remain mandatory.
 - Verified packet identity links trio findings or insufficient reviews to a
@@ -166,3 +168,15 @@ the unresolved gap. A model identifier alone cannot establish expertise.
   reconstruct it from verified evidence at revision zero. Tool calls can
   appear in Pi session history. Use short non-sensitive references and
   observations, never raw records or private reasoning.
+
+### How the starter interprets deliverables
+
+The starter looks for action and artifact pairs within English and French
+clauses. Editing a workflow file calls for engineering checks. Editing a guide
+about that workflow calls for editorial checks. Asking for both combines the
+responsibilities. A test plan can be written and critiqued without authorizing
+a code change. The existing preset controls project style independently.
+
+These are bounded language heuristics. Scope, negation, unusual vocabulary
+and long mixed objectives can still be misread. The lead checks the plan
+against the full request. Only existing lifecycle controls govern execution.
