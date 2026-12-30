@@ -11,6 +11,7 @@ Use it when you want to work inside an existing repository with Pi, but want a
 more structured agentic workflow than a single ad-hoc chat.
 
 For an evidence question, use [independent trio investigation](docs/independent-investigation.md).
+Add [`--discovery`](docs/independent-investigation.md#blind-discovery-contract) for blind extraction, rival hypotheses and reproducible checks with an auditable retry budget.
 Run `pico investigate . --source notes.md --question "What would disprove this?" --preview`
 to inspect the committed sources before sharing them with all three providers.
 The separate decision pilot compares Codex alone with the trio.

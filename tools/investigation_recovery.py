@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -82,37 +83,82 @@ class Journal:
             self.write()
 
 
-def recover(call, role, system, prompt, validate, *, step, journal, quota_wait, sleep=time.sleep):
+def recover(call, role, system, prompt, validate, *, step, journal, quota_wait, sleep=time.sleep, attempt_log=None):
     """Retry only transient errors. Commit validated responses before siblings finish."""
-    key = digest([role, system, prompt])
+    # Discovery reserves each attempt durably *before* dispatch. Even a process
+    # death without a response spends a slot. Other protocols retain their
+    # original per-invocation retry window and checkpoint format.
+    tracked = attempt_log is not None
+    key = digest(["discovery-v1", role, system, prompt] if tracked else [role, system, prompt])
     record = journal.state["steps"].get(step, {}) if journal else {}
     if record and record.get("key") != key:
         raise ValueError("Checkpoint step mismatch")
+    attempts = record.get("attempts", 0)
+    if tracked:
+        history = record.get("history", [])
+        if type(attempts) is not int or not 0 <= attempts <= 3 or not isinstance(history, list) or len(history) != attempts:
+            raise ValueError("Invalid discovery attempt count")
+        for i, item in enumerate(history, 1):
+            if (not isinstance(item, dict) or item.get("number") != i or
+                    item.get("status") not in ("started", "waiting", "blocked", "done") or
+                    (i < attempts and item["status"] == "done")):
+                raise ValueError("Invalid discovery attempt history")
+        attempt_log.extend(history)
+        done = record.get("status") == "done"
+        if (record and (not history or history[-1]["status"] != record.get("status"))) or (
+                done != ("answer" in record) or done != ("metrics" in record)) or (
+                done and (not isinstance(record["metrics"], dict) or record["metrics"].get("attempts") != attempts
+                          or record.get("answer_digest") != digest(record["answer"]))):
+            raise ValueError("Invalid discovery response history")
+        if record.get("status") == "waiting":
+            deadline = record.get("retry_at")
+            if not isinstance(deadline, (float, int)) or not math.isfinite(deadline):
+                raise ValueError("Invalid retry deadline")
+            delay = deadline - time.time()
+            limit = quota_wait if record.get("failure") == "AUDIT_QUOTA_EXHAUSTED" else 4
+            if delay > limit:
+                raise cli.Failed("DISCOVERY_RETRY_PENDING", "Wait for the recorded retry deadline")
+            if delay > 0:
+                sleep(delay)
     if "answer" in record:
         return validate(record["answer"]), dict(record["metrics"], reused=True)
-    attempts = record.get("attempts", 0)
-    for retry in range(3):
-        attempts += 1
+
+    def save(status, **fields):
+        data = dict(key=key, attempts=attempts, status=status, **fields)
+        if tracked:
+            if "answer" in fields:
+                data["answer_digest"] = digest(fields["answer"])
+            entry = dict(number=attempts, status=status)
+            if "failure" in fields:
+                entry["failure"] = fields["failure"]
+            attempt_log[attempts-1:] = [entry]
+            # Journal writes for other roles can race. Never mutate a saved list.
+            data["history"] = list(attempt_log)
         if journal:
-            journal.save(step, dict(key=key, attempts=attempts, status="started"))
+            journal.save(step, data)
+
+    remaining = 3 - attempts if tracked else 3
+    if remaining == 0:
+        raise cli.Failed("DISCOVERY_ATTEMPTS_EXHAUSTED", "No remaining attempts for this step")
+    for retry in range(remaining):
+        attempts += 1
+        save("started")
         try:
             answer, metrics = call(role, system, prompt)
             answer = validate(answer)
         except (cli.Failed, ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
             code = getattr(exc, "code", type(exc).__name__)
             delay = 0
-            if retry < 2 and code in ("AUDIT_TIMEOUT", "TimeoutError", "ConnectionError"):
+            if retry + 1 < remaining and code in ("AUDIT_TIMEOUT", "TimeoutError", "ConnectionError"):
                 delay = 2 ** (retry + 1)
-            elif retry == 0 and code == "AUDIT_QUOTA_EXHAUSTED":
+            elif (attempts == 1 if tracked else retry == 0) and code == "AUDIT_QUOTA_EXHAUSTED":
                 delay = quota_wait
-            if journal:
-                journal.save(step, dict(key=key, attempts=attempts, status="waiting" if delay else "blocked",
-                                        failure=code, retry_at=time.time()+delay if delay else None))
+            save("waiting" if delay else "blocked", failure=code,
+                 retry_at=time.time()+delay if delay else None)
             if not delay:
                 raise
             sleep(delay)
         else:
             metrics = dict(metrics, attempts=attempts, reused=False)
-            if journal:
-                journal.save(step, dict(key=key, attempts=attempts, answer=answer, metrics=metrics, status="done"))
+            save("done", answer=answer, metrics=metrics)
             return answer, metrics

@@ -157,3 +157,64 @@ sensitive material. Storage is local plaintext. A checksum detects accidental
 changes and does not authenticate the writer. Forgetting removes the history
 for that question, including stale records. Provider checkpoints, output files
 and backups have separate lifetimes.
+
+## Blind discovery contract
+
+Opt into a method-specific trio with `--discovery`. Preview is offline and
+checks the 32 KiB JSON limit on both the initial packet and the largest
+possible reserve expansion. Remove `--preview` only for an authorized live
+investigation. This uses the same pinned providers and decision gates.
+
+```bash
+pico investigate . --discovery --source notes.md --reserve controls controls.md \
+  --question "Which observation could distinguish the explanations?" --preview
+```
+
+| Stage | Visible to the call | Withheld by Pico |
+| --- | --- | --- |
+| First three investigators | Common instructions, method, question, numbered source text, reserve IDs and labels | Peer answers, drafts, saved history, origin labels, scoring data, reserve text |
+| Optional second trio | Same question and method, original sources plus union of requested records | First-round reports, unused reserves, peer results and scores |
+| Synthesis | Last packet, sorted reports with citation checks and anonymous family IDs, earlier objections after expansion | Role labels, call metrics, saved history and scoring keys |
+
+Gemini extracts direct observations. Claude proposes a rival and a separating
+observation. Codex specifies a reproducible check and predicted result. Each
+returns the existing eight fields `answer`, `source`, `quote`, `occurrences`,
+`objection`, `test`, `request` and `status`. A proposed check is not execution.
+Pico validates and copies responses before sharing. An unavailable or failed
+peer blocks synthesis and preserves valid reports. Citation failures,
+unresolved evidence and arithmetic contradictions retain the usual gates.
+
+The blind request is a sorted JSON object with exactly `question`, `sources`
+and `available`. The SHA-256 of its UTF-8 bytes is `packet`. The Python
+entry point rejects solo, candidate review and externally supplied prior
+opinions in discovery mode. Keep answers and sensitive hints out of the
+approved question, source text and reserve labels. Structural isolation
+cannot detect self-identification in free text or control what a backend
+or a custom callback does outside the harness. Synthesis shares the Codex
+model family with the checking role.
+
+### Audit and recovery
+
+The `discovery` object records methods, limits, failures, attempts and a
+per-role `first_pass` map of validated report digests. Before expansion or
+synthesis, Pico commits to `version`, `packet`, `methods` and `first_pass`
+together in `first_pass_sha256`. Both report and aggregate digests use
+SHA-256 of Python `json.dumps(value, sort_keys=True).encode()`. Preview
+has no commitment. A partial commitment covers only valid replies. An
+expansion retains a separate `initial.discovery`. Digests detect content
+changes and do not authenticate the provider.
+
+- The run has at most four logical calls, or seven with reserve expansion.
+  The final logical count includes the initial round. The per-step attempts
+  are local to each round. Cached logical calls do not spend new attempts.
+- Discovery permits three attempts per step including the first, at most
+  12 or 21 starts respectively. With `--run-id`, interrupted starts consume
+  slots and outstanding retry deadlines survive restarts. A new run ID has
+  a separate budget. Keep the same inputs, mode and ID when resuming.
+- `--remember` retains discovery metadata with the existing private history.
+  Use `--recall` separately. No memory lookup occurs during discovery.
+
+Run the offline contract checks with
+`python -m pytest -q tests/test_blind_discovery.py tests/test_discovery_recovery.py`.
+They inspect simulated callback inputs and checkpoint behavior. They cannot
+measure scientific accuracy or establish statistical independence.

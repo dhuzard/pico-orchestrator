@@ -102,3 +102,14 @@ runs separately for selection bias. Estimates give each case equal weight
 and show gains and losses separately. The public pilot always holds policy
 fixed, even with repeated positive results. No dispatch weights are learned
 from these eight cases.
+
+## Visibility audit
+
+The original feedback contrast intentionally shows advice to investigators
+in both arms. The shared update includes a prior draft in its question.
+Only the specialist contrast withholds advice until synthesis. Each result
+labels its `first_pass_context`. The `packet` hash identifies the common
+evidence payload. Each successful call also carries a `dispatch_digest` of
+the role, system instruction and actual prompt passed to the benchmark
+callback after adding context. Neither proves what a remote backend saw.
+These existing controls do not enable the separate discovery protocol.
