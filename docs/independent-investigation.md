@@ -218,3 +218,59 @@ Run the offline contract checks with
 `python -m pytest -q tests/test_blind_discovery.py tests/test_discovery_recovery.py`.
 They inspect simulated callback inputs and checkpoint behavior. They cannot
 measure scientific accuracy or establish statistical independence.
+
+## Scientific challenge and adjudication
+
+Use `--discovery --red-team` to challenge the synthesis before returning
+its answer. Preview checks the packet and limits offline.
+
+```bash
+pico investigate . --discovery --red-team --source notes.md \
+  --question "Do these reports describe independent cohorts?" --preview
+```
+
+With a live run, only a proposed answer triggers one additional Claude
+step. The first-pass investigators remain blind. A fresh call sees the
+question, released sources, anonymous source families, the proposed answer
+and alternative arguments. The challenger uses the same pinned model as
+one investigator. It contributes no extra independent evidence. Previously
+withheld and contradicted decisions stay withheld without another call.
+
+Pico treats the synthesized answer as the target claim. The challenger
+selects the most consequential concern within it and supplies a source
+ID, exact quote, objection, falsifier, counterfactual, negative control,
+category and materiality. Categories cover shared data, confounding,
+selective reporting, invalid inference, arithmetic and other concerns.
+These fields describe one challenge. They do not prove that the challenger
+found every defect. Suggested checks never execute code.
+
+| Observation | Outcome |
+| --- | --- |
+| Missing reviewer response, malformed fields or unverifiable excerpt | Block and withhold the answer |
+| Material challenge without a decisive check | Leave the question open and withhold the answer |
+| Advisory concern | Retain the proposal and record the objection |
+| Explicit alternative winner ruled out by the existing exact comparison | Retain the proposal and link the calculation |
+
+For example, if the verified rates are A = 12/120 and B = 8/40, an
+arithmetic objection of exactly `winner=A` or `winner=tie` conflicts with
+the computed winner B. Only these incompatible alternatives on the supplied
+values can be refuted by calculation. A material concern about duplicate
+participants stays open even when the arithmetic is correct. A verified
+quote establishes text presence only. Category, materiality and the
+scientific relevance of the proposed controls remain model judgments.
+
+Inspect `challenge` and the graph's `challenge`, `span-challenge` and
+`resolution` nodes. An open result retains the original claim and minority
+reports for inspection. Use the top-level `status` and `answer` for the
+decision. The graph and discovery metadata survive opt-in scientific
+memory. As elsewhere, generated text may contain sensitive details.
+
+The red-team option raises the maximum to five logical steps, or eight
+with reserve expansion. At three starts per step the respective ceilings
+are 15 and 24. Use a fresh checkpoint ID when changing modes. Repeating
+the same invocation with its ID retries a failed challenge within the
+remaining budget and reuses validated discovery responses.
+
+Run the scripted checks with
+`python -m pytest -q tests/test_scientific_challenge.py tests/test_challenge_recovery.py`.
+They exercise the decision rules. They do not estimate live error rates.
