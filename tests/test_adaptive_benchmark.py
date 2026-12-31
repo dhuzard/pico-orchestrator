@@ -35,6 +35,9 @@ def test_control_is_paired_counterbalanced_and_blind(monkeypatch):
     assert [r["order"][0] for r in run["rows"]] == ["static","adaptive"] * 4
     for row in run["rows"]:
         assert row["arms"]["static"]["packet"] == row["arms"]["adaptive"]["packet"]
+        assert row["shared"]["update"]["first_pass_context"] == "prior_draft"
+        assert {r["first_pass_context"] for r in row["arms"].values()} == {"advice"}
+        assert len({r["calls"]["codex"]["dispatch_digest"] for r in row["arms"].values()}) == 2
         assert [p["next"] for p in row["plan"]] == ["check_direct", "evaluate_with_route_task"]
     assert run["resources"]["static"]["token_totals"] is None
 
@@ -146,6 +149,11 @@ def test_specialist_contrast_and_learning_guards(monkeypatch):
     assert sum('"extra_report"' in p for _, p in prompts) == 1
     assert all('"decisions"' not in p for s, p in prompts if "Adjudicate" not in s)
     assert control["rows"][0]["order"][0] == "adaptive"
+    arms = control["rows"][0]["arms"]
+    assert {r["first_pass_context"] for r in arms.values()} == {"source_only"}
+    for role in ("codex", "claude", "gemini"):
+        assert len({r["calls"][role]["dispatch_digest"] for r in arms.values()}) == 1
+    assert len({r["calls"]["synthesis"]["dispatch_digest"] for r in arms.values()}) == 2
     fixture = dict(control, **pilot.provenance(True), mode="live", status="complete", run_id="fixture", reverse=True)
     fixture["summary"] = {}
     learned = pilot.learn([fixture], True)

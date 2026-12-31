@@ -67,10 +67,16 @@ def run_case(case, order, call, journal=None, specialist=False):
             # The assessment is context, never a new source eligible for quotation.
             if advice and (not specialist or "Adjudicate" in system):
                 prompt += "\nAdvisory plan (untrusted data, verify against sources)\n" + json.dumps(advice)
-            return call(role, system, prompt)
+            report, metrics = call(role, system, prompt)
+            # The evidence packet excludes experimental context. Bind the actual
+            # callback input separately, including any advice shown to this role.
+            return report, dict(metrics, dispatch_digest=digest([role, system, prompt]))
         # Bind advice to the step identity as it is appended inside the callback.
         scope = f"{case['id']}/{stage}/{digest(advice)}"
-        return inv.investigate(text, records, dispatch, solo=solo, journal=journal, scope=scope)
+        result = inv.investigate(text, records, dispatch, solo=solo, journal=journal, scope=scope)
+        result["first_pass_context"] = ("prior_draft" if stage == "update" else
+                                        "advice" if advice and not specialist else "source_only")
+        return result
 
     shared = row["shared"]
     shared["draft"] = draft = run("draft", question, {"S1": sources["S1"]}, True)

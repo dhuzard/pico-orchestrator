@@ -54,6 +54,9 @@ def memory(target, question, manifest=None, origins=None, *, save=None, forget=F
             raise ValueError("Cannot remember an incomplete investigation")
         record = dict(binding=binding, manifest=manifest, origins=origins, decision=save["status"],
                       models=save.get("models", {}), graph=save["graph"], initial_graph=save.get("initial", {}).get("graph"))
+        if "discovery" in save:
+            record["discovery"] = save["discovery"]
+            record["initial_discovery"] = save.get("initial", {}).get("discovery")
         identity = digest(record)
         if rows and rows[-1]["id"] == identity:
             return dict(status="unchanged", id=identity)

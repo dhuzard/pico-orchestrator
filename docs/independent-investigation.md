@@ -157,3 +157,120 @@ sensitive material. Storage is local plaintext. A checksum detects accidental
 changes and does not authenticate the writer. Forgetting removes the history
 for that question, including stale records. Provider checkpoints, output files
 and backups have separate lifetimes.
+
+## Blind discovery contract
+
+Opt into a method-specific trio with `--discovery`. Preview is offline and
+checks the 32 KiB JSON limit on both the initial packet and the largest
+possible reserve expansion. Remove `--preview` only for an authorized live
+investigation. This uses the same pinned providers and decision gates.
+
+```bash
+pico investigate . --discovery --source notes.md --reserve controls controls.md \
+  --question "Which observation could distinguish the explanations?" --preview
+```
+
+| Stage | Visible to the call | Withheld by Pico |
+| --- | --- | --- |
+| First three investigators | Common instructions, method, question, numbered source text, reserve IDs and labels | Peer answers, drafts, saved history, origin labels, scoring data, reserve text |
+| Optional second trio | Same question and method, original sources plus union of requested records | First-round reports, unused reserves, peer results and scores |
+| Synthesis | Last packet, sorted reports with citation checks and anonymous family IDs, earlier objections after expansion | Role labels, call metrics, saved history and scoring keys |
+
+Gemini extracts direct observations. Claude proposes a rival and a separating
+observation. Codex specifies a reproducible check and predicted result. Each
+returns the existing eight fields `answer`, `source`, `quote`, `occurrences`,
+`objection`, `test`, `request` and `status`. A proposed check is not execution.
+Pico validates and copies responses before sharing. An unavailable or failed
+peer blocks synthesis and preserves valid reports. Citation failures,
+unresolved evidence and arithmetic contradictions retain the usual gates.
+
+The blind request is a sorted JSON object with exactly `question`, `sources`
+and `available`. The SHA-256 of its UTF-8 bytes is `packet`. The Python
+entry point rejects solo, candidate review and externally supplied prior
+opinions in discovery mode. Keep answers and sensitive hints out of the
+approved question, source text and reserve labels. Structural isolation
+cannot detect self-identification in free text or control what a backend
+or a custom callback does outside the harness. Synthesis shares the Codex
+model family with the checking role.
+
+### Audit and recovery
+
+The `discovery` object records methods, limits, failures, attempts and a
+per-role `first_pass` map of validated report digests. Before expansion or
+synthesis, Pico commits to `version`, `packet`, `methods` and `first_pass`
+together in `first_pass_sha256`. Both report and aggregate digests use
+SHA-256 of Python `json.dumps(value, sort_keys=True).encode()`. Preview
+has no commitment. A partial commitment covers only valid replies. An
+expansion retains a separate `initial.discovery`. Digests detect content
+changes and do not authenticate the provider.
+
+- The run has at most four logical calls, or seven with reserve expansion.
+  The final logical count includes the initial round. The per-step attempts
+  are local to each round. Cached logical calls do not spend new attempts.
+- Discovery permits three attempts per step including the first, at most
+  12 or 21 starts respectively. With `--run-id`, interrupted starts consume
+  slots and outstanding retry deadlines survive restarts. A new run ID has
+  a separate budget. Keep the same inputs, mode and ID when resuming.
+- `--remember` retains discovery metadata with the existing private history.
+  Use `--recall` separately. No memory lookup occurs during discovery.
+
+Run the offline contract checks with
+`python -m pytest -q tests/test_blind_discovery.py tests/test_discovery_recovery.py`.
+They inspect simulated callback inputs and checkpoint behavior. They cannot
+measure scientific accuracy or establish statistical independence.
+
+## Scientific challenge and adjudication
+
+Use `--discovery --red-team` to challenge the synthesis before returning
+its answer. Preview checks the packet and limits offline.
+
+```bash
+pico investigate . --discovery --red-team --source notes.md \
+  --question "Do these reports describe independent cohorts?" --preview
+```
+
+With a live run, only a proposed answer triggers one additional Claude
+step. The first-pass investigators remain blind. A fresh call sees the
+question, released sources, anonymous source families, the proposed answer
+and alternative arguments. The challenger uses the same pinned model as
+one investigator. It contributes no extra independent evidence. Previously
+withheld and contradicted decisions stay withheld without another call.
+
+Pico treats the synthesized answer as the target claim. The challenger
+selects the most consequential concern within it and supplies a source
+ID, exact quote, objection, falsifier, counterfactual, negative control,
+category and materiality. Categories cover shared data, confounding,
+selective reporting, invalid inference, arithmetic and other concerns.
+These fields describe one challenge. They do not prove that the challenger
+found every defect. Suggested checks never execute code.
+
+| Observation | Outcome |
+| --- | --- |
+| Missing reviewer response, malformed fields or unverifiable excerpt | Block and withhold the answer |
+| Material challenge without a decisive check | Leave the question open and withhold the answer |
+| Advisory concern | Retain the proposal and record the objection |
+| Explicit alternative winner ruled out by the existing exact comparison | Retain the proposal and link the calculation |
+
+For example, if the verified rates are A = 12/120 and B = 8/40, an
+arithmetic objection of exactly `winner=A` or `winner=tie` conflicts with
+the computed winner B. Only these incompatible alternatives on the supplied
+values can be refuted by calculation. A material concern about duplicate
+participants stays open even when the arithmetic is correct. A verified
+quote establishes text presence only. Category, materiality and the
+scientific relevance of the proposed controls remain model judgments.
+
+Inspect `challenge` and the graph's `challenge`, `span-challenge` and
+`resolution` nodes. An open result retains the original claim and minority
+reports for inspection. Use the top-level `status` and `answer` for the
+decision. The graph and discovery metadata survive opt-in scientific
+memory. As elsewhere, generated text may contain sensitive details.
+
+The red-team option raises the maximum to five logical steps, or eight
+with reserve expansion. At three starts per step the respective ceilings
+are 15 and 24. Use a fresh checkpoint ID when changing modes. Repeating
+the same invocation with its ID retries a failed challenge within the
+remaining budget and reuses validated discovery responses.
+
+Run the scripted checks with
+`python -m pytest -q tests/test_scientific_challenge.py tests/test_challenge_recovery.py`.
+They exercise the decision rules. They do not estimate live error rates.
