@@ -18,14 +18,16 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
-def private_directory(run_id):
+def private_directory(run_id, *, namespace="investigations"):
+    if namespace not in ("investigations", "scientific-memory"):
+        raise ValueError("Invalid state namespace")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", run_id):
         raise ValueError("Invalid run ID")
     default = Path(os.getenv("XDG_STATE_HOME", "~/.local/state")).expanduser() / "pi-coding-orchestrator"
     root = Path(os.getenv(provenance.STATE_ENV, default)).expanduser()
     if not root.is_absolute():
         raise ValueError("An absolute state directory is required")
-    for name in ("investigations", run_id):
+    for name in (namespace, run_id):
         root = root / name
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         stat = root.lstat()

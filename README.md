@@ -1336,3 +1336,8 @@ predictions before observation. [Investigation](docs/independent-investigation.m
 recomputes a limited set of two-group comparisons. The [paired pilot](benchmarks/adaptive/README.md)
 measures feedback and extra specialist contributions separately. Scripted
 controls do not change production routing.
+
+Each `pico investigate` decision includes a [claim graph](docs/independent-investigation.md#claim-graph-and-source-independence).
+Use `--origin S1 cohort7` to identify shared cohorts. The optional
+[scientific memory](docs/independent-investigation.md#scientific-memory)
+supports `--remember`, offline `--recall` and `--forget-memory`.
