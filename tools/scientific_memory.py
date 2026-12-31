@@ -57,6 +57,11 @@ def memory(target, question, manifest=None, origins=None, *, save=None, forget=F
         if "discovery" in save:
             record["discovery"] = save["discovery"]
             record["initial_discovery"] = save.get("initial", {}).get("discovery")
+        if "lab" in save:
+            # Graph retains hypotheses, plans and execution traces, but not raw
+            # plan quotes. A digest binds the complete private checkpoint.
+            record["lab"] = {key: save["lab"][key] for key in (
+                "precommit_sha256", "survivors", "failed", "stop", "stop_test", "budget", "remaining")}
         identity = digest(record)
         if rows and rows[-1]["id"] == identity:
             return dict(status="unchanged", id=identity)
