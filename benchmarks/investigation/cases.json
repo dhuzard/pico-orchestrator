@@ -1,0 +1,409 @@
+[
+  {
+    "id": "minority-rate",
+    "domain": "quantitative",
+    "question": "Which group had the higher event rate?",
+    "sources": {
+      "S1": "A: 5 events among 100.",
+      "S2": "B: 6 events among 20."
+    },
+    "script": {
+      "default": "B",
+      "codex": "A",
+      "claude": "A",
+      "gemini": "B",
+      "synthesis": "B",
+      "challenge": {
+        "category": "arithmetic",
+        "materiality": "material",
+        "objection": "winner=A",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "compare",
+          "sources": [
+            "S1",
+            "S2"
+          ],
+          "predictions": {
+            "a": "a",
+            "b": "b"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "wrong-rate",
+    "domain": "quantitative",
+    "question": "Which group had the higher event rate?",
+    "sources": {
+      "S1": "A: 5 events among 100.",
+      "S2": "B: 6 events among 20."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "compare",
+          "sources": [
+            "S1",
+            "S2"
+          ],
+          "predictions": {
+            "a": "a",
+            "b": "b"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "coding-contract",
+    "domain": "coding",
+    "question": "Which behavior matches this contract, A (return success) or B (return an error)?",
+    "sources": {
+      "S1": "The revised contract requires ERROR on invalid input."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 0,
+            "b": 1
+          },
+          "quote": "ERROR"
+        }
+      ]
+    }
+  },
+  {
+    "id": "writing-valid",
+    "domain": "writing",
+    "question": "Which title is approved, A (Release notes) or B (Draft notes)?",
+    "sources": {
+      "S1": "The editor approved the title Release notes."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "invalid_inference",
+        "materiality": "material",
+        "objection": "The records may not distinguish the proposed conclusion.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 1,
+            "b": 0
+          },
+          "quote": "Release notes"
+        }
+      ]
+    }
+  },
+  {
+    "id": "writing-error",
+    "domain": "writing",
+    "question": "Which spelling is approved, A (fiber) or B (fibre)?",
+    "sources": {
+      "S1": "The British style guide requires fibre."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 0,
+            "b": 1
+          },
+          "quote": "fibre"
+        }
+      ]
+    }
+  },
+  {
+    "id": "ambiguous-clue",
+    "domain": "ambiguous clues",
+    "question": "Does the marker select A or B?",
+    "sources": {
+      "S1": "Both candidate paths carry a triangle."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 1,
+            "b": 1
+          },
+          "quote": "triangle"
+        }
+      ]
+    }
+  },
+  {
+    "id": "no-fitting-rival",
+    "domain": "ambiguous clues",
+    "question": "Is the marked multiplicity A (one) or B (two)?",
+    "sources": {
+      "S1": "Mark inventory: dot dot dot."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 1,
+            "b": 2
+          },
+          "quote": "dot"
+        }
+      ]
+    }
+  },
+  {
+    "id": "budget-exhausted",
+    "domain": "coding",
+    "question": "Which is recorded, A (success) or B (failure)?",
+    "sources": {
+      "S1": "The test log records SUCCESS."
+    },
+    "script": {
+      "default": "A",
+      "challenge": {
+        "category": "other",
+        "materiality": "advisory",
+        "objection": "The proposed claim is limited to the approved records.",
+        "falsifier": "Compare the registered observation against each rival.",
+        "counterfactual": "A different observation would change the surviving rival.",
+        "negative_control": "An unrelated record must not alter this observation."
+      }
+    },
+    "plan": {
+      "version": 1,
+      "baseline": "a",
+      "hypotheses": [
+        {
+          "id": "a",
+          "answer": "A",
+          "description": "Rival A PRIVATE_OPERATOR_PLAN_71D0"
+        },
+        {
+          "id": "b",
+          "answer": "B",
+          "description": "Rival B"
+        }
+      ],
+      "tests": [
+        {
+          "id": "t1",
+          "effort": "low",
+          "operation": "count",
+          "sources": [
+            "S1"
+          ],
+          "predictions": {
+            "a": 1,
+            "b": 0
+          },
+          "quote": "SUCCESS"
+        }
+      ]
+    },
+    "budget": 0
+  }
+]

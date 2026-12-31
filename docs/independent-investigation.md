@@ -382,3 +382,9 @@ source bytes before authoring the plan: this is a pre-dispatch commitment, not
 evidence of prospective human preregistration or a genuinely blind experiment.
 The plan and checkpoint, including hypothesis text and quotes, are sensitive
 local plaintext.
+For matched offline gate controls across all four modes see
+[the integrated investigation benchmark](../benchmarks/investigation/README.md).
+The laboratory can reduce wrong definitive proposals by withholding them, but
+can also suppress correct proposals. A surviving rival is not automatically
+promoted, and the red-team gate cannot be bypassed. Calibrating that trade-off
+requires independently reviewed held-out cases and later authorized live tests.
