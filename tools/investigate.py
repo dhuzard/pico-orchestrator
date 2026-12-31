@@ -15,6 +15,7 @@ import audit_backends as cli
 import claim_checks
 import scientific_challenge as challenge
 import scientific_evidence as evidence
+import scientific_lab as laboratory
 from scientific_memory import memory
 from investigation_recovery import checkpoint, digest as content_digest, recover
 import pico_trio
@@ -253,10 +254,17 @@ def discovery_record(packet_id, expandable, reports=None, *, red_team=False):
 
 
 def investigate(question, sources, call, *, solo=False, journal=None, scope="run", quota_wait=0,
-                reserve=None, review=False, prior=None, origins=None, discovery=False, red_team=False):
+                reserve=None, review=False, prior=None, origins=None, discovery=False, red_team=False,
+                lab=None, lab_budget=laboratory.MAX_BUDGET):
     """Discovery permits only a blind trio. Earlier objections originate inside this run."""
     if red_team and not discovery:
         raise ValueError("Scientific challenge requires blind discovery")
+    if lab is not None and not discovery:
+        raise ValueError("Hypothesis laboratory requires blind discovery")
+    if lab is None and lab_budget != laboratory.MAX_BUDGET:
+        raise ValueError("Laboratory budget requires a plan")
+    if lab is None and journal and any(key.startswith(f"{scope}/lab/") for key in journal.state["steps"]):
+        raise ValueError("Cannot omit previously committed laboratory plan")
     reserve = {} if reserve is None else reserve
     if discovery:
         if solo or review or prior is not None:
@@ -266,8 +274,14 @@ def investigate(question, sources, call, *, solo=False, journal=None, scope="run
         sources, reserve, origins = discovery_inputs(question, sources, reserve, {} if origins is None else origins)
     if set(reserve) & set(sources) or (reserve and (solo or review)):
         raise ValueError("Invalid reserve")
-    return _round(question, sources, call, solo=solo, journal=journal, scope=scope, quota_wait=quota_wait,
-                  reserve=reserve, review=review, prior=prior, origins=origins, discovery=discovery, red_team=red_team)
+    commitment = (laboratory.precommit(lab, lab_budget, question, sources, reserve, check_text, journal, scope)
+                  if lab is not None else None)
+    result = _round(question, sources, call, solo=solo, journal=journal, scope=scope, quota_wait=quota_wait,
+                    reserve=reserve, review=review, prior=prior, origins=origins, discovery=discovery, red_team=red_team)
+    if commitment is not None:
+        released = {**sources, **{sid: reserve[sid][1] for sid in result.get("initial", {}).get("requested", [])}}
+        laboratory.run(question, released, result, commitment, journal, scope)
+    return result
 
 
 def _round(question, sources, call, *, solo, journal, scope, quota_wait, reserve, review, prior, origins, discovery, red_team):
@@ -400,12 +414,14 @@ def _challenge(question, sources, result, call, scope, journal, quota_wait):
     challenge.adjudicate(result, report, sources)
 
 
-def identity(question, manifest, *, discovery=False, red_team=False):
+def identity(question, manifest, *, discovery=False, red_team=False, lab=None, lab_budget=laboratory.MAX_BUDGET):
     models = routing_engine.load_policy_assets(pico_trio.ROOT).policy["trio"]
     if discovery:
         binding = ["blind-discovery-v1", models, question, manifest, SCHEMA, SYSTEM, DISCOVERY_METHODS, METHOD_INSTRUCTIONS]
         if red_team:
             binding.extend(["scientific-challenge-v1", "claude", challenge.SYSTEM, challenge.SCHEMA])
+        if lab is not None:
+            binding.extend(["scientific-laboratory-v1", lab, lab_budget])
         return binding
     return ["source-assessment-v2", models, question, manifest, SCHEMA, SYSTEM, ROLES]
 
@@ -454,6 +470,8 @@ def run_cli():
                         help="Use blind source extraction, rival explanation and reproducible check passes")
     parser.add_argument("--red-team", action="store_true",
                         help="After --discovery challenge a proposed answer in one extra Claude step")
+    parser.add_argument("--lab", type=Path, metavar="PLAN", help="Run approved deterministic hypothesis checks from a JSON plan after discovery")
+    parser.add_argument("--lab-budget", type=int, help="Maximum laboratory checks (0 to 6, default 6)")
     parser.add_argument("--preview", action="store_true", help="Inspect the source manifest without contacting providers")
     parser.add_argument("--origin", nargs=2, action="append", default=[], metavar=("SOURCE_ID", "STUDY"),
                         help="Declare shared data lineage. Repeat for multiple origins")
@@ -464,6 +482,14 @@ def run_cli():
     args = parser.parse_args()
     if args.red_team and not args.discovery:
         parser.error("--red-team requires --discovery")
+    if args.lab is not None and not args.discovery:
+        parser.error("--lab requires --discovery")
+    if args.lab_budget is not None and args.lab is None:
+        parser.error("--lab-budget requires --lab")
+    lab_budget = laboratory.MAX_BUDGET if args.lab_budget is None else args.lab_budget
+    lab = laboratory.read_plan(args.lab) if args.lab is not None else None
+    if args.lab is not None and lab is None:
+        parser.error("Expected a laboratory plan object")
     if args.discovery and (args.probe or args.compare or args.recall or args.forget_memory):
         parser.error("--discovery requires a project investigation or preview")
     if (args.probe or args.compare) and (args.remember or args.origin or args.recall or args.forget_memory):
@@ -518,6 +544,9 @@ def run_cli():
             sources, reserve, origins = discovery_inputs(args.question, sources, reserve, origins)
             _, packet_id = source_packet(args.question, sources, reserve)
             result.update(packet=packet_id, discovery=discovery_record(packet_id, bool(reserve), red_team=args.red_team))
+        if lab is not None:
+            committed = laboratory.precommit(lab, lab_budget, args.question, sources, reserve, check_text)
+            result["lab"] = laboratory.pending(committed, "preview")
         if not args.preview:
             sessions, failures = prepare()
             if failures:
@@ -525,12 +554,16 @@ def run_cli():
                 if args.discovery:
                     result["discovery"]["failures"] = dict(failures)
                     result["answer"] = None
+                if lab is not None:
+                    result["lab"]["stop"] = "upstream_blocked"
             else:
-                binding = identity(args.question, [manifest, origins], discovery=args.discovery, red_team=args.red_team)
+                binding = identity(args.question, [manifest, origins], discovery=args.discovery, red_team=args.red_team,
+                                   lab=lab, lab_budget=lab_budget)
                 with checkpoint(args.run_id, binding) as journal:
                     result.update(investigate(args.question, sources, lambda *a: invoke(*a, sessions),
                                               journal=journal, quota_wait=args.quota_wait, reserve=reserve,
-                                              origins=origins, discovery=args.discovery, red_team=args.red_team))
+                                              origins=origins, discovery=args.discovery, red_team=args.red_team,
+                                              lab=lab, lab_budget=lab_budget))
                 result["models"] = {role: profile["model"] for role, profile in
                                     routing_engine.load_policy_assets(pico_trio.ROOT).policy["trio"].items()
                                     if role in ROLES}

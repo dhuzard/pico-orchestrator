@@ -274,3 +274,117 @@ remaining budget and reuses validated discovery responses.
 Run the scripted checks with
 `python -m pytest -q tests/test_scientific_challenge.py tests/test_challenge_recovery.py`.
 They exercise the decision rules. They do not estimate live error rates.
+
+## Hypothesis laboratory and bounded checks
+
+Use `--discovery --lab PLAN.json` to add an operator-approved, deterministic
+laboratory after the last discovery round (and after `--red-team`, if selected).
+The laboratory makes **no additional provider calls**. It cannot execute shell
+commands, model-written code, repository tests, network requests or physical
+experiments. Neither the plan nor the laboratory outcomes enter provider
+prompts. The standard provider policy, retry limits and decision gates apply.
+
+For example, select two committed text records containing
+`A: 12 withdrawals among 120.` and `B: 8 withdrawals among 40.` with question
+`Which group had the higher withdrawal rate?`. Supply this local JSON plan:
+
+```json
+{
+  "version": 1,
+  "baseline": "raw-count",
+  "hypotheses": [
+    {"id": "raw-count", "answer": "A", "description": "A has higher withdrawal rate"},
+    {"id": "normalized", "answer": "B", "description": "B has higher withdrawal rate"}
+  ],
+  "tests": [
+    {"id": "compare-rates", "effort": "low", "operation": "compare",
+     "sources": ["S1", "S2"], "predictions": {"raw-count": "a", "normalized": "b"}}
+  ]
+}
+```
+
+```bash
+pico investigate . --discovery --lab plan.json --lab-budget 3 \
+  --source arm-a.txt --source arm-b.txt \
+  --question "Which group had the higher withdrawal rate?" --preview
+```
+
+Remove `--preview` to run the ordinary discovery calls and, if they complete,
+the laboratory. Inspect the preview's source IDs and `lab.precommit`. The plan
+can be a local uncommitted JSON file explicitly selected by the operator. Its
+maximum size is 64 KiB. Only the source and reserve records remain selected
+from committed files. The plan has a closed version 1 format: 2–8 identified
+hypotheses with an explicit baseline, 1–8 identified tests, exactly one
+prediction per hypothesis in every test. IDs are lowercase letters followed by
+up to 47 lowercase letters, digits, hyphens or underscores. Hypothesis answers
+and descriptions, and test quotations, are at most 1,600 characters each.
+Distinct hypotheses may make identical predictions on some checks.
+
+| Deterministic operation | Inputs | Prediction |
+| --- | --- | --- |
+| `compare` | Approved source IDs; exact current question; existing two-group comparison grammar | Canonical lowercase group label or `tie` |
+| `count` | Exactly one approved source ID and a nonempty exact string in `quote` | Nonnegative integer (0–24,000), the number of non-overlapping exact occurrences, including zero |
+
+`compare` calculates from the selected records only. Ambiguous or unsupported
+comparison inputs yield an inconclusive executed check, consuming a slot
+without excluding any hypothesis. The count measures lexical presence only;
+absence of a phrase is not proof of absence of a phenomenon. The operator is
+responsible for whether the check actually tests the hypothesis. Source IDs
+not selected for the investigation are refused. Unreleased reserve records
+cannot be tested, even though their versions are bound to the precommitment.
+
+The laboratory ports the categorical selection rule in `Reassessment` (the
+existing decision machinery used by #168) to Python rather than starting Node or a
+worker: among unexecuted tests that distinguish the remaining hypotheses,
+minimize the worst-case number of survivors, prefer lower ordinal effort,
+then lexicographic test ID. This is not a probability or expected utility.
+Predictions never change in response to an observed result. Incompatible
+hypotheses are eliminated from later tests, not deleted from the audit. The
+first of these conditions ends optional exploration:
+
+- No survivors (`none_fit`): reopen the question, not invent a replacement.
+- Exactly one survivor (`one_consistent`): consistent with the checks run,
+  not confirmed. No additional checks run.
+- Check budget reached (`budget`): `--lab-budget` is 0–6, default 6.
+- No remaining discriminating test on released evidence (`no_useful_test`).
+- Selected test repeats the same operation and whitespace-normalized operand
+  on the same known source families (`repeated_evidence`): stop before
+  executing the duplicate. Renaming a test or a dependent source does not
+  yield new evidence. This conservative rule may suppress different
+  observations from the same declared lineage.
+- A provider/challenge failure blocks the ordinary decision and stops the
+  laboratory (`upstream_blocked`).
+
+Even when there is one survivor, a previously withheld decision stays withheld.
+A pre-existing proposal stays proposed only if it matches the surviving
+hypothesis's exact answer. Otherwise Pico withholds it. A mismatch, exhausted
+budget or unresolved rivalry never creates a new answer. Existing source-family
+annotations identify potentially dependent records; neither distinct checks
+nor distinct family labels imply independent corroboration.
+
+Inspect `lab.proposed` versus `lab.executed` for the difference between design
+and observation. Each executed row records source digests, anonymous family IDs,
+outcome (or null), an evidence digest, survivors and newly failed hypotheses.
+`lab.survivors` and `lab.failed` retain cumulative results. The graph links
+hypotheses, proposed checks, actual checks and sources. Opt-in scientific memory
+retains this graph and the laboratory disposition, without copying plan quotes.
+
+Use a new `--run-id` for a new plan. Before the first provider dispatch, Pico
+validates and copies the plan and computes `precommit_sha256` from the exact
+plan, approved source hashes, question hash and budget. The private journal
+commits this object and each executed observation. Resuming verifies the
+precommitment and deterministic execution history against the unchanged source
+versions and original predictions; interrupted pure checks may be recomputed,
+without adding slots or dropping failed alternatives. A changed plan, budget,
+source packet or invalid stored observation blocks replay. These digests detect
+changes; they do not authenticate the writer. An operator could have seen the
+source bytes before authoring the plan: this is a pre-dispatch commitment, not
+evidence of prospective human preregistration or a genuinely blind experiment.
+The plan and checkpoint, including hypothesis text and quotes, are sensitive
+local plaintext.
+For matched offline gate controls across all four modes see
+[the integrated investigation benchmark](../benchmarks/investigation/README.md).
+The laboratory can reduce wrong definitive proposals by withholding them, but
+can also suppress correct proposals. A surviving rival is not automatically
+promoted, and the red-team gate cannot be bypassed. Calibrating that trade-off
+requires independently reviewed held-out cases and later authorized live tests.

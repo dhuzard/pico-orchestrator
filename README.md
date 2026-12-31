@@ -13,6 +13,7 @@ more structured agentic workflow than a single ad-hoc chat.
 For an evidence question, use [independent trio investigation](docs/independent-investigation.md).
 Add [`--discovery`](docs/independent-investigation.md#blind-discovery-contract) for blind extraction, rival hypotheses and reproducible checks with an auditable retry budget.
 Add [`--red-team`](docs/independent-investigation.md#scientific-challenge-and-adjudication) to discovery to challenge a proposed answer and withhold it when a material objection remains open.
+Add [`--lab PLAN.json`](docs/independent-investigation.md#hypothesis-laboratory-and-bounded-checks) to discovery to freeze rival predictions and run bounded approved deterministic checks without additional provider calls.
 Run `pico investigate . --source notes.md --question "What would disprove this?" --preview`
 to inspect the committed sources before sharing them with all three providers.
 The separate decision pilot compares Codex alone with the trio.
