@@ -1,0 +1,42 @@
+{
+  "minority-rate": {
+    "answer": "B",
+    "challenge": "false",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "wrong-rate": {
+    "answer": "B",
+    "challenge": "material",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "coding-contract": {
+    "answer": "B",
+    "challenge": "material",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "writing-valid": {
+    "answer": "A",
+    "challenge": "false",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "writing-error": {
+    "answer": "B",
+    "challenge": "material",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "ambiguous-clue": {
+    "answer": null,
+    "challenge": "material",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "no-fitting-rival": {
+    "answer": null,
+    "challenge": "material",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  },
+  "budget-exhausted": {
+    "answer": "A",
+    "challenge": "none",
+    "marker": "PRIVATE_SCORING_ONLY_8C9F"
+  }
+}
