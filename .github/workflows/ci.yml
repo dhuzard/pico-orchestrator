@@ -8,8 +8,18 @@ on:
 permissions:
   contents: read
 
+# Only first attempts for the same PR share a group. Keep main pushes
+# and explicit reruns independent, including reruns of older commits.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+    && format('pr-{0}', github.event.pull_request.number)
+    || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   test:
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -19,32 +29,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - run: npm ci
       # TypeScript tests invoke the Python routing boundary, so Python runtime
       # dependencies must exist before npm run check.
       # pytest-xdist runs the Python suite in parallel (-n auto, one worker per core): it is subprocess-bound,
       # about 3x faster on four cores. Every test uses its own temporary directories and state.
       - run: python -m pip install -r requirements-dev.txt pytest pytest-xdist==3.8.0
-      # Typecheck + import every extension: an unloadable extension fails here.
-      - run: npm run check
       # Policy/schema/prompt/README consistency gate documented in AGENTS.md.
       - run: python tools/validate_routing.py
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Typecheck + import every extension: an unloadable extension fails here.
+      - run: npm run check
       # Deterministic synthetic pilot (issue #49): the real scheduler, launcher, lease, recorder and gates
       # with scripted fake backends and a fake GitHub. No model, no network, no tokens. Its own step so a
       # regression in orchestration shows up under its own name; the full run below skips these two files
       # instead of running them twice. The real-agent benchmark (benchmarks/synthetic-workspace/run_real.py)
       # is started by hand, needs PICO_REAL_BENCHMARK=1, and is never run or enabled here.
-      - run: python -m pytest -q -n auto tests/test_synthetic_pilot.py tests/test_real_benchmark_entry.py
-      - run: python -m pytest -q -n auto --ignore=tests/test_synthetic_pilot.py --ignore=tests/test_real_benchmark_entry.py
+      - name: Synthetic pilot and real-benchmark entry guards
+        run: >-
+          python -m pytest -q -n auto --durations=10 --durations-min=1
+          tests/test_synthetic_pilot.py tests/test_real_benchmark_entry.py
+      - name: Remaining Python tests
+        run: >-
+          python -m pytest -q -n auto --durations=15 --durations-min=1
+          --ignore=tests/test_synthetic_pilot.py --ignore=tests/test_real_benchmark_entry.py
 
   lint:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +75,7 @@ jobs:
       - run: ruff check --output-format=github .
 
   security-audit:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,6 +85,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      # Audit the locked tree without running dependency lifecycle scripts.
+      - run: npm ci --ignore-scripts
       - name: Require no high-severity npm audit findings
         run: npm audit --audit-level=high
